@@ -411,7 +411,7 @@ impl Manager {
         account: &Account,
         _wake: &Notify,
     ) -> Result<()> {
-        wait_idle(app, account).await?;
+        wait_idle(app, account, None).await?;
         let state = app.state::<crate::AppState>();
         let (login_account, secrets) = state.account(&account.id)?;
         ensure!(
@@ -426,7 +426,7 @@ impl Manager {
             imap::login_with_proxy(account, &secrets.password, secrets.proxy_password()).await?;
         session.get_mut().set_download_timeout(true);
         loop {
-            wait_idle(app, account).await?;
+            wait_idle(app, account, None).await?;
             let boundary = checked_boundary(&mut session, INBOX).await?;
             current(app, account)?;
             let queue = self.snapshot(account).context("新邮件队列已更新")?;
@@ -526,16 +526,37 @@ fn current_source(app: &AppHandle, account: &Account, source: &MessageRef) -> Re
     Ok(())
 }
 
-async fn wait_idle(app: &AppHandle, account: &Account) -> Result<()> {
+async fn wait_idle(
+    app: &AppHandle,
+    account: &Account,
+    leader: Option<&crate::body_download::FlightLeader>,
+) -> Result<()> {
     loop {
         current(app, account)?;
+        if leader.is_some_and(|l| l.is_promoted()) {
+            return Ok(());
+        }
         let state = app.state::<crate::AppState>();
+        let bulk_active = state
+            .bulk_downloads
+            .lock()
+            .unwrap()
+            .get(&account.id)
+            .is_some_and(|task| task.status.is_active());
         if state.turns.idle_for(&account.id) >= crate::cache_warm::IDLE_AFTER_OPEN
             && !state.lanes.reader_busy(&account.id)
+            && !bulk_active
         {
             return Ok(());
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        if let Some(leader) = leader {
+            tokio::select! {
+                _ = leader.promoted() => return Ok(()),
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
 }
 
@@ -615,6 +636,34 @@ async fn download(
     if cached.contains(&source.uid) {
         return Ok(());
     }
+    if let Some(archives) = app.state::<crate::AppState>().archives() {
+        let ns = namespace.clone();
+        let validity = source.uid_validity;
+        let uid = source.uid;
+        let candidates = std::collections::BTreeSet::from([uid]);
+        let already_archived = archives
+            .scan_within(&namespace, Duration::from_secs(3), move |a| {
+                Some(a.uids(&ns, INBOX, validity, &candidates, Duration::from_secs(2)))
+            })
+            .await
+            .is_some_and(|found| found.contains(&uid));
+        if already_archived {
+            return Ok(());
+        }
+    }
+    let leader = match store.singleflight().acquire(
+        &namespace,
+        INBOX,
+        source.uid_validity,
+        source.uid,
+        false,
+    ) {
+        crate::body_download::FlightRole::Leader(leader) => leader,
+        crate::body_download::FlightRole::Follower(follower) => {
+            let _ = follower.wait().await;
+            return Ok(());
+        }
+    };
     let info = metadata(session, &[source.uid]).await?;
     let Some(&(_, size, date)) = info.first() else {
         ensure!(
@@ -649,7 +698,10 @@ async fn download(
         })
         .await?
     };
-    wait_idle(app, account).await?;
+    let resumed_bytes = resume.as_ref().map_or(0, |r| r.raw.len() as u64);
+    leader.report_progress(resumed_bytes, Some(size), resumed_bytes);
+    wait_idle(app, account, Some(&leader)).await?;
+    let leader_ref = &leader;
     let fetched = crate::body_download::fetch_controlled(
         session,
         source.uid,
@@ -658,6 +710,8 @@ async fn download(
         Some(MAX_FILE),
         |total, received, offset, bytes| {
             let date = if received == 0 { date } else { received };
+            let next_received = (offset + bytes.len()) as u64;
+            leader_ref.report_progress(next_received, Some(total), resumed_bytes);
             let (store, ticket, source) = (store.clone(), ticket.clone(), source.clone());
             async move {
                 current_source(app, account, &source)?;
@@ -679,7 +733,7 @@ async fn download(
                 .await??;
                 ensure!(written, "缓存已清理，停止旧的后台下载");
                 drop(_guard);
-                wait_idle(app, account).await
+                wait_idle(app, account, Some(leader_ref)).await
             }
         },
     )
@@ -698,7 +752,7 @@ async fn download(
             .await??;
         }
     }
-    let (raw, received) = fetched?;
+    let (raw_arc, received) = leader.finish(fetched)?;
     let received = if received == 0 { date } else { received };
     // Recheck the selected generation and UID after downloading, before a
     // complete cache file becomes visible. BODY.PEEK never marks mail read.
@@ -713,9 +767,16 @@ async fn download(
     let gate = app.state::<crate::AppState>().account_gate(&account.id);
     let _guard = gate.read().await;
     current_source(app, account, source)?;
+    let search_index = app.state::<crate::AppState>().search_index.clone().ok();
     let (store, source) = (store.clone(), source.clone());
-    tokio::task::spawn_blocking(move || publish_download(&store, &ticket, &source, &raw, received))
-        .await??;
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        publish_download(&store, &ticket, &source, &raw_arc, received)?;
+        if let Some(index) = search_index {
+            let _ = index.index_full_body(&source, &raw_arc);
+        }
+        Ok(())
+    })
+    .await??;
     Ok(())
 }
 

@@ -801,7 +801,7 @@ const READER_SAFE_GLOBAL_ATTRS: &[&str] = &[
     "media",
 ];
 
-fn clean_reader_attrs(node: &NodeRef, tag: &str) {
+fn clean_reader_attrs(node: &NodeRef, tag: &str, has_remote: &mut bool) {
     for attr in node.attrs() {
         let raw_name = attr.name.local.to_string();
         let name = raw_name.to_ascii_lowercase();
@@ -829,6 +829,9 @@ fn clean_reader_attrs(node: &NodeRef, tag: &str) {
             }
             "src" if tag == "img" => {
                 if let Some(safe) = safe_reader_resource_url(&value, true) {
+                    if is_remote_http_candidate(&safe) {
+                        *has_remote = true;
+                    }
                     if safe != value {
                         node.set_attr("src", &safe);
                     }
@@ -838,6 +841,7 @@ fn clean_reader_attrs(node: &NodeRef, tag: &str) {
             }
             "data-src" | "data-original" if tag == "img" => {
                 if let Some(safe) = safe_remote_http_url(&value) {
+                    *has_remote = true;
                     if safe != value {
                         node.set_attr(&name, &safe);
                     }
@@ -849,8 +853,17 @@ fn clean_reader_attrs(node: &NodeRef, tag: &str) {
                 let sanitized = sanitize_srcset_value(&value);
                 if sanitized.is_empty() {
                     node.remove_attr(&raw_name);
-                } else if sanitized != value {
-                    node.set_attr("srcset", &sanitized);
+                } else {
+                    if sanitized.split(',').any(|part| {
+                        part.split_whitespace()
+                            .next()
+                            .is_some_and(is_remote_http_candidate)
+                    }) {
+                        *has_remote = true;
+                    }
+                    if sanitized != value {
+                        node.set_attr("srcset", &sanitized);
+                    }
                 }
             }
             "background"
@@ -860,6 +873,9 @@ fn clean_reader_attrs(node: &NodeRef, tag: &str) {
                 ) =>
             {
                 if let Some(safe) = safe_reader_resource_url(&value, false) {
+                    if is_remote_http_candidate(&safe) {
+                        *has_remote = true;
+                    }
                     if safe != value {
                         node.set_attr("background", &safe);
                     }
@@ -869,6 +885,9 @@ fn clean_reader_attrs(node: &NodeRef, tag: &str) {
             }
             "poster" => {
                 if let Some(safe) = safe_reader_resource_url(&value, false) {
+                    if is_remote_http_candidate(&safe) {
+                        *has_remote = true;
+                    }
                     if safe != value {
                         node.set_attr("poster", &safe);
                     }
@@ -881,6 +900,9 @@ fn clean_reader_attrs(node: &NodeRef, tag: &str) {
                 if cleaned.is_empty() {
                     node.remove_attr(&raw_name);
                 } else {
+                    if !*has_remote && css_contains_remote_url(&cleaned) {
+                        *has_remote = true;
+                    }
                     node.set_attr("style", &cleaned);
                 }
             }
@@ -901,7 +923,7 @@ fn clean_reader_attrs(node: &NodeRef, tag: &str) {
     }
 }
 
-fn walk_reader(node: &NodeRef, depth: usize) {
+fn walk_reader(node: &NodeRef, depth: usize, has_remote: &mut bool) {
     for child in node.children() {
         if child.is_comment() || child.is_doctype() {
             child.remove_from_parent();
@@ -927,6 +949,9 @@ fn walk_reader(node: &NodeRef, depth: usize) {
             if css.is_empty() {
                 child.remove_from_parent();
             } else {
+                if !*has_remote && css_contains_remote_url(&css) {
+                    *has_remote = true;
+                }
                 for sub in child.children() {
                     sub.remove_from_parent();
                 }
@@ -940,9 +965,9 @@ fn walk_reader(node: &NodeRef, depth: usize) {
             }
             continue;
         }
-        walk_reader(&child, depth + 1);
+        walk_reader(&child, depth + 1, has_remote);
         if READER_KEEP.contains(&tag.as_str()) {
-            clean_reader_attrs(&child, &tag);
+            clean_reader_attrs(&child, &tag, has_remote);
         } else {
             for grandchild in child.children() {
                 child.insert_before(&grandchild);
@@ -960,9 +985,10 @@ fn escape_html_attr(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// 净化阅读器中展示的不可信邮件 HTML：保留 `<style>` 与丰富排版，剥离脚本、内联事件、危险协议与危险 CSS，并将协议相对外链 `//` 规范化为 `https://`。
-pub fn sanitize_reader_html(html: &str) -> String {
+/// 单遍 DOM 解析同时完成阅读器 HTML 安全净化与外链图片/背景检测，避免在内联多 MB `data:` 前后重复解析两遍 HTML。
+pub fn sanitize_and_detect_remote_reader_html(html: &str) -> (String, bool) {
     let doc = Document::from(html);
+    let mut has_remote = false;
     let mut head_styles = Vec::new();
     if let Some(head) = doc.head() {
         for style_node in head.children().into_iter().filter(|n| {
@@ -971,13 +997,16 @@ pub fn sanitize_reader_html(html: &str) -> String {
         }) {
             let sanitized = sanitize_css_stylesheet(&style_node.text());
             if !sanitized.is_empty() {
+                if !has_remote && css_contains_remote_url(&sanitized) {
+                    has_remote = true;
+                }
                 head_styles.push(format!("<style>{sanitized}</style>"));
             }
         }
     }
 
     let Some(body) = doc.body() else {
-        return head_styles.join("\n");
+        return (head_styles.join("\n"), has_remote);
     };
 
     let body_bgcolor = body
@@ -992,6 +1021,12 @@ pub fn sanitize_reader_html(html: &str) -> String {
     let body_background = body
         .attr("background")
         .and_then(|s| safe_reader_resource_url(&s, false));
+    if body_background
+        .as_deref()
+        .is_some_and(is_remote_http_candidate)
+    {
+        has_remote = true;
+    }
     let body_text_color = body.attr("text").map(|s| s.trim().to_string()).filter(|s| {
         !s.is_empty()
             && !s
@@ -1010,6 +1045,9 @@ pub fn sanitize_reader_html(html: &str) -> String {
         .attr("style")
         .map(|s| sanitize_css_declarations(&s))
         .unwrap_or_default();
+    if !has_remote && !body_style.is_empty() && css_contains_remote_url(&body_style) {
+        has_remote = true;
+    }
 
     if let Some(bg) = &body_bgcolor {
         if !body_style.to_ascii_lowercase().contains("background-color") {
@@ -1028,7 +1066,7 @@ pub fn sanitize_reader_html(html: &str) -> String {
         }
     }
 
-    walk_reader(&body, 0);
+    walk_reader(&body, 0, &mut has_remote);
     let inner = body.inner_html().to_string();
 
     let needs_body_wrapper = body_bgcolor.is_some()
@@ -1064,7 +1102,12 @@ pub fn sanitize_reader_html(html: &str) -> String {
     } else {
         out.push_str(&inner);
     }
-    out
+    (out, has_remote)
+}
+
+/// 净化阅读器中展示的不可信邮件 HTML：保留 `<style>` 与丰富排版，剥离脚本、内联事件、危险协议与危险 CSS，并将协议相对外链 `//` 规范化为 `https://`。
+pub fn sanitize_reader_html(html: &str) -> String {
+    sanitize_and_detect_remote_reader_html(html).0
 }
 
 fn is_remote_http_candidate(url: &str) -> bool {
@@ -2058,5 +2101,27 @@ mod tests {
         assert!(detect_has_remote_resources(
             r#"<style>.hero{background-image:url('https://cdn.example.com/h.jpg')}</style>"#
         ));
+    }
+
+    #[test]
+    fn single_pass_sanitize_and_detect_matches_two_pass_across_stripped_and_kept_elements() {
+        for sample in [
+            r#"<p>纯文本 + <a href="https://example.com">普通链接</a> + <img src="cid:logo@1"></p>"#,
+            r#"<div><iframe src="https://evil.example.com/frame"></iframe><style>@import url("https://tracker.example.com/a.css");</style><p>安全</p></div>"#,
+            r#"<div><img src="//cdn.example.com/banner.png"></div>"#,
+            r#"<picture><source srcset="https://cdn.example.com/hd.webp 2x"></picture>"#,
+            r#"<div style="background-image: url('https://cdn.example.com/bg.png')">hi</div>"#,
+            r#"<head><style>.box { background: url(https://cdn.example.com/h.jpg); }</style></head><body><div class="box">x</div></body>"#,
+            r#"<img data-src="https://mmbiz.qpic.cn/lazy.png">"#,
+        ] {
+            let expected_html = sanitize_reader_html(sample);
+            let expected_remote = detect_has_remote_resources(&expected_html);
+            let (actual_html, actual_remote) = sanitize_and_detect_remote_reader_html(sample);
+            assert_eq!(actual_html, expected_html, "HTML mismatch on {sample}");
+            assert_eq!(
+                actual_remote, expected_remote,
+                "remote flag mismatch on {sample}"
+            );
+        }
     }
 }
