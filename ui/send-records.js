@@ -5,8 +5,12 @@
 })(typeof window !== 'undefined' ? window : globalThis, function () {
   'use strict';
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[c]);
+  const TERMINAL_COPY_STATUSES = new Set(['saved', 'not_applicable', 'notApplicable', 'skipped']);
+  function isTerminalCopyStatus(copyStatus) {
+    return TERMINAL_COPY_STATUSES.has(copyStatus);
+  }
   function statusLabel(r) {
-    if (r.status === 'accepted') return r.copyStatus === 'saved' ? '已发送' : '已发送 · 副本待同步';
+    if (r.status === 'accepted') return isTerminalCopyStatus(r.copyStatus) ? '已发送' : '已发送 · 副本待同步';
     return { buffered:'等待发送 · 可撤销', paused:'已暂停 · 请确认发送', cancelled:'已撤销 · 可恢复草稿', prepared:'尚未提交', submitting:'正在发送', rejected:'未发送', unknown:'需要确认' }[r.status] || '状态未知';
   }
   function submissionId(state, draft, create) {
@@ -18,8 +22,8 @@
   function actions(r) {
     const result = ['view', 'export'];
     if (['buffered','paused'].includes(r.status)) result.push('cancel','sendNow');
-    if (r.status === 'cancelled') result.push('restore');
-    if (r.status === 'accepted' && r.copyStatus !== 'saved') result.push('copy');
+    if (['cancelled','rejected'].includes(r.status)) result.push('restore');
+    if (r.status === 'accepted' && !isTerminalCopyStatus(r.copyStatus)) result.push('copy');
     if (r.status === 'unknown') result.push('check');
     if (['prepared', 'rejected', 'unknown'].includes(r.status)) result.push('resend');
     return result;
@@ -88,12 +92,17 @@
       const row = state.rows.find((r) => r.id === id);
       if (action === 'refresh' || action === 'more') return load(state, action === 'more');
       if (!row || !actions(row).includes(action)) return;
-      if (action === 'check') return options.onCheck?.(row.accountId);
       if (action === 'resend' && !confirmed) return showConfirmation(state, row, button);
       state.busy = true; button.disabled = true;
       error(state, '');
       try {
-        if (['cancel','sendNow','restore'].includes(action)) {
+        if (action === 'check') {
+          const outcome = await options.onCheck?.(row.accountId, row);
+          if (outcome && current(state)) {
+            notice(state, typeof outcome === 'string' ? outcome : '已在已发送中确认送达');
+            await load(state);
+          }
+        } else if (['cancel','sendNow','restore'].includes(action)) {
           if (!options.onBufferAction) throw new Error('请关闭后重新打开发送记录');
           await options.onBufferAction(action,row);
           if (current(state)) await load(state);

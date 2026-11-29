@@ -155,6 +155,7 @@ const S = {
   msgLoading: false,
   msgProgress: 0,      // 正在下载的原文已收到的字节数
   msgTotal: null,      // 整封大小（后端查到才有）
+  msgResumed: false,   // 当前进度是否包含断点续传字节
   msgError: "",
   readerHintUntil: 0,  // 本次打开的快捷键提示截止时间；普通重绘不重新计时
   showImages: new Set(),
@@ -326,8 +327,20 @@ function folderByRole(accountId, role) {
 
 let sidebarCountsTimer = null, sidebarCountsSeq = 0;
 const sidebarRemoteRequests = new Map();
+const sidebarRemoteFolders = new Map();
 const sidebarRemoteRunning = new Set();
 const sidebarAccountScope = () => JSON.stringify(S.accounts.map(a => [a.id, a.receiveEpoch ?? 1, a.connectionRevision ?? 1]));
+function mergeRequestedSidebarFolders(map, accountId, folders) {
+  if (Array.isArray(folders) && folders.length) {
+    if (!map.has(accountId)) map.set(accountId, new Set(folders.filter(Boolean)));
+    else {
+      const cur = map.get(accountId);
+      if (cur instanceof Set) for (const f of folders) if (f) cur.add(f);
+    }
+  } else {
+    map.set(accountId, null);
+  }
+}
 function applySidebarCounts(snapshot) {
   for (const [id, row] of S.sidebarCounts) {
     const a = account(id);
@@ -359,10 +372,11 @@ function updateSidebarCountBadges() {
     badge.setAttribute('aria-label', model.ariaLabel);
   }
 }
-function scheduleSidebarCounts({ accountId = null, remote = false, force = false } = {}) {
+function scheduleSidebarCounts({ accountId = null, remote = false, force = false, folders = null } = {}) {
   if (!window.MailBeaconSidebarCounts) return;
   if (remote) for (const a of S.accounts.filter(a => !accountId || a.id === accountId)) {
     sidebarRemoteRequests.set(a.id, force || sidebarRemoteRequests.get(a.id) || false);
+    mergeRequestedSidebarFolders(sidebarRemoteFolders, a.id, folders);
   }
   ++sidebarCountsSeq;
   clearTimeout(sidebarCountsTimer);
@@ -372,6 +386,7 @@ async function refreshSidebarCounts() {
   if (!window.MailBeaconSidebarCounts) return;
   const seq = ++sidebarCountsSeq, scope = sidebarAccountScope();
   const requested = [...sidebarRemoteRequests]; sidebarRemoteRequests.clear();
+  const requestedFolders = new Map(sidebarRemoteFolders); sidebarRemoteFolders.clear();
   const current = () => seq === sidebarCountsSeq && scope === sidebarAccountScope();
   try {
     const snapshot = await invoke('get_sidebar_counts', { accountId: null });
@@ -380,18 +395,23 @@ async function refreshSidebarCounts() {
   if (scope !== sidebarAccountScope()) {
     for (const [id, force] of requested) if (account(id)) {
       sidebarRemoteRequests.set(id, force || sidebarRemoteRequests.get(id) || false);
+      const folderSet = requestedFolders.get(id);
+      mergeRequestedSidebarFolders(sidebarRemoteFolders, id, folderSet instanceof Set ? [...folderSet] : null);
     }
     if (sidebarRemoteRequests.size) scheduleSidebarCounts();
     return;
   }
   await Promise.allSettled(requested.filter(([id]) => account(id)).map(async ([accountId, force]) => {
+    const folderSet = requestedFolders.get(accountId);
     if (sidebarRemoteRunning.has(accountId)) {
       sidebarRemoteRequests.set(accountId, force || sidebarRemoteRequests.get(accountId) || false);
+      mergeRequestedSidebarFolders(sidebarRemoteFolders, accountId, folderSet instanceof Set ? [...folderSet] : null);
       return;
     }
     sidebarRemoteRunning.add(accountId);
     try {
-      const snapshot = await invoke('refresh_sidebar_counts', { accountId, force });
+      const folderList = folderSet instanceof Set && folderSet.size ? [...folderSet] : null;
+      const snapshot = await invoke('refresh_sidebar_counts', folderList ? { accountId, force, folders: folderList } : { accountId, force });
       if (current()) applySidebarCounts(snapshot);
     } catch (error) { console.warn('核对邮件数量失败', error); }
     finally {
@@ -484,6 +504,7 @@ function patchMsg(accountId, folder, uid, patch, source = null) {
   }
 }
 function dropMsg(accountId, folder, uid) {
+  viewCache.deleteMessage(accountId, folder, uid);
   // 会话里删掉、移走的邮件不再显示，下次打开时重新查
   if (S.thread) {
     S.thread.items = S.thread.items.filter((m) => !sameMsg(m, accountId, folder, uid));
@@ -550,6 +571,15 @@ function mergeListRows(previous, incoming) {
   return [...merged.values()].sort((a, b) => b.date - a.date || b.uid - a.uid);
 }
 
+function isFolderVisibleInView(accountId, realFolder) {
+  if (!(S.acct === "all" || S.acct === accountId)) return false;
+  if (S.folder === realFolder) return true;
+  if (window.MailBeaconViews?.isVirtual(S.folder)) {
+    return listSources(accountId, S.folder).some((src) => src.folder === realFolder);
+  }
+  return false;
+}
+
 function listSources(accountId, folder) {
   return window.MailBeaconViews.isVirtual(folder)
     ? window.MailBeaconViews.sources(folder, S.folders[accountId] || [])
@@ -579,7 +609,8 @@ async function loadList(accountId, folder, { more = false, force = false, forceR
       if (S.listSeq.get(k) !== seq || (account(accountId)?.receiveEpoch ?? 1) !== epoch) return;
       if (Array.isArray(folders) && folders.length) S.folders[accountId] = folders;
     }
-    if (!more && !indexComplete && account(accountId)?.receiveProtocol !== "pop3" && (virtual || !folder.startsWith("__"))) {
+    const alreadyCompleteInMemory = !forceRefresh && S.exhausted.has(k) && (S.lists.get(k)?.length > 0) && !S.localSnapshots.has(k);
+    if (!more && !indexComplete && !alreadyCompleteInMemory && account(accountId)?.receiveProtocol !== "pop3" && (virtual || !folder.startsWith("__"))) {
       const saved = await loadSavedPage(accountId, folder).catch(() => null);
       if (S.listSeq.get(k) !== seq || (account(accountId)?.receiveEpoch ?? 1) !== epoch) return;
       if (saved) {
@@ -645,7 +676,9 @@ async function loadList(accountId, folder, { more = false, force = false, forceR
       S.exhausted.delete(k);
       S.morePages.delete(k);
     }
-    for (const [real, msgs] of byFolder) loadPreviews(accountId, real, msgs);
+    for (const [real, msgs] of byFolder) {
+      if (isFolderVisibleInView(accountId, real)) loadPreviews(accountId, real, msgs);
+    }
   } catch (e) {
     if (S.listSeq.get(k) !== seq || (account(accountId)?.receiveEpoch ?? 1) !== epoch) return;
     S.listErrors.set(k, String(e));
@@ -988,7 +1021,53 @@ const PREVIEW_BATCH = 20;
 const PREVIEW_EAGER = 120;
 // 正在下载的邮件正文 { accountId, done }：同一账号的摘要批次先等它（最多几秒），不和读信抢带宽
 let opening = null;
+let prefetchViewTimer = null;
 const PREVIEW_YIELD_MS = 5000;
+const MAX_PREVIEW_CACHE_ENTRIES = 2000;
+
+function createFallbackViewCache() {
+  const entries = new Map();
+  let totalBytes = 0;
+  const maxEntries = 24, maxBytes = 32 * 1024 * 1024, maxSingleBytes = 8 * 1024 * 1024;
+  const keyOf = (s) => s?.accountId && s?.folder && s?.uid != null
+    ? `${s.accountId}|${Number.isSafeInteger(s.receiveEpoch) && s.receiveEpoch > 0 ? s.receiveEpoch : 1}|${s.folder}|${Number.isSafeInteger(s.uidValidity) && s.uidValidity > 0 ? s.uidValidity : 0}|${s.uid}`
+    : null;
+  const removeKey = (k) => { const e = entries.get(k); if (!e) return false; entries.delete(k); totalBytes = Math.max(0, totalBytes - e.bytes); return true; };
+  return {
+    get(s) { const k = keyOf(s), hit = k && entries.get(k); if (!hit) return null; entries.delete(k); entries.set(k, hit); return { ...hit.view, source: { ...hit.source } }; },
+    has(s) { const k = keyOf(s); return !!k && entries.has(k); },
+    put(s, v) {
+      const k = keyOf(s);
+      if (!k || !v || v.partial || v.downloadDeferred || v.localOnly || v.syncError || v.downloadError) return false;
+      const bytes = ((v.html?.length || 0) + (v.text?.length || 0) + (v.replyHtml?.length || 0) + (v.subject?.length || 0)) * 2 + 1024;
+      if (bytes > maxSingleBytes || bytes > maxBytes) { removeKey(k); return false; }
+      removeKey(k);
+      const src = { accountId: s.accountId, receiveEpoch: s.receiveEpoch || 1, folder: s.folder, uidValidity: s.uidValidity || 0, uid: s.uid };
+      entries.set(k, { source: src, view: { ...v, source: src }, bytes });
+      totalBytes += bytes;
+      for (const oldKey of entries.keys()) { if (entries.size <= maxEntries && totalBytes <= maxBytes) break; removeKey(oldKey); }
+      return true;
+    },
+    deleteMessage(accountId, folder, uid) { for (const [k, e] of [...entries]) if (e.source.accountId === accountId && e.source.folder === folder && e.source.uid === uid) removeKey(k); },
+    invalidateFolderGeneration(accountId, folder, keepUidValidity = null) { for (const [k, e] of [...entries]) if (e.source.accountId === accountId && e.source.folder === folder && (keepUidValidity == null || e.source.uidValidity !== keepUidValidity)) removeKey(k); },
+    invalidateAccount(accountId, keepEpoch = null) { for (const [k, e] of [...entries]) if (e.source.accountId === accountId && (keepEpoch == null || e.source.receiveEpoch !== keepEpoch)) removeKey(k); },
+    clear() { entries.clear(); totalBytes = 0; },
+    stats() { return { size: entries.size, totalBytes, maxEntries, maxBytes, maxSingleBytes }; },
+  };
+}
+const viewCache = window.MailBeaconBodyCache?.createViewCache?.() || createFallbackViewCache();
+S.viewCache = viewCache;
+
+function setPreviewCached(k, text) {
+  if (S.previews.has(k)) S.previews.delete(k);
+  S.previews.set(k, text);
+  if (S.previews.size > MAX_PREVIEW_CACHE_ENTRIES) {
+    for (const oldest of S.previews.keys()) {
+      S.previews.delete(oldest);
+      if (S.previews.size <= MAX_PREVIEW_CACHE_ENTRIES) break;
+    }
+  }
+}
 
 const previewKey = (accountId, folder, uid, epoch = 1, validity = 0) => `${key(key(accountId, folder), uid)}${validity ? `|${epoch}|${validity}` : ''}`;
 const messagePreviewKey = m => previewKey(m.accountId, m.folder, m.uid, m.receiveEpoch ?? 1, m.uidValidity || 0);
@@ -998,8 +1077,10 @@ async function loadPreviews(accountId, folder, msgs) {
   const folderKey = key(accountId, folder), generation = S.listSeq.get(folderKey) || 0;
   const validity = S.mailboxGenerations.get(folderKey) || msgs.find(m => m.uidValidity)?.uidValidity || 0;
   if (validity && !S.mailboxGenerations.has(folderKey)) S.mailboxGenerations.set(folderKey, validity);
+  const wasVisibleAtStart = isFolderVisibleInView(accountId, folder);
   const stale = () => (account(accountId)?.receiveEpoch ?? 1) !== epoch || (S.listSeq.get(folderKey) || 0) !== generation
-    || (validity && S.mailboxGenerations.get(folderKey) !== validity);
+    || (validity && S.mailboxGenerations.get(folderKey) !== validity)
+    || (wasVisibleAtStart && !isFolderVisibleInView(accountId, folder));
   const cacheKey = uid => previewKey(accountId, folder, uid, epoch, validity);
   const queuedKey = uid => `${epoch}|${generation}|${cacheKey(uid)}`;
   const need = msgs
@@ -1024,7 +1105,7 @@ async function loadPreviews(accountId, folder, msgs) {
         const texts = new Map(got.map((p) => [p.uid, p.text]));
         // 服务器没给摘要的（有的服务器不支持这段部分 FETCH）记成空串，
         // 免得每次重画列表都再请求一遍
-        for (const uid of chunk) S.previews.set(cacheKey(uid), texts.get(uid) || "");
+        for (const uid of chunk) setPreviewCached(cacheKey(uid), texts.get(uid) || "");
         paintPreviews();
       } catch (e) {
         console.warn("摘要加载失败", e);
@@ -1162,6 +1243,7 @@ function invalidateInboxGeneration(accountId, messages, folder = 'INBOX', reques
     S.localLoading.delete(k); S.morePages.delete(k); S.exhausted.delete(k); S.indexing.delete(k); S.listErrors.delete(k);
   }
   const prefix = key(accountId, folder) + '|';
+  viewCache.invalidateFolderGeneration(accountId, folder, validity);
   for (const k of [...S.previews.keys()]) if (k.startsWith(prefix)) S.previews.delete(k);
   for (const [id, arrived] of S.listArrivals) if (arrived.accountId === accountId && arrived.folder === folder && arrived.uidValidity !== validity) S.listArrivals.delete(id);
   for (const set of [S.removed, S.showImages]) for (const k of [...set]) if (k.startsWith(prefix)) set.delete(k);
@@ -1279,7 +1361,8 @@ function onMailEvent(ev) {
       if (previous) S.results.set("__search", { ...previous, hasMore: false, nextCursor: null });
       scheduleSearchRefresh();
     }
-    scheduleSidebarCounts({ accountId: a, remote: true, force: true });
+    viewCache.invalidateFolderGeneration(a, folder);
+    scheduleSidebarCounts({ accountId: a, remote: true, force: true, folders: [folder] });
     attachmentCenter?.scheduleRefresh();
     if (selected && affected.has(S.folder) && !S.activeSavedView) {
       refreshChangedFolder(a, S.folder);
@@ -1297,8 +1380,9 @@ function onMailEvent(ev) {
     if (!opened) return;
     S.msgProgress = ev.received;
     S.msgTotal = ev.total ?? null;
+    if (ev.resumed === true) S.msgResumed = true;
     const el = $(".dl-progress");
-    if (el) el.textContent = progressText(S.msgProgress, S.msgTotal);
+    if (el) el.textContent = progressText(S.msgProgress, S.msgTotal, S.msgResumed);
     return;
   }
   // 大邮件先出的文字版：整封还没到时先显示
@@ -1334,9 +1418,10 @@ function onMailEvent(ev) {
     return;
   }
   if (ev.type === "bulkDownload") {
+    const prevState = S.bulkDownloads[a]?.state;
     S.bulkEventSeq.set(a, (S.bulkEventSeq.get(a) || 0) + 1);
     S.bulkDownloads[a] = ev;
-    renderBulkDownloadStatus(a);
+    renderBulkDownloadStatus(a, { syncAccounts: prevState !== ev.state });
     // 全量下载开始时目录会被记成缓存来源：设置页上已经列着的话刷新一下
     if (ev.state === "preparing" && S.archives[a]) loadArchives(a);
     return;
@@ -1402,6 +1487,7 @@ function onMailEvent(ev) {
       if (ev.state === "online" && !S.folders[a]) loadFolders(a);
       break;
     case "inbox": {
+      if (Number.isSafeInteger(ev.flagsRevision)) live.unreadRevision = Math.max(live.unreadRevision || 0, ev.flagsRevision);
       // 首屏只有最新 100 封（服务器分页的第一页）：保留已经从本地索引导入的
       // 更早邮件，重连后不要把用户翻出来的列表打回第一页
       const k = key(a, "INBOX");
@@ -1412,10 +1498,11 @@ function onMailEvent(ev) {
       const older = current.filter((m) => !started.has(m.uid)
         && (m.uid < minUid || olderFlagsSnapshot(m, ev.flagsRevision)));
       S.lists.set(k, fresh.concat(older));
-      loadPreviews(a, "INBOX", fresh);
+      if (isFolderVisibleInView(a, "INBOX")) loadPreviews(a, "INBOX", fresh);
       break;
     }
     case "newMail": {
+      if (Number.isSafeInteger(ev.flagsRevision)) live.unreadRevision = Math.max(live.unreadRevision || 0, ev.flagsRevision);
       if (S.thread) S.thread.stale = true;
       const list = S.lists.get(key(a, "INBOX")) || [];
       const fresh = keepPresent(ev.messages).map(m => mergeConfirmedFlags(m, m, ev.flagsRevision));
@@ -1436,10 +1523,11 @@ function onMailEvent(ev) {
       visibleListSnapshot?.markNew(fresh);
       // During a drag keep pointer targets fixed; release adds the arrivals.
       if (batchDrag) currentList();
-      loadPreviews(a, "INBOX", fresh);
+      if (isFolderVisibleInView(a, "INBOX")) loadPreviews(a, "INBOX", fresh);
       break;
     }
     case "flags": {
+      if (Number.isSafeInteger(ev.flagsRevision)) live.unreadRevision = Math.max(live.unreadRevision || 0, ev.flagsRevision);
       const byUid = new Map(ev.items.map((f) => [f.uid, f]));
       const list = S.lists.get(key(a, "INBOX")) || [];
       const kept = [];
@@ -1487,10 +1575,16 @@ function onMailEvent(ev) {
       }
       break;
     }
-    case "unread":
+    case "unread": {
+      const unreadRev = ev.flagsRevision ?? ev.flags_revision;
+      if (Number.isSafeInteger(unreadRev)) {
+        if (Number.isSafeInteger(live.unreadRevision) && unreadRev < live.unreadRevision) break;
+        live.unreadRevision = unreadRev;
+      }
       live.unread = ev.count;
       updateBadge();
       break;
+    }
     case "ruleError": {
       // 目标文件夹被删了时每封新邮件都会失败一次；十分钟内同样的错误只提示一次
       const text = `${account(ev.accountId)?.email || ""}：${ev.detail}`;
@@ -1746,12 +1840,15 @@ function rowHtml(g, grouped, multi) {
   const checked = MS().state(g,S.batch);
   const snooze=window.MailBeaconProductivity?.snoozeFor(m,S.mailReminders);
   const pendingFlag = (g.items || [m]).map(item => S.flagOperations.get(MS().key(item))).find(Boolean);
-  return `<div class="mail-row ${S.batchMode?"selectable":""} ${checked!=="none"?"batch-selected":""}">${S.batchMode ? `<button class="mail-checkbox" role="checkbox" aria-checked="${checked==="mixed"?"mixed":checked==="all"}" aria-label="选择 ${esc(m.subject||"无主题")}" data-select-mail="${esc(MS().key(m))}">${checked==="all"?icon("check"):checked==="mixed"?icon("minus"):""}</button>` : ""}<button class="row ${unread ? "unread" : ""} ${sel ? "sel" : ""}" data-open="${esc(m.accountId)}|${m.uid}|${esc(m.folder)}"${S.batchMode ? ` aria-pressed="${checked!=="none"}"` : ""}${g.count > 1 ? ` aria-label="${esc(`${who}，${m.subject || "(无主题)"}，会话共 ${g.count} 封${unread ? `，${g.unread} 封未读` : ""}`)}"` : ""}>
-    ${unread ? '<span class="unread-dot"></span>' : ""}
+  const displayUnread = pendingFlag?.action === "seen" ? !pendingFlag.value : unread;
+  const displayFlagged = pendingFlag?.action === "flagged" ? !!pendingFlag.value : !!g.flagged;
+  const isMoving = S.moving.has(messageKey(m));
+  return `<div class="mail-row ${S.batchMode?"selectable":""} ${checked!=="none"?"batch-selected":""} ${isMoving?"is-moving":""}">${S.batchMode ? `<button class="mail-checkbox" role="checkbox" aria-checked="${checked==="mixed"?"mixed":checked==="all"}" aria-label="选择 ${esc(m.subject||"无主题")}" data-select-mail="${esc(MS().key(m))}">${checked==="all"?icon("check"):checked==="mixed"?icon("minus"):""}</button>` : ""}<button class="row ${displayUnread ? "unread" : ""} ${sel ? "sel" : ""}" data-open="${esc(m.accountId)}|${m.uid}|${esc(m.folder)}"${S.batchMode ? ` aria-pressed="${checked!=="none"}"` : ""}${g.count > 1 ? ` aria-label="${esc(`${who}，${m.subject || "(无主题)"}，会话共 ${g.count} 封${displayUnread ? `，${g.unread} 封未读` : ""}`)}"` : ""}>
+    ${displayUnread ? '<span class="unread-dot"></span>' : ""}
     <div class="l1"><span class="from">${searchText(who)}${g.count > 1 ? `<span class="thread-count" aria-hidden="true">${g.count}</span>` : ""}</span><span class="date">
-      ${snooze ? `<span class="snooze-badge" title="稍后处理：${esc(fmtDate(snooze.dueAt,true))}" aria-label="稍后处理：${esc(fmtDate(snooze.dueAt,true))}">◷ ${esc(fmtDate(snooze.dueAt))}</span>` : ""}${pendingFlag ? `<span class="flag-saving" role="status" aria-label="${flagProgressLabel(pendingFlag)}" title="${flagProgressLabel(pendingFlag)}">${icon("refresh")}</span>` : ""}${g.flagged ? icon("star", "star") : ""}${g.attachment ? icon("clip") : ""}
+      ${snooze ? `<span class="snooze-badge" title="稍后处理：${esc(fmtDate(snooze.dueAt,true))}" aria-label="稍后处理：${esc(fmtDate(snooze.dueAt,true))}">◷ ${esc(fmtDate(snooze.dueAt))}</span>` : ""}${pendingFlag ? `<span class="flag-saving" role="status" aria-label="${flagProgressLabel(pendingFlag)}" title="${flagProgressLabel(pendingFlag)}">${icon("refresh")}</span>` : ""}${displayFlagged ? icon("star", "star") : ""}${g.attachment ? icon("clip") : ""}
       ${multi ? `<span class="acct-dot" style="background:${accountColor(account(m.accountId))}" title="${esc(account(m.accountId)?.email || "")}"></span>` : ""}${esc(fmtDate(m.date))}</span></div>
-    <div class="l2"><span class="subj">${searchText(m.subject || "(无主题)")}</span><span class="prev">${searchText(prev)}</span></div>${rowActionsHtml(m, g, unread)}
+    <div class="l2"><span class="subj">${searchText(m.subject || "(无主题)")}</span><span class="prev">${searchText(prev)}</span></div>${rowActionsHtml(m, g, displayUnread)}
   </button></div>`;
 }
 
@@ -2906,11 +3003,20 @@ function fmtBytes(n) {
 }
 
 /** 连接和协议读取也会产生进度字节，不能把等待一律称为下载。 */
-function progressText(received, total) {
+function progressText(received, total, resumed = false) {
   if (!received) return "正在打开邮件…";
   // 收到的字节里还有命令往返和先取的正文，可能略多于整封大小
   if (total) received = Math.min(received, total);
-  return `正在加载 ${fmtBytes(received)}${total ? ` / ${fmtBytes(total)}` : ""}`;
+  const verb = resumed ? "继续加载" : "正在加载";
+  return `${verb} ${fmtBytes(received)}${total ? ` / ${fmtBytes(total)}` : ""}`;
+}
+
+function sameOpenSelection(a, b) {
+  if (!a || !b) return false;
+  if (a.accountId !== b.accountId || a.folder !== b.folder || a.uid !== b.uid || !!a.localOnly !== !!b.localOnly) return false;
+  if ((a.receiveEpoch || 1) !== (b.receiveEpoch || 1)) return false;
+  if ((a.uidValidity || 0) !== (b.uidValidity || 0)) return false;
+  return true;
 }
 
 function openMessage(sel, options) { return guardComposeNavigation(() => openMessageNow(sel, options), sel); }
@@ -2921,9 +3027,23 @@ async function openMessageNow(sel, { forceOnline = false, focusRow = false, alig
   // A refreshed list is authoritative about offline availability. An old
   // selection must not pin a reconnected message to the local-only path.
   sel = { ...current, ...sel, localOnly: !forceOnline && !!(current ? current.localOnly : sel.localOnly) };
+  // 连点同一封正在打开的邮件时直接复用在途请求，避免自断后端 reader 连接（SYNC-5.2）
+  if (!forceOnline && opening?.inFlight && sameOpenSelection(opening.sel, sel) && (!downloadFull || opening.downloadFull)) {
+    revealSelectedRow({ align: alignRow });
+    if (focusRow) $("#list .row.sel")?.focus({ preventScroll: true });
+    return opening.done;
+  }
+  clearTimeout(prefetchViewTimer);
+  prefetchViewTimer = null;
+  const knownSource = !forceOnline && !downloadFull && !sel.localOnly ? window.MailBeaconSearch?.source(sel) : null;
+  const hotView = knownSource && (account(sel.accountId)?.receiveEpoch ?? 1) === (knownSource.receiveEpoch ?? 1)
+    ? viewCache.get(knownSource) : null;
   const partial = (forceOnline || downloadFull) && S.msg?.partial && !S.msg.localOnly
-    && sameMailSource(S.msg.source, window.MailBeaconSearch.source(sel))
+    && sameMailSource(S.msg.source, window.MailBeaconSearch?.source(sel))
     ? { ...S.msg, downloadDeferred: false, downloadError: undefined } : null;
+  const prewarmed = hotView
+    ? { ...hotView, source: { ...knownSource }, localOnly: true, syncing: true, receiptTo: null }
+    : null;
   cancelReaderScroll();
   hideReaderHint({ immediate: true });
   const seq = ++openSeq;
@@ -2931,24 +3051,27 @@ async function openMessageNow(sel, { forceOnline = false, focusRow = false, alig
   visibleListSnapshot?.acknowledge(sel);
   readerEntry = { key: messageKey(sel), seq, startedAt: null };
   readerHintOpening = { key: messageKey(sel), seq };
-  S.msg = partial;
   S.msgProgress = 0;
   S.msgTotal = null;
+  S.msgResumed = false;
   S.msgError = "";
-  const m = findMsg(sel);
+  S.msg = prewarmed || partial;
   if (S.threads) showListedThread(sel); else S.thread = null;
   render();
   revealSelectedRow({ align: alignRow });
   if (focusRow) $("#list .row.sel")?.focus({ preventScroll: true });
-  const download = { accountId: sel.accountId, done: fetchMessage(sel, seq, { downloadFull }) };
+  const download = { accountId: sel.accountId, sel: { ...sel }, downloadFull: !!downloadFull, inFlight: true, done: null };
+  download.done = fetchMessage(sel, seq, { downloadFull, prewarmedView: prewarmed });
   opening = download;
   try {
     await download.done;
   } finally {
+    download.inFlight = false;
     if (opening === download) opening = null;
     if (seq === openSeq) {
       S.msgProgress = 0;
       S.msgTotal = null;
+      S.msgResumed = false;
     }
   }
 }
@@ -2957,7 +3080,7 @@ function sameMailSource(a, b) {
   return !!a && !!b && ["accountId", "receiveEpoch", "folder", "uidValidity", "uid"].every(k => a[k] === b[k]);
 }
 
-async function fetchMessage(sel, seq, { downloadFull = false } = {}) {
+async function fetchMessage(sel, seq, { downloadFull = false, prewarmedView = null } = {}) {
   const source = window.MailBeaconSearch.source(sel);
   const cacheGeneration = bodyCacheClearedSeq.get(sel.accountId) || 0;
   const seenIntent = S.seenIntents.get(MS().key(sel));
@@ -2978,8 +3101,10 @@ async function fetchMessage(sel, seq, { downloadFull = false } = {}) {
   };
   // A flag validation must not hide an already opened body if its disk copy
   // has since been removed. Reuse only a complete view with this exact source.
-  let cached = !stale() && S.msg?.localOnly && !S.msg.partial && sameMailSource(source, S.msg.source)
-    ? { ...S.msg, receiptTo: null } : null;
+  let cached = prewarmedView
+    ? { ...prewarmedView, receiptTo: null }
+    : (!stale() && S.msg?.localOnly && !S.msg.partial && sameMailSource(source, S.msg.source)
+      ? { ...S.msg, receiptTo: null } : null);
   try {
     const localFolder = ["__local_drafts", "__outbox"].includes(sel.folder);
     const pop3 = account(sel.accountId)?.receiveProtocol === "pop3";
@@ -2994,7 +3119,7 @@ async function fetchMessage(sel, seq, { downloadFull = false } = {}) {
       // must not hold up a body that is already available from the server.
       const localProbe = sel.localOnly ? null : invoke("get_message_ref", { source, localOnly: true })
         .then(result => {
-          if (onlineDone || stale() || (bodyCacheClearedSeq.get(sel.accountId) || 0) !== cacheGeneration) return;
+          if (prewarmedView || onlineDone || stale() || (bodyCacheClearedSeq.get(sel.accountId) || 0) !== cacheGeneration) return;
           cached = { ...snapshotView(result), localOnly: true, syncing: true, receiptTo: null };
           S.msg = cached;
           S.msgError = "";
@@ -3012,6 +3137,8 @@ async function fetchMessage(sel, seq, { downloadFull = false } = {}) {
       } finally { onlineDone = true; }
       if (stale()) return;
       if (result.localOnly && (bodyCacheClearedSeq.get(sel.accountId) || 0) !== cacheGeneration) {
+        cached = null;
+        S.msg = null;
         throw new Error("本机缓存已清理，请重新打开邮件");
       }
       v = { ...snapshotView(result), syncing: false };
@@ -3027,6 +3154,9 @@ async function fetchMessage(sel, seq, { downloadFull = false } = {}) {
       updateBadge();
     }
     patchMsg(sel.accountId, sel.folder, sel.uid, { localOnly: !!v.localOnly }, source);
+    if (!v.localOnly && !v.partial && !v.downloadDeferred && !v.syncError && source) {
+      viewCache.put(source, v);
+    }
     if (!v.localOnly && !v.partial) { if (S.threads) loadThread(sel); prefetchNext(); }
   } catch (e) {
     if (stale()) return;
@@ -3040,12 +3170,52 @@ async function fetchMessage(sel, seq, { downloadFull = false } = {}) {
   if (!stale()) render();
 }
 
-/** 看信时把列表里的下一封先下到本地缓存，按 ↓ 时就不用等。 */
+/** 看信时优先按 Space/J/K 路径把后续未读及相邻邮件预热到本地与前端视图缓存，切换时零延迟。 */
 function prefetchNext() {
-  const { items, index } = listEntries();
-  const next = index >= 0 ? items[index + 1] : null;
-  if (!next) return;
-  invoke("prefetch_message", { accountId: next.accountId, folder: next.folder, uid: next.uid }).catch(() => {});
+  clearTimeout(prefetchViewTimer);
+  prefetchViewTimer = null;
+  const { items, index, entries } = listEntries();
+  if (index < 0) return;
+  const unreadAhead = entries.slice(index + 1).find((e) => e.unread)?.target || null;
+  const primary = unreadAhead || items[index + 1] || null;
+  if (primary) {
+    invoke("prefetch_message", { accountId: primary.accountId, folder: primary.folder, uid: primary.uid }).catch(() => {});
+  }
+  const capturedSeq = openSeq;
+  const seenKeys = new Set();
+  const viewTargets = [];
+  for (const candidate of [unreadAhead, items[index + 1], items[index - 1]]) {
+    if (!candidate || candidate.localOnly) continue;
+    const acct = account(candidate.accountId);
+    if (!acct || acct.receiveProtocol === "pop3") continue;
+    const src = window.MailBeaconSearch?.source(candidate);
+    if (!src || viewCache.has(src)) continue;
+    const k = messageKey(src);
+    if (seenKeys.has(k)) continue;
+    seenKeys.add(k);
+    viewTargets.push(src);
+    if (viewTargets.length >= 2) break;
+  }
+  if (!viewTargets.length) return;
+  prefetchViewTimer = setTimeout(async () => {
+    prefetchViewTimer = null;
+    for (const src of viewTargets) {
+      if (capturedSeq !== openSeq) return;
+      const clearedBefore = bodyCacheClearedSeq.get(src.accountId) || 0;
+      try {
+        const view = await invoke("prefetch_message_view", { source: src });
+        if (capturedSeq !== openSeq) return;
+        if ((bodyCacheClearedSeq.get(src.accountId) || 0) !== clearedBefore) continue;
+        if ((account(src.accountId)?.receiveEpoch ?? 1) !== src.receiveEpoch) continue;
+        if (view && typeof view === "object" && !view.partial && !view.downloadDeferred && !view.localOnly) {
+          viewCache.put(src, { ...view, source: { ...src }, localOnly: false });
+        }
+      } catch {
+        // 后端尚未注册或网络取消时静默跳过，保留原 prefetch_message 保底
+      }
+    }
+  }, 150);
+  prefetchViewTimer?.unref?.();
 }
 
 /** 上一封/下一封按列表里的行走：会话模式下一行是一个会话。 */
@@ -3342,7 +3512,16 @@ function refreshOperationSources(items, target, { action = null, results = [], f
     }
   }
   for (const {id,folder,verify} of folders.values()) loadList(id,folder,{force:true,...(verify ? {forceRefresh:true} : {})});
-  for (const id of new Set([...folders.values()].map(f => f.id))) scheduleSidebarCounts({ accountId: id, remote: !["seen", "flagged"].includes(action), force: true });
+  const realFoldersByAccount = new Map();
+  for (const { id, folder } of folders.values()) {
+    if (!folder || folder.startsWith("__") || window.MailBeaconViews.isVirtual(folder)) continue;
+    if (!realFoldersByAccount.has(id)) realFoldersByAccount.set(id, []);
+    realFoldersByAccount.get(id).push(folder);
+  }
+  for (const id of new Set([...folders.values()].map(f => f.id))) {
+    const affected = realFoldersByAccount.get(id);
+    scheduleSidebarCounts({ accountId: id, remote: !["seen", "flagged"].includes(action), force: true, ...(affected?.length ? { folders: affected } : {}) });
+  }
 }
 function showOperationOutcome(result) {
   S.lastOperation = result;
@@ -3453,6 +3632,9 @@ async function runMailOperation(action, messages, {value=null,target=null,quiet=
       if (action === "seen" || action === "flagged") {
         const changed = current[action] !== appliedValue;
         patchMsg(source.accountId,source.folder,source.uid,{[action]:appliedValue},source);
+        if (action === "seen" && Number.isSafeInteger(item.flagsRevision) && S.live[source.accountId]) {
+          S.live[source.accountId].unreadRevision = Math.max(S.live[source.accountId].unreadRevision || 0, item.flagsRevision);
+        }
         if (changed && action==="seen" && source.folder==="INBOX" && S.live[source.accountId]) S.live[source.accountId].unread=Math.max(0,S.live[source.accountId].unread+(appliedValue?-1:1));
       } else {
         S.removed.add(messageKey(source));
@@ -3766,8 +3948,23 @@ function openSendRecords() {
   return window.MailBeaconSendRecords?.open({
     overlay: $("#overlay"), invoke, accountId: S.acct === "all" ? null : S.acct,
     onBufferAction: bufferAction,
-    onCheck: async (id) => {
+    onCheck: async (id, record) => {
       try {
+        if (record?.id) {
+          try {
+            const verified = await invoke("verify_unknown_send", { id: record.id, sendId: record.id });
+            if (verified?.id) {
+              onSendRecord(verified);
+              if (verified.status === "accepted") {
+                const msg = "已在服务器「已发送」中核对确认邮件已送达";
+                toast(msg);
+                return msg;
+              }
+            }
+          } catch {
+            // 后端命令未就绪或离线无法直接对账时回退至跳转已发送目录人工核查
+          }
+        }
         await loadFolders(id, { report: true });
         const sent = folderByRole(id, "sent");
         if (!sent) return fail("此账户没有已发送文件夹，可在邮箱网页版核查；发送记录查不到不代表没有发送");
@@ -4814,6 +5011,16 @@ function openCompose(d = {}) {
   sheet._originalDraft = d.draftRef || null;
   sheet._autosave = window.MailPulseDraft.createAutosaver({
     delay: DRAFT_AUTOSAVE_MS,
+    timers: {
+      setTimeout: (fn, baseDelay) => {
+        const totalAttBytes = (sheet._attachments || []).reduce((sum, a) => sum + (Number(a?.size) || 0), 0);
+        const effectiveDelay = totalAttBytes > LARGE_DRAFT_ATTACHMENT_BYTES ? LARGE_DRAFT_AUTOSAVE_MS : baseDelay;
+        const handle = setTimeout(fn, effectiveDelay);
+        handle?.unref?.();
+        return handle;
+      },
+      clearTimeout: (id) => clearTimeout(id),
+    },
     save: (_snapshot, previous) => invoke("save_draft", { draft: buildDraft(sheet), previous }),
     onSaved: (ref) => { draftSaved(ref); setComposeHint(sheet, `草稿已保存 ${fmtDate(Date.now())}`); if (sheet.isConnected) persistComposeSession(sheet).catch(() => {}); },
     onError: (e) => setComposeHint(sheet, `草稿保存失败：${e}`),
@@ -5532,6 +5739,8 @@ function composeValues(sheet, { full = true } = {}) {
 }
 
 const DRAFT_AUTOSAVE_MS = 30000;
+const LARGE_DRAFT_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+const LARGE_DRAFT_AUTOSAVE_MS = 120000;
 const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 
 function setComposeHint(sheet, text) {
@@ -5876,6 +6085,8 @@ async function sendCompose({ allowEmptySubject = false, allowMissingAttachment =
   hint.textContent = sendAt ? "正在保存定时邮件…" : "正在保存到发送队列…";
   btn.innerHTML = sendAt ? `${icon("clock")}保存中…` : `${icon("sent")}发送中…`;
   let settingsReady = !!sendAt;
+  const hadSendIdBeforeAttempt = !!sheet._sendId;
+  let enqueuedPersisted = false;
   try {
     const undoSeconds = sendAt ? null : await confirmedSendBufferSeconds();
     settingsReady = true;
@@ -5888,7 +6099,25 @@ async function sendCompose({ allowEmptySubject = false, allowMissingAttachment =
       const createId = () => globalThis.crypto?.randomUUID?.() || `send-${Date.now()}-${Math.random().toString(36).slice(2)}`;
       if (window.MailBeaconSendRecords) window.MailBeaconSendRecords.submissionId(sheet, draft, createId);
       else sheet._sendId ||= createId();
-      const result = await invoke("enqueue_send", { draft, draftRefs, requestId: sheet._sendId, composeSessionId: sheet._session?.id || sheet._sendId, composeRevision: sheet._session?.revision || 1, undoSeconds, followupSeconds: draft.followupSeconds || null });
+      let result;
+      try {
+        result = await invoke("enqueue_send", { draft, draftRefs, requestId: sheet._sendId, composeSessionId: sheet._session?.id || sheet._sendId, composeRevision: sheet._session?.revision || 1, undoSeconds, followupSeconds: draft.followupSeconds || null });
+      } catch (enqueueErr) {
+        // enqueue_send 仅做本机校验与入队从不发 SMTP：若本机尚未持久化该请求记录，必须解锁 _sendId 允许用户修正后重发（SEND-3）
+        const currentId = sheet._sendId;
+        let persisted = !!currentId && (S.bufferRecords || []).some((r) => r.id === currentId || r.requestId === currentId);
+        if (!persisted && currentId) {
+          const rows = await invoke("list_send_records", { accountId: draft.accountId || null, offset: 0 }).catch(() => null);
+          if (Array.isArray(rows)) persisted = rows.some((r) => r.id === currentId || r.requestId === currentId);
+        }
+        enqueuedPersisted = persisted;
+        if (!persisted && !hadSendIdBeforeAttempt) {
+          sheet._sendId = null;
+          sheet._sendFingerprint = null;
+        }
+        throw enqueueErr;
+      }
+      enqueuedPersisted = true;
       onSendRecord(result);
       if (!result || !["buffered", "paused", "submitting", "accepted", "rejected", "unknown", "cancelled"].includes(result.status)) {
         throw new Error("发送结果未确认，请先在发送记录中核对");
@@ -5916,7 +6145,9 @@ async function sendCompose({ allowEmptySubject = false, allowMissingAttachment =
   } catch (e) {
     const message = settingsReady ? String(e) : `无法读取发送设置，邮件未发送：${String(e)}`;
     fail(message);
-    sheet._submitError = settingsReady ? `发送结果未确认：${message}。可在侧栏“发送记录”中检查；不要另开邮件盲目重发。` : message;
+    sheet._submitError = settingsReady && (enqueuedPersisted || hadSendIdBeforeAttempt || sendAt)
+      ? (sendAt ? message : `发送结果未确认：${message}。可在侧栏“发送记录”中检查；不要另开邮件盲目重发。`)
+      : message;
     sheet._autosave.resume();
   } finally {
     sheet.dataset.busy = "false";
@@ -6082,6 +6313,7 @@ function adoptRepairedAccount(next) {
   const old = account(next.id);
   S.accounts = S.accounts.map(a => a.id === next.id ? next : a);
   if ((next.receiveEpoch || 1) !== (old?.receiveEpoch || 1)) {
+    viewCache.invalidateAccount(next.id, next.receiveEpoch || 1);
     window.MailBeaconAttachments?.closePreview();
     attachmentCenter?.dispose(); attachmentCenter=null;
     const belongs = k => k.startsWith(next.id + '|');
@@ -6804,7 +7036,7 @@ function changeBulkDownloadInheritance(section, enabled) {
   renderBulkDownloadStatus(accountId);
 }
 
-function renderBulkDownloadStatus(accountId) {
+function renderBulkDownloadStatus(accountId, { syncAccounts = true } = {}) {
   const overlay = $("#overlay");
   if (!overlay) return;
   for (const section of overlay.querySelectorAll(".bulk-download-section")) {
@@ -6859,7 +7091,7 @@ function renderBulkDownloadStatus(accountId) {
     error.textContent = S.bulkErrors.get(id) || "";
     error.hidden = !error.textContent;
   }
-  renderSettingsAccounts(accountId);
+  if (syncAccounts) renderSettingsAccounts(accountId);
 }
 
 async function startBulkDownload(section) {
@@ -6943,6 +7175,7 @@ const bodyCacheClearedSeq = new Map();
 function onBodyCacheCleared(event) {
   const id = event?.accountId, acct = account(id);
   if (!acct || event.receiveEpoch !== (acct.receiveEpoch ?? 1)) return;
+  viewCache.invalidateAccount(id);
   bodyCacheClearedSeq.set(id, (bodyCacheClearedSeq.get(id) || 0) + 1);
   bodyCacheSeq.set(id, (bodyCacheSeq.get(id) || 0) + 1);
   // S.msg is the actively displayed view, not a reusable multi-mail body cache.
@@ -7570,6 +7803,7 @@ document.addEventListener("click", async (e) => {
     try {
       await invoke("remove_account", { accountId: a.id });
       ++openSeq; ++S.threadSeq;
+      viewCache.invalidateAccount(a.id);
       window.MailBeaconAttachments?.closePreview();
       attachmentCenter?.dispose(); attachmentCenter = null; attachmentCenterScope = "";
       S.attachmentPreviewMail = null;
@@ -8870,8 +9104,15 @@ function onSendRecord(record) {
   const previous=S.bufferRecords.find(r=>r.id===record.id);
   if(previous && (previous.version||0)>(record.version||0))return;
   S.bufferRecords=S.bufferRecords.filter(r=>r.id!==record.id).concat(record); renderSendBuffer();
-  scheduleSidebarCounts({ accountId: record.accountId, remote: record.status === "accepted", force: true });
-  if(record.status==='accepted'&&previous?.status!=='accepted'){toast(record.copyStatus==='saved'?'服务器已接受邮件':'服务器已接受邮件，已发送副本待同步');if(S.thread)S.thread.stale=true;}
+  const sentFolder = record.status === "accepted" ? folderByRole(record.accountId, "sent")?.path : null;
+  scheduleSidebarCounts({
+    accountId: record.accountId,
+    remote: record.status === "accepted" && record.copyStatus === "saved",
+    force: true,
+    ...(sentFolder ? { folders: [sentFolder] } : {}),
+  });
+  const copyTerminal = ['saved', 'not_applicable', 'notApplicable', 'skipped'].includes(record.copyStatus);
+  if(record.status==='accepted'&&previous?.status!=='accepted'){toast(copyTerminal?'服务器已接受邮件':'服务器已接受邮件，已发送副本待同步');if(S.thread)S.thread.stale=true;}
   if(['unknown','rejected','paused'].includes(record.status)&&previous?.status!==record.status)toast(window.MailBeaconSendRecords.statusLabel(record),true);
 }
 function renderSendBuffer() {
@@ -8930,6 +9171,9 @@ document.addEventListener('visibilitychange',()=>{if(document.documentElement)do
     window.addEventListener("resize", () => {
       S.ui.listWidth = clampListWidth(S.ui.listWidth);
       applyLayout();
+    });
+    window.addEventListener("online", () => {
+      invoke("notify_network_change").catch(() => {});
     });
   }
   if (typeof MutationObserver === "function" && $("#overlay")) {
