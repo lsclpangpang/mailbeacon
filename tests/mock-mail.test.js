@@ -288,3 +288,62 @@ test('browser preview scans a stable total before saving and processed totals in
   assert.ok(events.filter(e => e.state === 'scanning').every(e => e.savedCount === 0 && e.processedCount === 0));
   assert.ok(events.filter(e => e.state === 'downloading').every(e => e.totalCount === final.totalCount));
 });
+
+test('browser preview strips proxy passwords, tracks hasPassword and exposes open_link', async () => {
+  const context = vm.createContext({
+    window: {}, location: { search: '' }, document: {},
+    setTimeout: fn => { fn(); }, structuredClone,
+  });
+  vm.runInContext(fs.readFileSync(require.resolve('../ui/mock.js'), 'utf8'), context);
+  const invoke = context.window.__TAURI__.core.invoke;
+
+  assert.equal(await invoke('open_link', { url: 'https://myaccount.google.com/apppasswords' }), null);
+
+  const initial = (await invoke('snapshot')).accounts[0];
+  assert.deepEqual(initial.proxy, { enabled: false, kind: 'socks5', host: '', port: 0, username: '', hasPassword: false });
+
+  await assert.rejects(invoke('update_account_connection', {
+    accountId: 'a1',
+    input: { proxy: { enabled: true, kind: 'socks5', host: '127.0.0.1', port: 7897, username: '', password: 'secret', clearPassword: false } },
+  }), /同时填写代理用户名/);
+
+  const saved = await invoke('update_account_connection', {
+    accountId: 'a1',
+    input: {
+      imapHost: initial.imapHost, imapPort: initial.imapPort,
+      smtpHost: initial.smtpHost, smtpPort: initial.smtpPort,
+      proxy: { enabled: true, kind: 'http', host: '[::1]', port: 8080, username: 'alice', password: 'proxy-secret', clearPassword: false },
+    },
+  });
+  assert.equal(saved.receiveEpoch, initial.receiveEpoch);
+  assert.equal(saved.connectionRevision, initial.connectionRevision + 1);
+  assert.deepEqual(saved.proxy, { enabled: true, kind: 'http', host: '::1', port: 8080, username: 'alice', hasPassword: true });
+  assert.equal('password' in saved.proxy, false);
+  assert.equal('clearPassword' in saved.proxy, false);
+
+  const kept = await invoke('update_account_connection', {
+    accountId: 'a1',
+    input: { proxy: { enabled: true, kind: 'http', host: '::1', port: 8080, username: 'alice', password: '', clearPassword: false } },
+  });
+  assert.equal(kept.proxy.hasPassword, true);
+
+  const cleared = await invoke('update_account_connection', {
+    accountId: 'a1',
+    input: { proxy: { enabled: true, kind: 'http', host: '::1', port: 8080, username: 'alice', password: '', clearPassword: true } },
+  });
+  assert.equal(cleared.proxy.hasPassword, false);
+
+  context.window.__mockAllowAddAccount = true;
+  const added = await invoke('add_account', {
+    input: {
+      kind: 'gmail', email: 'new@gmail.com', password: 'abcdefghijklmnop', name: 'New Gmail',
+      proxy: { enabled: true, kind: 'socks5', host: '127.0.0.1', port: 7897, username: 'bob', password: 'bob-secret' },
+    },
+  });
+  assert.equal('password' in added, false);
+  assert.deepEqual(added.proxy, { enabled: true, kind: 'socks5', host: '127.0.0.1', port: 7897, username: 'bob', hasPassword: true });
+  assert.equal('password' in added.proxy, false);
+  const snap = (await invoke('snapshot')).accounts.find(a => a.id === added.id);
+  assert.equal('password' in snap.proxy, false);
+  assert.equal(snap.proxy.hasPassword, true);
+});

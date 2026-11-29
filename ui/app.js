@@ -65,14 +65,34 @@ const icon = (name, cls = "") => `<svg class="i ${cls}" viewBox="0 0 24 24">${IC
 
 const ROLE_ICON = { inbox: "inbox", drafts: "draft", sent: "sent", all: "mail", junk: "junk", trash: "trash", archive: "archive", other: "folder", outbox: "clock" };
 const X = () => window.MailBeaconExtras;
+const GMAIL_APP_PASSWORD_URL = "https://myaccount.google.com/apppasswords";
 const KINDS = [
   { id: "exmail", label: "腾讯企业邮", hint: "网页版 设置 → 客户端设置 → 开启 IMAP/SMTP；开了「安全登录」的需要生成客户端专用密码。" },
   { id: "qq", label: "QQ 邮箱", hint: "网页版 设置 → 账号 → 开启 IMAP/SMTP 服务 → 生成授权码。" },
   { id: "163", label: "网易 163", hint: "网页版 设置 → POP3/SMTP/IMAP → 开启 IMAP/SMTP → 新增授权密码。" },
   { id: "126", label: "网易 126", hint: "网页版 设置 → POP3/SMTP/IMAP → 开启 IMAP/SMTP → 新增授权密码。" },
-  { id: "gmail", label: "Gmail", hint: "先开启两步验证，再到 myaccount.google.com/apppasswords 生成应用专用密码。" },
+  {
+    id: "gmail",
+    label: "Gmail",
+    hintParts: [
+      "先开启两步验证，再前往 ",
+      { label: "myaccount.google.com/apppasswords", url: GMAIL_APP_PASSWORD_URL },
+      " 生成 16 位应用专用密码（可直接粘贴带空格的密码，会自动去空格）。若同浏览器登录多个 Google 账号看不到入口，请用无痕窗口登录目标账号打开。",
+    ],
+  },
   { id: "custom", label: "其他", hint: "填写服务器地址。SMTP 端口 587 走 STARTTLS，465 等其他端口走 SSL。" },
 ];
+function kindHintHtml(kindId) {
+  const k = KINDS.find((x) => x.id === kindId);
+  if (!k) return "";
+  if (Array.isArray(k.hintParts)) {
+    return k.hintParts.map((part) => typeof part === "string"
+      ? esc(part)
+      : `<a href="${esc(part.url)}" data-link="${esc(part.url)}" class="hint-link">${esc(part.label)}</a>`
+    ).join("");
+  }
+  return esc(k.hint || "");
+}
 const PALETTE = ["#2f6fec", "#d6409f", "#12a594", "#e5484d", "#8e4ec6", "#f76b15", "#0090ff", "#30a46c", "#ab4aba", "#e54666"];
 
 // ---------------------------------------------------------------------------
@@ -4912,21 +4932,74 @@ async function sendCompose({ allowEmptySubject = false, sendAt = null } = {}) {
 
 let formKind = "qq";
 let formReceiveProtocol = "imap";
+function formControl(form, name) {
+  return form?.elements?.namedItem?.(name) || form?.elements?.[name] || form?.[name] || null;
+}
+
+function proxyFormSection(proxy = null, { idPrefix = "acct", repair = false } = {}) {
+  const p = proxy || {};
+  const enabled = !!p.enabled;
+  const kind = p.kind === "http" ? "http" : "socks5";
+  const host = p.host || "";
+  const port = p.port ? String(p.port) : "";
+  const username = p.username || "";
+  const hasPassword = repair && !!p.hasPassword;
+  const kindId = `${idPrefix}-proxy-kind`;
+  return `<label>网络代理</label><label class="proxy-toggle"><input name="proxyEnabled" type="checkbox"${enabled ? " checked" : ""}>为此邮箱单独使用代理</label>
+      <div class="proxy-fields"${enabled ? "" : " hidden"}>
+        <label for="${esc(kindId)}">代理类型</label><select name="proxyKind" id="${esc(kindId)}"><option value="socks5" data-description="通用代理，由代理端解析域名"${kind !== "http" ? " selected" : ""}>SOCKS5</option><option value="http" data-description="HTTP CONNECT 隧道代理"${kind === "http" ? " selected" : ""}>HTTP</option></select>
+        <label>代理地址</label><div class="pair"><input name="proxyHost" value="${esc(host)}" placeholder="127.0.0.1" spellcheck="false" autocomplete="off" aria-label="代理主机"${enabled ? " required" : ""}><input name="proxyPort" type="number" min="1" max="65535" value="${esc(port)}" placeholder="7897" inputmode="numeric" aria-label="代理端口"${enabled ? " required" : ""}></div>
+        <label>代理账号</label><input name="proxyUsername" value="${esc(username)}" placeholder="可选，无认证留空" spellcheck="false" autocomplete="off">
+        <label>代理密码</label><div class="connection-password"><input name="proxyPassword" type="password" placeholder="${hasPassword ? "已保存代理密码；留空保持不变" : "可选，无认证留空"}" autocomplete="new-password"><button class="link" type="button" data-action="toggle-proxy-password">显示</button>${repair ? `<label class="proxy-clear"${hasPassword ? "" : " hidden"}><input name="proxyClearPassword" type="checkbox">清除</label>` : ""}</div>
+        ${repair ? `<div class="form-hint proxy-password-hint"${hasPassword ? "" : " hidden"}>已保存代理密码；留空保存将保留原密码，勾选“清除”或清空代理账号后保存将移除。</div>` : ""}
+      </div>`;
+}
+
+function syncProxyFields(form) {
+  if (!form) return;
+  const enabled = !!formControl(form, "proxyEnabled")?.checked;
+  const box = $(".proxy-fields", form);
+  if (box) box.hidden = !enabled;
+  const host = formControl(form, "proxyHost");
+  const port = formControl(form, "proxyPort");
+  if (host) host.required = enabled;
+  if (port) port.required = enabled;
+  const kind = formControl(form, "proxyKind");
+  if (kind) window.MailBeaconDropdown?.refresh(kind);
+}
+
+function formatProxySummary(proxy) {
+  if (!proxy?.enabled || !proxy.host || !proxy.port) return "";
+  const scheme = proxy.kind === "http" ? "HTTP" : "SOCKS5";
+  const rawHost = String(proxy.host);
+  const host = rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost;
+  return `${scheme} ${host}:${proxy.port}`;
+}
+
+function markAccountRepairDirty(repair) {
+  repair.dataset.awaitConnection = 'false';
+  const status = $('.connection-status', repair);
+  if (!status) return;
+  status.hidden = false;
+  status.classList.remove('err');
+  status.textContent = '设置尚未保存；修改后请重新检测。';
+}
+
 function accountForm(err = "") {
-  const k = KINDS.find((x) => x.id === formKind);
   const custom = formKind === "custom";
   const pop3 = formReceiveProtocol === "pop3";
   return `<div class="kinds">${KINDS.map((x) => `<button class="kind ${x.id === formKind ? "on" : ""}" data-kind="${x.id}">${esc(x.label)}</button>`).join("")}</div>
     <form class="form-grid" id="acct-form" autocomplete="off">
       <label>邮箱地址</label><input name="email" type="email" placeholder="${formKind === "gmail" ? "you@gmail.com" : formKind === "exmail" ? "you@company.com" : "you@" + (formKind === "custom" ? "example.com" : formKind + ".com")}" required spellcheck="false">
       <label>授权码</label><input name="password" type="password" placeholder="不是网页登录密码" required>
-      <div class="form-hint">${esc(k.hint)}</div>
+      <div class="form-hint">${kindHintHtml(formKind)}</div>
       <label>显示名称</label><input name="name" placeholder="可选，发信时对方看到的名字">
       <label for="receive-protocol">收信协议</label><select name="receiveProtocol" id="receive-protocol"><option value="imap" data-description="文件夹、已读与实时推送" ${!pop3 ? "selected" : ""}>IMAP</option><option value="pop3" data-description="仅收取收件箱邮件" ${pop3 ? "selected" : ""}>POP3</option></select>
       ${custom && !pop3 ? `<label>IMAP</label><div class="pair"><input name="imapHost" placeholder="imap.example.com" spellcheck="false"><input name="imapPort" value="993" inputmode="numeric"></div>` : ""}
       ${pop3 ? `<label>POP3</label><div class="pair"><input name="pop3Host" placeholder="pop.example.com" spellcheck="false"><input name="pop3Port" value="995" inputmode="numeric"></div><label class="check"><input name="pop3Tls" type="checkbox" checked>使用 SSL/TLS</label>` : ""}
       ${custom ? `
       <label>SMTP</label><div class="pair"><input name="smtpHost" placeholder="smtp.example.com" spellcheck="false"><input name="smtpPort" value="465" inputmode="numeric"></div>` : ""}
+      ${proxyFormSection(null, { idPrefix: "acct", repair: false })}
       ${err ? `<div class="form-err">${esc(err)}</div>` : ""}
       <div class="form-actions"><button class="primary" type="submit">登录并添加</button></div>
     </form>`;
@@ -4936,7 +5009,11 @@ async function submitAccount(form) {
   if (form.dataset.busy === "true") return;
   form.dataset.busy = "true";
   const f = new FormData(form);
-  const input = { kind: formKind, email: f.get("email"), password: f.get("password"), name: f.get("name") || "", receiveProtocol: f.get("receiveProtocol") || "imap" };
+  const rawPassword = String(f.get("password") ?? "");
+  const password = window.MailBeaconAccountRepair?.normalizePassword
+    ? window.MailBeaconAccountRepair.normalizePassword(formKind, rawPassword)
+    : rawPassword;
+  const input = { kind: formKind, email: f.get("email"), password, name: f.get("name") || "", receiveProtocol: f.get("receiveProtocol") || "imap" };
   if (formKind === "custom") {
     Object.assign(input, {
       imapHost: f.get("imapHost") || "", imapPort: +f.get("imapPort") || 993,
@@ -4947,6 +5024,18 @@ async function submitAccount(form) {
     input.pop3Host = f.get("pop3Host") || "";
     input.pop3Port = +f.get("pop3Port") || 995;
     input.pop3Tls = !!f.get("pop3Tls");
+  }
+  if (formControl(form, "proxyEnabled")?.checked) {
+    const parsePort = window.MailBeaconAccountRepair?.parseProxyPort
+      || ((raw) => { const n = Number(String(raw ?? "").trim()); return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 0; });
+    input.proxy = {
+      enabled: true,
+      kind: f.get("proxyKind") === "http" ? "http" : "socks5",
+      host: String(f.get("proxyHost") || "").trim(),
+      port: parsePort(f.get("proxyPort")),
+      username: String(f.get("proxyUsername") || "").trim(),
+      password: String(f.get("proxyPassword") || ""),
+    };
   }
   const keep = window.MailBeaconAccountRepair.capture(form);
   const btn = $("button[type=submit]", form);
@@ -4965,6 +5054,7 @@ async function submitAccount(form) {
     $("#acct-form-wrap", box).innerHTML = accountForm(String(e));
     const nf = $("#acct-form", box);
     window.MailBeaconAccountRepair.restore(nf, keep);
+    syncProxyFields(nf);
     nf.password.focus();
   }
 }
@@ -4978,9 +5068,11 @@ function accountConnectionForm(a) {
     <form class="form-grid account-repair-form" data-account-repair="${esc(a.id)}" autocomplete="off">
       <label>显示名称</label><input name="name" value="${esc(a.name)}">
       <label>新授权码</label><div class="connection-password"><input name="password" type="password" placeholder="留空保持原授权码" autocomplete="new-password"><button class="link" type="button" data-action="repair-password">显示</button></div>
+      ${a.kind === 'gmail' ? `<div class="form-hint">${kindHintHtml('gmail')}</div>` : ''}
       <label>${pop ? 'POP3' : 'IMAP'} 收信服务器</label><div class="pair"><input name="${prefix}Host" value="${esc(currentHost)}" required spellcheck="false" aria-label="收信服务器"><input name="${prefix}Port" type="number" min="1" max="65535" value="${currentPort}" required aria-label="收信端口"></div>
       ${pop ? `<label class="check"><input name="pop3Tls" type="checkbox" ${a.pop3Tls !== false ? 'checked' : ''}>收信使用 SSL/TLS</label>` : ''}
       <label>SMTP 发信服务器</label><div class="pair"><input name="smtpHost" value="${esc(a.smtpHost || '')}" required spellcheck="false" aria-label="发信服务器"><input name="smtpPort" type="number" min="1" max="65535" value="${a.smtpPort || 465}" required aria-label="发信端口"></div>
+      ${proxyFormSection(a.proxy, { idPrefix: `repair-${a.id}`, repair: true })}
       <p class="form-hint">邮箱地址和接收协议保持不变。检测只验证连接与认证，不发送邮件。更换收信服务器会暂停下载、隔离旧缓存；原导出文件保留。</p>
       ${a.previousArchiveDirs?.length ? `<p class="form-hint">历史导出目录（仅保留文件，不复用到新服务器）：${a.previousArchiveDirs.map(esc).join('、')}</p>` : ''}
       <div class="connection-actions"><button type="button" class="secondary" data-action="repair-test">检测收发信</button><button type="button" class="secondary" data-action="repair-reconnect">重试已保存的连接</button><button type="submit" class="primary">保存并重连</button></div>
@@ -5028,6 +5120,7 @@ function adoptRepairedAccount(next) {
   const events = S.accountRepairEvents.get(next.id) || [];
   S.accountRepairEvents.delete(next.id);
   for (const event of events) onMailEvent(event);
+  renderSettingsAccounts(next.id);
   render();
 }
 
@@ -5036,9 +5129,18 @@ async function runAccountRepair(form, action) {
   const a = account(form.dataset.accountRepair);
   if (!a) return;
   const status = $('.connection-status', form);
-  const controls = [...form.querySelectorAll('input,button')];
+  const controls = [...form.querySelectorAll('input,select,button')];
   const fields = Object.fromEntries(new FormData(form));
   if (a.receiveProtocol === 'pop3') fields.pop3Tls = !!form.elements.pop3Tls.checked;
+  if (formControl(form, 'proxyEnabled')) {
+    fields.proxyEnabled = !!formControl(form, 'proxyEnabled').checked;
+    fields.proxyKind = formControl(form, 'proxyKind')?.value || 'socks5';
+    fields.proxyHost = formControl(form, 'proxyHost')?.value || '';
+    fields.proxyPort = formControl(form, 'proxyPort')?.value || '';
+    fields.proxyUsername = formControl(form, 'proxyUsername')?.value || '';
+    fields.proxyPassword = formControl(form, 'proxyPassword')?.value || '';
+    fields.proxyClearPassword = !!formControl(form, 'proxyClearPassword')?.checked;
+  }
   const input = window.MailBeaconAccountRepair.input(a, fields);
   form.dataset.busy = 'true';
   form.dataset.awaitConnection = action === 'test' ? 'false' : 'true';
@@ -5057,6 +5159,36 @@ async function runAccountRepair(form, action) {
         form.elements.password.value = '';
         form.elements.password.type = 'password';
         form.querySelector('[data-action="repair-password"]').textContent = '显示';
+        const hasProxyPassword = !!next.proxy?.hasPassword;
+        const proxyPass = formControl(form, 'proxyPassword');
+        if (proxyPass) {
+          proxyPass.value = '';
+          proxyPass.type = 'password';
+          proxyPass.placeholder = hasProxyPassword ? '已保存代理密码；留空保持不变' : '可选，无认证留空';
+        }
+        const proxyToggle = form.querySelector('[data-action="toggle-proxy-password"]');
+        if (proxyToggle) proxyToggle.textContent = '显示';
+        const clearCheck = formControl(form, 'proxyClearPassword');
+        if (clearCheck) {
+          clearCheck.checked = false;
+          const clearWrap = clearCheck.closest?.('.proxy-clear');
+          if (clearWrap) clearWrap.hidden = !hasProxyPassword;
+        }
+        const proxyHint = form.querySelector('.proxy-password-hint');
+        if (proxyHint) proxyHint.hidden = !hasProxyPassword;
+        if (action !== 'reconnect' && next.proxy) {
+          const enabledEl = formControl(form, 'proxyEnabled');
+          const kindEl = formControl(form, 'proxyKind');
+          const hostEl = formControl(form, 'proxyHost');
+          const portEl = formControl(form, 'proxyPort');
+          const userEl = formControl(form, 'proxyUsername');
+          if (enabledEl) enabledEl.checked = !!next.proxy.enabled;
+          if (kindEl) kindEl.value = next.proxy.kind === 'http' ? 'http' : 'socks5';
+          if (hostEl) hostEl.value = next.proxy.host || '';
+          if (portEl) portEl.value = next.proxy.port ? String(next.proxy.port) : '';
+          if (userEl) userEl.value = next.proxy.username || '';
+          syncProxyFields(form);
+        }
         status.textContent = S.live[next.id]?.state === 'online' ? '收信连接已恢复；可检测发信连接。' : '设置已保存，正在重新连接…';
         if (next.receiveEpoch !== a.receiveEpoch) status.textContent += '收信身份已更新，旧导出文件保留；下载需重新选择目录。';
       }
@@ -5068,6 +5200,8 @@ async function runAccountRepair(form, action) {
   } finally {
     form.dataset.busy = 'false';
     for (const c of controls) c.disabled = false;
+    const kindEl = formControl(form, 'proxyKind');
+    if (kindEl) window.MailBeaconDropdown?.refresh(kindEl);
   }
 }
 
@@ -5087,10 +5221,11 @@ function openSettings(addOnly = false) {
     const l = S.live[a.id] || {};
     const st = { online: "已连接 · " + (l.detail || ""), connecting: "正在连接…", offline: "连接中断，正在重试：" + (l.detail || ""), error: l.detail }[l.state] || "";
     const expanded = S.settingsExpanded.get(a.id);
+    const proxySummary = formatProxySummary(a.proxy);
     return `<section class="settings-account" data-settings-account="${esc(a.id)}"><div class="acct-row">
       <button class="settings-account-toggle" type="button" data-action="toggle-settings-account" aria-expanded="${expanded}" aria-controls="settings-account-details-${esc(a.id)}">
         ${accountBadge(a)}
-        <span class="meta"><span class="n">${esc(a.email)}</span><span class="s ${l.state === "error" ? "err" : ""}">${esc(a.name)} · ${esc(st)}</span><span class="account-bulk-summary" hidden></span></span>
+        <span class="meta"><span class="n">${esc(a.email)}</span><span class="s ${l.state === "error" ? "err" : ""}">${esc(a.name)} · ${esc(st)}</span><span class="account-proxy-summary"${proxySummary ? "" : " hidden"}>${proxySummary ? `代理 · ${esc(proxySummary)}` : ""}</span><span class="account-bulk-summary" hidden></span></span>
         ${icon("right", "account-disclosure")}
       </button>
       <button class="danger-link" data-remove="${esc(a.id)}">移除</button></div>
@@ -5596,6 +5731,12 @@ function renderSettingsAccounts(accountId) {
     const expanded = S.settingsExpanded.get(id) === true;
     $(".settings-account-toggle", section).setAttribute("aria-expanded", String(expanded));
     $(".settings-account-details", section).hidden = !expanded;
+    const proxySummary = $(".account-proxy-summary", section);
+    if (proxySummary) {
+      const proxyText = formatProxySummary(account(id)?.proxy);
+      proxySummary.hidden = !proxyText;
+      proxySummary.textContent = proxyText ? `代理 · ${proxyText}` : "";
+    }
     const summary = $(".account-bulk-summary", section), runtime = S.bulkDownloads[id];
     const progress = bulkDownloadProgress(runtime);
     const label = { preparing: "正在准备", scanning: "正在统计", downloading: "正在下载", cancelling: "正在取消", cancelled: "已取消", complete: "下载完成", error: "下载未全部完成" }[runtime?.state];
@@ -6381,11 +6522,21 @@ document.addEventListener("click", async (e) => {
   if (kind) {
     formKind = kind.dataset.kind;
     const wrap = kind.closest("#acct-form-wrap");
-    const email = $("#acct-form", wrap)?.email.value;
-    const name = $("#acct-form", wrap)?.name.value;
+    const prev = $("#acct-form", wrap);
+    const keepNames = ["email", "name", "proxyEnabled", "proxyKind", "proxyHost", "proxyPort", "proxyUsername", "proxyPassword"];
+    const keep = prev ? keepNames.map((fieldName) => {
+      const field = formControl(prev, fieldName);
+      return field ? { name: fieldName, type: field.type, value: field.value, checked: field.checked } : null;
+    }).filter(Boolean) : [];
     wrap.innerHTML = accountForm();
-    if (email) $("#acct-form", wrap).email.value = email;
-    if (name) $("#acct-form", wrap).name.value = name;
+    const nextForm = $("#acct-form", wrap);
+    for (const saved of keep) {
+      const field = formControl(nextForm, saved.name);
+      if (!field) continue;
+      if (field.type === "checkbox") field.checked = saved.checked;
+      else if (saved.value) field.value = saved.value;
+    }
+    syncProxyFields(nextForm);
     return;
   }
   const rm = t.closest("[data-remove]");
@@ -6643,7 +6794,15 @@ document.addEventListener("click", async (e) => {
     case "repair-test": return runAccountRepair(btn.closest('.account-repair-form'), 'test');
     case "repair-reconnect": return runAccountRepair(btn.closest('.account-repair-form'), 'reconnect');
     case "repair-password": {
-      const input = btn.closest('.connection-password').querySelector('input');
+      const input = btn.closest('.connection-password')?.querySelector('input');
+      if (!input) return;
+      input.type = input.type === 'password' ? 'text' : 'password';
+      btn.textContent = input.type === 'password' ? '显示' : '隐藏';
+      return;
+    }
+    case "toggle-proxy-password": {
+      const input = btn.closest('.connection-password')?.querySelector('input[name="proxyPassword"]');
+      if (!input) return;
       input.type = input.type === 'password' ? 'text' : 'password';
       btn.textContent = input.type === 'password' ? '显示' : '隐藏';
       return;
@@ -6704,6 +6863,23 @@ document.addEventListener("change", (e) => {
     else renderBodyCacheCleanup(cacheForm.dataset.bodyCacheAccount);
     return;
   }
+  const repairForm = e.target.closest?.('.account-repair-form');
+  if (repairForm) {
+    if (e.target.name === 'proxyEnabled') syncProxyFields(repairForm);
+    else if (e.target.name === 'proxyClearPassword' && e.target.checked) {
+      const proxyPass = formControl(repairForm, 'proxyPassword');
+      if (proxyPass) proxyPass.value = '';
+    }
+    if (['proxyEnabled', 'proxyKind', 'proxyClearPassword', 'pop3Tls'].includes(e.target.name)) {
+      markAccountRepairDirty(repairForm);
+    }
+    return;
+  }
+  if (e.target.name === "proxyEnabled") {
+    const acctForm = e.target.form || e.target.closest?.("#acct-form");
+    if (acctForm) syncProxyFields(acctForm);
+    return;
+  }
   if (e.target.id !== "receive-protocol") return;
   formReceiveProtocol = e.target.value === "pop3" ? "pop3" : "imap";
   const wrap = e.target.closest("#acct-form-wrap");
@@ -6720,6 +6896,7 @@ document.addEventListener("change", (e) => {
     if (field.type === "checkbox") field.checked = saved.checked;
     else field.value = saved.value;
   }
+  syncProxyFields(nextForm);
   $("#receive-protocol", wrap)?.focus();
 });
 
@@ -6777,12 +6954,13 @@ document.addEventListener("input", (e) => {
     else renderBodyCacheCleanup(cacheForm.dataset.bodyCacheAccount);
     return;
   }
-  const repair = e.target.closest('.account-repair-form');
+  const repair = e.target.closest?.('.account-repair-form');
   if (repair) {
-    repair.dataset.awaitConnection = 'false';
-    const status = $('.connection-status', repair);
-    status.hidden = false;
-    status.textContent = '设置尚未保存；修改后请重新检测。';
+    if (e.target.name === 'proxyPassword' && e.target.value) {
+      const clearCheck = formControl(repair, 'proxyClearPassword');
+      if (clearCheck?.checked) clearCheck.checked = false;
+    }
+    markAccountRepairDirty(repair);
     return;
   }
   const downloadForm = e.target.closest(".auto-download-form");

@@ -22,7 +22,32 @@
     if (normalized.length > 100) throw "最多可设置 100 个关键词";
     return normalized;
   };
-  for (const account of accounts) account.autoDownload = { enabled: false, directory: "", filterMode: "none", keywords: [], keywordScope: "any", fieldKeywords: emptyFieldKeywords() };
+  const defaultProxy = () => ({ enabled: false, kind: "socks5", host: "", port: 0, username: "", hasPassword: false });
+  const applyMockProxy = (existing, inputProxy) => {
+    const base = { ...defaultProxy(), ...(existing || {}) };
+    if (!inputProxy) return base;
+    const enabled = !!inputProxy.enabled;
+    const kind = inputProxy.kind === "http" ? "http" : "socks5";
+    const host = String(inputProxy.host || "").trim().replace(/^\[(.+)\]$/, "$1");
+    const port = Number(inputProxy.port) || 0;
+    const username = String(inputProxy.username || "").trim();
+    const rawPassword = String(inputProxy.password || "");
+    const clearPassword = !!inputProxy.clearPassword;
+    if (enabled) {
+      if (!host || /[\s/\\@\x00-\x1f\x7f]/.test(host)) throw "请填写有效的代理服务器地址";
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw "代理端口需在 1–65535 之间";
+    }
+    if (/[\r\n]/.test(username) || /[\r\n]/.test(rawPassword)) throw "代理用户名或密码不能包含换行符";
+    if (rawPassword && !username) throw "填写代理密码时请同时填写代理用户名";
+    let hasPassword = !!base.hasPassword;
+    if (clearPassword || !username) hasPassword = false;
+    else if (rawPassword) hasPassword = true;
+    return { enabled, kind, host, port, username, hasPassword };
+  };
+  for (const account of accounts) {
+    account.autoDownload = { enabled: false, directory: "", filterMode: "none", keywords: [], keywordScope: "any", fieldKeywords: emptyFieldKeywords() };
+    account.proxy = defaultProxy();
+  }
   const autoDownloads = Object.fromEntries(accounts.map(a => [a.id, { state: "disabled", detail: "未开启自动下载", savedCount: 0 }]));
   const bulkIdle = () => ({ state: "idle", detail: "尚未开始全量下载", directory: "", currentFolder: null, inheritFilters: false, filterMode: "none", keywordScope: "any", savedCount: 0, existingCount: 0, skippedCount: 0, failedCount: 0, vanishedCount: 0, totalCount: null, processedCount: 0, foldersScanned: 0, foldersDone: 0, folderCount: 0 });
   const bulkDownloads = Object.fromEntries(accounts.map(a => [a.id, bulkIdle()]));
@@ -652,7 +677,7 @@
         return path;
       }
     },
-    set_badge: () => null, open_link: () => null,
+    set_badge: () => null, open_link: ({ url } = {}) => { window.__lastOpenedLink = url || null; return null; },
     get_rules: () => structuredClone(rules),
     save_rules: ({ rules: next }) => {
       for (const [i, r] of next.entries()) {
@@ -750,21 +775,32 @@
     contacts_export: () => "/Users/me/Documents/MailBeacon 通讯录.vcf",
     clean_html: ({ html }) => html.replace(/<(script|style|iframe)[\s\S]*?<\/\1>/gi, "").replace(/\son\w+="[^"]*"/gi, ""),
     pick_inline_image: () => "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aB9sAAAAASUVORK5CYII=",
-    test_account_connection: ({ input }) => ({
-      receive: { ok: input.password !== 'wrong', detail: input.password === 'wrong' ? '演示：授权码错误' : '演示：收信连接正常' },
-      send: { ok: !String(input.smtpHost || '').includes('fail'), detail: '演示：SMTP 连接失败' },
-    }),
+    test_account_connection: ({ accountId, input }) => {
+      const existing = accounts.find(a => a.id === accountId);
+      if (input.proxy) applyMockProxy(existing?.proxy, input.proxy);
+      if (input.proxy?.enabled && String(input.proxy.host || "").includes("fail")) {
+        return {
+          receive: { ok: false, detail: "演示：代理连接失败" },
+          send: { ok: false, detail: "演示：代理连接失败" },
+        };
+      }
+      return {
+        receive: { ok: input.password !== 'wrong', detail: input.password === 'wrong' ? '演示：授权码错误' : '演示：收信连接正常' },
+        send: { ok: !String(input.smtpHost || '').includes('fail'), detail: '演示：SMTP 连接失败' },
+      };
+    },
     update_account_connection: ({ accountId, input }) => {
       const a = accounts.find(a => a.id === accountId);
       if (!a) throw '账户不存在';
       if (input.password === 'storage-error') throw '演示：本地凭据无法保存，仍保留旧设置';
-      const next = { ...a, ...input, connectionRevision: (a.connectionRevision || 1) + 1, receiveEpoch: a.receiveEpoch || 1 };
+      const proxy = input.proxy ? applyMockProxy(a.proxy, input.proxy) : { ...defaultProxy(), ...(a.proxy || {}) };
+      const next = { ...a, ...input, proxy, connectionRevision: (a.connectionRevision || 1) + 1, receiveEpoch: a.receiveEpoch || 1 };
       const prefix = a.receiveProtocol === 'pop3' ? 'pop3' : 'imap';
       if ((a[prefix + 'Host'] && input[prefix + 'Host'] !== a[prefix + 'Host']) || (a[prefix + 'Port'] && input[prefix + 'Port'] !== a[prefix + 'Port'])) next.receiveEpoch++;
       delete next.password; delete next.expectedRevision;
       Object.assign(a, next);
       setTimeout(() => { for (const l of mailListeners) l({ payload: { type: 'status', accountId, state: 'online', detail: '演示：已重新连接', connectionRevision: next.connectionRevision, receiveEpoch: next.receiveEpoch } }); }, 20);
-      return { ...next };
+      return { ...next, proxy: { ...proxy } };
     },
     reconnect_account: ({ accountId }) => {
       const a = accounts.find(a => a.id === accountId);
@@ -773,7 +809,36 @@
       setTimeout(() => { for (const l of mailListeners) l({ payload: { type: 'status', accountId, state: 'online', detail: '演示：已重新连接', connectionRevision: a.connectionRevision, receiveEpoch: a.receiveEpoch || 1 } }); }, 20);
       return { ...a };
     },
-    add_account: () => { throw "登录失败：LOGIN failed（请确认填的是授权码/应用专用密码，并已开启 IMAP）"; },
+    add_account: ({ input = {} } = {}) => {
+      const proxy = applyMockProxy(null, input.proxy);
+      if (!window.__mockAllowAddAccount) throw "登录失败：LOGIN failed（请确认填的是授权码/应用专用密码，并已开启 IMAP）";
+      const id = `a${accounts.length + 1}`;
+      const created = {
+        id,
+        kind: input.kind || "custom",
+        email: String(input.email || "").trim(),
+        name: String(input.name || "").trim() || String(input.email || "").trim(),
+        signature: "",
+        receiveProtocol: input.receiveProtocol === "pop3" ? "pop3" : "imap",
+        receiveEpoch: 1,
+        connectionRevision: 1,
+        imapHost: input.imapHost || "imap.example.test",
+        imapPort: Number(input.imapPort) || 993,
+        pop3Host: input.pop3Host || "",
+        pop3Port: Number(input.pop3Port) || 995,
+        pop3Tls: input.pop3Tls !== false,
+        smtpHost: input.smtpHost || "smtp.example.test",
+        smtpPort: Number(input.smtpPort) || 465,
+        autoDownload: { enabled: false, directory: "", filterMode: "none", keywords: [], keywordScope: "any", fieldKeywords: emptyFieldKeywords() },
+        proxy,
+      };
+      accounts.push(created);
+      folders[id] = defaultFolders(id);
+      mailboxes[id] = new Map(folders[id].map(f => [f.path, []]));
+      autoDownloads[id] = { state: "disabled", detail: "未开启自动下载", savedCount: 0 };
+      bulkDownloads[id] = bulkIdle();
+      return { ...created, proxy: { ...proxy } };
+    },
     remove_account: () => null,
   };
   let mockSeq = 10;
