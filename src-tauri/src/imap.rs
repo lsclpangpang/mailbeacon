@@ -553,12 +553,13 @@ where
             Ok(uids)
         }
         Err(e)
-            if e.downcast_ref::<async_imap::error::Error>().is_some_and(|ie| {
-                matches!(
-                    ie,
-                    async_imap::error::Error::Bad(_) | async_imap::error::Error::No(_)
-                )
-            }) =>
+            if e.downcast_ref::<async_imap::error::Error>()
+                .is_some_and(|ie| {
+                    matches!(
+                        ie,
+                        async_imap::error::Error::Bad(_) | async_imap::error::Error::No(_)
+                    )
+                }) =>
         {
             let set = format!("{from}:*");
             let fetches = timeout(OP_TIMEOUT, async {
@@ -714,9 +715,7 @@ pub fn transfer_timeout(raw_len: usize) -> Duration {
         .min(Duration::from_secs(300))
 }
 
-fn single_append_uid(
-    members: &[async_imap::imap_proto::rfc4315::UidSetMember],
-) -> Option<u32> {
+fn single_append_uid(members: &[async_imap::imap_proto::rfc4315::UidSetMember]) -> Option<u32> {
     use async_imap::imap_proto::rfc4315::UidSetMember;
     match members {
         [UidSetMember::Uid(u)] if *u > 0 => Some(*u),
@@ -862,6 +861,7 @@ where
 }
 
 /// 已选中的 `folder` 里没有这个 Message-ID 的邮件，就补存一份（标为已读）。返回是否补存了。
+#[cfg(test)]
 pub async fn ensure_saved<T>(
     s: &mut Session<T>,
     folder: &str,
@@ -978,9 +978,7 @@ where
         .collect())
 }
 
-fn folders_from_names(
-    names: &[async_imap::imap_proto::MailboxListData<'static>],
-) -> Vec<Folder> {
+fn folders_from_names(names: &[async_imap::imap_proto::MailboxListData<'static>]) -> Vec<Folder> {
     let mut out = Vec::new();
     for n in names {
         let attrs = &n.name_attributes;
@@ -1441,12 +1439,44 @@ pub fn parse_message(raw: &[u8], fallback_date: i64) -> Result<MessageView> {
     let text = msg.body_text(0).map(|t| t.into_owned()).unwrap_or_default();
     let reply_html = html.clone();
 
+    let mut cloc_placeholders: std::collections::HashMap<usize, String> =
+        std::collections::HashMap::new();
+    if let Some(h) = html.as_mut() {
+        for (index, part) in msg.attachments().enumerate() {
+            let Some(loc) = part.content_location().filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            if part.contents().len() <= crate::html_mail::MAX_READER_DATA_IMAGE_BYTES
+                && crate::html_mail::sniff_inline_image_mime(part, true).is_some()
+            {
+                let placeholder_cid = format!("__mb_cloc_{index}__");
+                let token = format!("cid:{placeholder_cid}");
+                let (next, matched) =
+                    crate::html_mail::embed_content_location_in_html(h, loc, &token);
+                if matched {
+                    *h = next;
+                    cloc_placeholders.insert(index, placeholder_cid);
+                }
+            }
+        }
+    }
+    // 在嵌入多 MB cid:/Content-Location data: URI 之前对轻量 HTML 执行单遍 DOM 安全净化与外链嗅探，
+    // 彻底避免二次多 MB DOM 解析与二次 Base64 解码。
+    let has_remote = if let Some(h) = html.as_mut() {
+        let (sanitized, remote) = crate::html_mail::sanitize_and_detect_remote_reader_html(h);
+        *h = sanitized;
+        remote
+    } else {
+        false
+    };
+
     let mut attachments = Vec::new();
     for (index, part) in msg.attachments().enumerate() {
         // 正文里引用的内嵌图片（cid: 或 Content-Location）直接换成经过魔数校验的 data URI，
         // 非图片部件（如带 Content-ID 的 PDF）保留在附件列表中。
         if let Some(h) = html.as_mut() {
-            if crate::html_mail::try_embed_inline_part(h, part) {
+            let placeholder = cloc_placeholders.get(&index).map(String::as_str);
+            if crate::html_mail::try_embed_inline_part_with_placeholder(h, part, placeholder) {
                 continue;
             }
         }
@@ -1465,13 +1495,6 @@ pub fn parse_message(raw: &[u8], fallback_date: i64) -> Result<MessageView> {
             size: part.len(),
         });
     }
-
-    if let Some(h) = html.as_mut() {
-        *h = crate::html_mail::sanitize_reader_html(h);
-    }
-    let has_remote = html
-        .as_deref()
-        .is_some_and(crate::html_mail::detect_has_remote_resources);
     let references = match msg.references().as_text_list() {
         Some(list) => list.iter().map(|s| s.to_string()).collect(),
         None => msg

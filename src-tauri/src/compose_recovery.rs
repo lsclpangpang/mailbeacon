@@ -121,8 +121,7 @@ impl ComposeRecovery {
         let Ok(path) = self.blob_path(hash) else {
             return false;
         };
-        std::fs::metadata(path)
-            .is_ok_and(|m| m.is_file() && m.len() == expected_size as u64)
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == expected_size as u64)
     }
     fn persist_blob_unlocked(&self, hash: &str, bytes: &[u8]) -> Result<()> {
         let path = self.blob_path(hash)?;
@@ -260,7 +259,10 @@ impl ComposeRecovery {
     ) -> Result<Option<Summary>> {
         self.path(session_id)?;
         crate::drafts::safe_account(draft["accountId"].as_str().unwrap_or_default())?;
-        if attachments.iter().map(PreparedAttachment::size).sum::<usize>()
+        if attachments
+            .iter()
+            .map(PreparedAttachment::size)
+            .sum::<usize>()
             > crate::smtp::MAX_ATTACHMENT_BYTES
         {
             bail!("附件总大小超过上限");

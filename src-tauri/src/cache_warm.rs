@@ -121,7 +121,9 @@ async fn sizes<T: lanes::Stream>(session: &mut Session<T>) -> Result<Vec<WarmCan
         }
         let missing_flags: Vec<u32> = by_uid
             .iter()
-            .filter_map(|(&uid, &(size, _, flags))| (size.is_some() && flags.is_none()).then_some(uid))
+            .filter_map(|(&uid, &(size, _, flags))| {
+                (size.is_some() && flags.is_none()).then_some(uid)
+            })
             .collect();
         if !missing_flags.is_empty()
             && let Ok(fetched_flags) =
@@ -325,10 +327,7 @@ where
         let (batch, after) = rest.split_at(take);
         idle().await;
         let ticket = store.begin_write(account, crate::body_store::CacheOrigin::Background);
-        if !batch
-            .iter()
-            .any(|c| store.ticket_valid(&ticket, c.date))
-        {
+        if !batch.iter().any(|c| store.ticket_valid(&ticket, c.date)) {
             progress.done += batch.len() as u32;
             rest = after;
             continue;

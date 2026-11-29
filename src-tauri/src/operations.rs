@@ -213,10 +213,7 @@ fn expand_uid_members(values: &[UidSetMember], max_len: usize) -> Option<Vec<u32
     Some(out)
 }
 
-fn copy_mappings(
-    code: &ResponseCode<'_>,
-    expected: &[u32],
-) -> Option<(u32, HashMap<u32, u32>)> {
+fn copy_mappings(code: &ResponseCode<'_>, expected: &[u32]) -> Option<(u32, HashMap<u32, u32>)> {
     match code {
         ResponseCode::CopyUid(validity, from, to)
             if *validity > 0 && !expected.is_empty() && expected.len() <= MAX_OPERATION_ITEMS =>
@@ -237,11 +234,13 @@ fn copy_mappings(
     }
 }
 
+#[cfg(test)]
 fn copy_mapping(code: &ResponseCode<'_>, expected: u32) -> Option<(u32, u32)> {
     let (validity, map) = copy_mappings(code, &[expected])?;
     Some((validity, *map.get(&expected)?))
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct Reply {
     mapping: Option<(u32, u32)>,
@@ -320,6 +319,7 @@ async fn batch_command<T: Stream>(
     .await?
 }
 
+#[cfg(test)]
 async fn command<T: Stream>(s: &mut Session<T>, text: &str, uid: u32) -> Result<Reply> {
     let mut batch = batch_command(s, text, &[uid]).await?;
     Ok(Reply {
@@ -603,9 +603,7 @@ async fn mutate_batch<T: Stream>(
             return (
                 sources
                     .iter()
-                    .map(|m| {
-                        ItemResult::new(m, "failed", "账户收信服务器已变化，请刷新后重新选择")
-                    })
+                    .map(|m| ItemResult::new(m, "failed", "账户收信服务器已变化，请刷新后重新选择"))
                     .collect(),
                 None,
                 true,
@@ -906,9 +904,7 @@ async fn mutate_chunk<T: Stream>(
                 None => {
                     results[idx] = Some(ItemResult::new(src, "unknown", "标记后邮件已消失"));
                 }
-                Some(flags)
-                    if flags.iter().any(|x| x.eq_ignore_ascii_case(flag)) != desired =>
-                {
+                Some(flags) if flags.iter().any(|x| x.eq_ignore_ascii_case(flag)) != desired => {
                     results[idx] = Some(ItemResult::new(
                         src,
                         "unknown",
@@ -1003,9 +999,7 @@ async fn mutate_chunk<T: Stream>(
                 !download_protocol::connection_problem(&e),
             );
         }
-        if let Err(e) =
-            batch_command(s, &format!("UID EXPUNGE {delete_set}"), &delete_uids).await
-        {
+        if let Err(e) = batch_command(s, &format!("UID EXPUNGE {delete_set}"), &delete_uids).await {
             let msg = format!("{e:#}");
             for idx in delete_indices {
                 results[idx] = Some(ItemResult::new(&chunk[idx], "unknown", &msg));
@@ -1223,9 +1217,10 @@ async fn run_group(
         .get(&first.account_id)
         .cloned()
         .or_else(|| {
-            index
-                .as_ref()
-                .and_then(|i| i.catalog_folders(&first.account_id, account.receive_epoch).ok())
+            index.as_ref().and_then(|i| {
+                i.catalog_folders(&first.account_id, account.receive_epoch)
+                    .ok()
+            })
         })
         .unwrap_or_default();
     let account_id = first.account_id.clone();
@@ -2291,7 +2286,10 @@ mod tests {
         assert_eq!(move_outcomes.len(), 20);
         for (i, out) in move_outcomes.iter().enumerate() {
             assert_eq!(out.status, "succeeded");
-            let undo = out.undo.as_ref().expect("each moved item gets COPYUID undo");
+            let undo = out
+                .undo
+                .as_ref()
+                .expect("each moved item gets COPYUID undo");
             assert_eq!(undo.original.uid, (i + 1) as u32);
             assert_eq!(undo.destination.folder, "Archive");
             assert_eq!(undo.destination.uid_validity, 9);

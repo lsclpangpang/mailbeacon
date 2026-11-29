@@ -543,9 +543,16 @@ async fn wait_idle(
             .unwrap()
             .get(&account.id)
             .is_some_and(|task| task.status.is_active());
+        let auto_active = state
+            .auto_downloads
+            .lock()
+            .unwrap()
+            .get(&account.id)
+            .is_some_and(|s| matches!(s.state.as_str(), "downloading" | "running" | "starting"));
         if state.turns.idle_for(&account.id) >= crate::cache_warm::IDLE_AFTER_OPEN
             && !state.lanes.reader_busy(&account.id)
             && !bulk_active
+            && !auto_active
         {
             return Ok(());
         }
@@ -770,6 +777,28 @@ async fn download(
     let search_index = app.state::<crate::AppState>().search_index.clone().ok();
     let (store, source) = (store.clone(), source.clone());
     tokio::task::spawn_blocking(move || -> Result<()> {
+        let needed = (raw_arc.len() as u64).saturating_add(8);
+        if store.room(&ticket.account) < needed {
+            let limit = store
+                .usage(&ticket.account)
+                .1
+                .saturating_add(store.room(&ticket.account));
+            let flags = search_index
+                .as_ref()
+                .map(|idx| idx.important_flags_by_folder_hash(&ticket.account))
+                .unwrap_or_default();
+            store.prune_weighted(
+                &ticket.account,
+                None,
+                (limit / 10 * 9).saturating_sub(needed),
+                |fh, v, u| {
+                    flags
+                        .get(&(fh.to_string(), v, u))
+                        .copied()
+                        .unwrap_or((true, false))
+                },
+            );
+        }
         publish_download(&store, &ticket, &source, &raw_arc, received)?;
         if let Some(index) = search_index {
             let _ = index.index_full_body(&source, &raw_arc);

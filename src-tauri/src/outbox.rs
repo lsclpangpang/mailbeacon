@@ -279,7 +279,6 @@ impl Outbox {
     }
 
     /// 计算距离最近一封可执行定时邮件（含退避重试时刻）的等待时长；空队列或全部已停止自动重试时返回 `None`。
-    #[allow(dead_code)]
     pub fn next_wake_duration(&self, now_ms: i64) -> Option<std::time::Duration> {
         let items = self.list(None).ok()?;
         let earliest = items

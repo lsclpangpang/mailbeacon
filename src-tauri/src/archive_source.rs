@@ -312,7 +312,9 @@ impl ArchiveSource {
                 .ok()
                 .flatten()
                 .and_then(|path| fs::symlink_metadata(path).ok())
-                .is_some_and(|m| m.is_file() && !crate::private_fs::is_link(&m) && m.len() <= MAX_READ)
+                .is_some_and(|m| {
+                    m.is_file() && !crate::private_fs::is_link(&m) && m.len() <= MAX_READ
+                })
         };
         // 先只看文件名（便宜），再从新到旧逐封确认：时间不够时，没确认的是旧邮件，
         // 而预先缓存正是从新邮件开始下的

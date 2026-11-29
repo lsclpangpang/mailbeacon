@@ -209,52 +209,55 @@ async fn clear(
                         now,
                     ))
         };
-        let mut report = disk.cleanup_with_filter(&storage, before, now, should_remove_entry, |entries| {
-            let mut protected_keys = HashSet::new();
-            for entry in entries {
-                let key = entry_key(entry);
-                if entry.date <= 0 {
-                    unknown.insert(key.clone());
+        let mut report =
+            disk.cleanup_with_filter(&storage, before, now, should_remove_entry, |entries| {
+                let mut protected_keys = HashSet::new();
+                for entry in entries {
+                    let key = entry_key(entry);
+                    if entry.date <= 0 {
+                        unknown.insert(key.clone());
+                    }
+                    if should_remove_entry(entry) {
+                        keys.insert(key);
+                    } else if is_auto {
+                        protected_keys.insert(key);
+                    }
                 }
-                if should_remove_entry(entry) {
-                    keys.insert(key);
-                } else if is_auto {
-                    protected_keys.insert(key);
+                let mut extra = CleanupReport::default();
+                for row in cache_attachments::candidates(&root, &storage, &disk) {
+                    let key = source_key(&row.source);
+                    if row.date <= 0 {
+                        unknown.insert(key.clone());
+                    }
+                    if !cache_attachments::matches(row.date, before) {
+                        continue;
+                    }
+                    if is_auto
+                        && (protected_keys.contains(&key) || protected_flagged.contains(&key))
+                    {
+                        continue;
+                    }
+                    keys.insert(key.clone());
+                    extra.count += 1;
+                    extra.bytes += row.bytes;
+                    if cache_attachments::remove(&row).is_ok() {
+                        extra.removed_count += 1;
+                        extra.freed_bytes += row.bytes;
+                    } else {
+                        extra.failed_count += 1;
+                        failed.insert(key);
+                    }
                 }
-            }
-            let mut extra = CleanupReport::default();
-            for row in cache_attachments::candidates(&root, &storage, &disk) {
-                let key = source_key(&row.source);
-                if row.date <= 0 {
-                    unknown.insert(key.clone());
-                }
-                if !cache_attachments::matches(row.date, before) {
-                    continue;
-                }
-                if is_auto && (protected_keys.contains(&key) || protected_flagged.contains(&key)) {
-                    continue;
-                }
-                keys.insert(key.clone());
-                extra.count += 1;
-                extra.bytes += row.bytes;
-                if cache_attachments::remove(&row).is_ok() {
-                    extra.removed_count += 1;
-                    extra.freed_bytes += row.bytes;
-                } else {
-                    extra.failed_count += 1;
-                    failed.insert(key);
-                }
-            }
-            let inline_cutoff = match (before, sole_account) {
-                (Some(ms), _) => Some(ms),
-                (None, true) => None,
-                (None, false) => Some((now - AUTO_ACTIVE_PROTECT_MS).max(0)),
-            };
-            let inline_imgs = crate::cache_cleanup::cleanup_inline_images(&root, inline_cutoff);
-            extra.bytes += inline_imgs.bytes;
-            extra.freed_bytes += inline_imgs.freed_bytes;
-            Ok(extra)
-        })?;
+                let inline_cutoff = match (before, sole_account) {
+                    (Some(ms), _) => Some(ms),
+                    (None, true) => None,
+                    (None, false) => Some((now - AUTO_ACTIVE_PROTECT_MS).max(0)),
+                };
+                let inline_imgs = crate::cache_cleanup::cleanup_inline_images(&root, inline_cutoff);
+                extra.bytes += inline_imgs.bytes;
+                extra.freed_bytes += inline_imgs.freed_bytes;
+                Ok(extra)
+            })?;
         for entry in disk.cache_entries(&storage)? {
             // A failed pending-data deletion may already have removed its JSON
             // date metadata. It is still a retained candidate, even though it
@@ -333,9 +336,7 @@ pub(crate) async fn worker(app: AppHandle) {
         .await;
         let accounts = state.store.lock().unwrap().accounts.clone();
         for acct in accounts {
-            if acct.receive_protocol != config::ReceiveProtocol::Imap
-                || acct.body_cache.auto_cleanup_days == 0
-            {
+            if acct.receive_protocol != config::ReceiveProtocol::Imap {
                 continue;
             }
             // Recheck after each await: settings may have changed while another
@@ -343,7 +344,35 @@ pub(crate) async fn worker(app: AppHandle) {
             let Ok(current) = state.configured_account(&acct.id) else {
                 continue;
             };
-            if current.receive_epoch != acct.receive_epoch
+            if current.receive_epoch != acct.receive_epoch {
+                continue;
+            }
+            if let Some(disk) = state.body_store() {
+                let storage = mail_ref::namespace(&current.id, current.receive_epoch);
+                let limit = current.body_cache.limit_bytes();
+                let index = state.search_index.clone().ok();
+                let _ = tokio::task::spawn_blocking(move || {
+                    disk.preset_limit(&storage, limit);
+                    if disk.usage(&storage).1 > limit {
+                        let flags = index
+                            .as_ref()
+                            .map(|idx| idx.important_flags_by_folder_hash(&storage))
+                            .unwrap_or_default();
+                        disk.prune_weighted(&storage, None, limit / 10 * 9, |fh, v, u| {
+                            flags
+                                .get(&(fh.to_string(), v, u))
+                                .copied()
+                                .unwrap_or((true, false))
+                        });
+                    }
+                })
+                .await;
+            }
+            let Ok(current) = state.configured_account(&acct.id) else {
+                continue;
+            };
+            if acct.body_cache.auto_cleanup_days == 0
+                || current.receive_epoch != acct.receive_epoch
                 || current.body_cache.auto_cleanup_days != acct.body_cache.auto_cleanup_days
             {
                 continue;

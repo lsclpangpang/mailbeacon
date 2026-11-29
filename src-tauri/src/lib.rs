@@ -137,7 +137,11 @@ fn view_approx_bytes(view: &MessageView) -> usize {
         + view.html.as_ref().map_or(0, String::len)
         + view.reply_html.as_ref().map_or(0, String::len)
         + view.text.len()
-        + view.attachments.iter().map(|a| a.name.len() + 32).sum::<usize>()
+        + view
+            .attachments
+            .iter()
+            .map(|a| a.name.len() + 32)
+            .sum::<usize>()
 }
 
 #[derive(Default)]
@@ -152,6 +156,8 @@ struct BodyCache {
     disk: Option<Arc<body_store::BodyStore>>,
     /// 自动下载、全量下载存下来的邮件，只读地当缓存用
     archives: Option<Arc<archive_source::ArchiveSource>>,
+    /// 本地索引引用：磁盘缓存容量淘汰时查询未读/星标状态做分层保护
+    search_index: Option<Arc<search_index::SearchIndex>>,
 }
 
 impl BodyCache {
@@ -184,7 +190,8 @@ impl BodyCache {
         if raw.len() > BODY_CACHE_BYTES {
             return;
         }
-        while self.entries.len() >= BODY_CACHE_MAX_ENTRIES || self.bytes > BODY_CACHE_BYTES - raw.len()
+        while self.entries.len() >= BODY_CACHE_MAX_ENTRIES
+            || self.bytes > BODY_CACHE_BYTES - raw.len()
         {
             if let Some((evicted_key, (old, _))) = self.entries.pop_front() {
                 self.bytes -= old.len();
@@ -1069,7 +1076,7 @@ impl AppState {
         }
     }
 
-    /// 统一后台任务礼让判断：用户近期未点开邮件、读信连接空闲、无活跃全量下载且无运行中搜索索引。
+    /// 统一后台任务礼让判断：用户近期未点开邮件、读信连接空闲、无活跃自动下载/全量下载且无运行中搜索索引。
     pub(crate) fn background_can_run(&self, account_id: &str) -> bool {
         if self.turns.idle_for(account_id) < cache_warm::IDLE_AFTER_OPEN {
             return false;
@@ -1082,14 +1089,24 @@ impl AppState {
             .lock()
             .unwrap()
             .get(account_id)
-            .is_some_and(|t| matches!(t.status.state.as_str(), "running" | "starting"))
+            .is_some_and(|t| t.status.is_active())
+        {
+            return false;
+        }
+        if self
+            .auto_downloads
+            .lock()
+            .unwrap()
+            .get(account_id)
+            .is_some_and(|s| matches!(s.state.as_str(), "downloading" | "running" | "starting"))
         {
             return false;
         }
         let exact_prefix = format!("{account_id}|");
         let epoch_prefix = format!("{account_id}\u{1f}receive:");
         !self.search_jobs.lock().unwrap().iter().any(|(key, job)| {
-            job.progress.running && (key.starts_with(&exact_prefix) || key.starts_with(&epoch_prefix))
+            job.progress.running
+                && (key.starts_with(&exact_prefix) || key.starts_with(&epoch_prefix))
         })
     }
 
@@ -1141,10 +1158,27 @@ impl AppState {
         let task = {
             let (store, id) = (store.clone(), id.clone());
             async move {
-                // 上限可能调小了：删掉超出的（磁盘操作，不占异步线程）
+                // 上限可能调小了：按星标/未读权重分层淘汰超出的部分（磁盘操作，不占异步线程）
                 let (pruned, limit_id) = (store.clone(), storage.clone());
-                let _ =
-                    tokio::task::spawn_blocking(move || pruned.set_limit(&limit_id, limit)).await;
+                let search_idx = app
+                    .try_state::<AppState>()
+                    .and_then(|st| st.search_index.clone().ok());
+                let _ = tokio::task::spawn_blocking(move || {
+                    pruned.preset_limit(&limit_id, limit);
+                    if pruned.usage(&limit_id).1 > limit {
+                        let flags = search_idx
+                            .as_ref()
+                            .map(|idx| idx.important_flags_by_folder_hash(&limit_id))
+                            .unwrap_or_default();
+                        pruned.prune_weighted(&limit_id, None, limit / 10 * 9, |fh, v, u| {
+                            flags
+                                .get(&(fh.to_string(), v, u))
+                                .copied()
+                                .unwrap_or((true, false))
+                        });
+                    }
+                })
+                .await;
                 publish(progress.with_usage(&store, &storage, limit));
                 if !run {
                     return;
@@ -2567,8 +2601,8 @@ async fn list_messages(
             Box::pin(async move {
                 let storage = mail_ref::namespace(&acct.id, acct.receive_epoch);
                 let validity = if force_refresh {
-                    let v = select_list_snapshot(&mut c.s, index.as_deref(), &storage, &folder)
-                        .await?;
+                    let v =
+                        select_list_snapshot(&mut c.s, index.as_deref(), &storage, &folder).await?;
                     c.set_selected(folder.clone(), v);
                     v
                 } else {
@@ -2777,7 +2811,10 @@ async fn get_previews(
         .preview_validity(&account_id, &storage, &folder, validity)
         .map_err(err)?;
     // A disabled server preview capability must not hide already cached text.
-    if missing.is_empty() || state.no_preview.lock().unwrap().contains(&account_id) {
+    if missing.is_empty()
+        || state.no_preview.lock().unwrap().contains(&account_id)
+        || !state.lanes.is_folder_open(&account_id, &folder)
+    {
         return Ok(cached);
     }
     let open_guard = state.lanes.active_folders_handle();
@@ -2789,10 +2826,9 @@ async fn get_previews(
                     current.receive_epoch == acct.receive_epoch,
                     "账户接收配置已更新，请刷新列表"
                 );
-                anyhow::ensure!(
-                    open_guard.is_open(&open_guard_acct, &folder),
-                    "文件夹已切换，跳过旧摘要批次"
-                );
+                if !open_guard.is_open(&open_guard_acct, &folder) {
+                    return Ok(Vec::new());
+                }
                 let mut current_validity = c.ensure_selected(&folder).await?;
                 if validity.is_some_and(|expected| expected != current_validity) {
                     current_validity = c.force_select(&folder).await?;
@@ -2837,7 +2873,8 @@ fn validate_preview_validity(
 }
 
 /// Read preview text from the exact cached mailbox generation without borrowing
-/// a command connection. Only UIDs without a usable local body need the server.
+/// a command connection. Uses 16 KiB `read_prefix` on disk/archive stores so
+/// scrolling a folder never loads 32 MB `.eml` bodies or pollutes `BodyCache`.
 async fn cached_list_previews(
     cache: &Mutex<BodyCache>,
     storage: &str,
@@ -2845,29 +2882,96 @@ async fn cached_list_previews(
     validity: u32,
     uids: &[u32],
 ) -> (Vec<Preview>, Vec<u32>) {
+    if validity == 0 || uids.is_empty() {
+        return (Vec::new(), uids.to_vec());
+    }
+    let parse_preview_text = |raw: &[u8]| -> Option<String> {
+        let message = mime::parse(&raw[..raw.len().min(16384)]).ok()?;
+        let preview = message.body_preview(400)?;
+        Some(
+            preview
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(140)
+                .collect(),
+        )
+    };
+    let mut found_prefixes: HashMap<u32, Vec<u8>> = HashMap::new();
+    let (disk, archives, mut remaining) = {
+        let guard = cache.lock().unwrap();
+        let mut rem = Vec::new();
+        for &uid in uids {
+            let key = (storage.to_string(), folder.to_string(), validity, uid);
+            if let Some((raw, _)) = guard.peek(&key) {
+                found_prefixes.insert(uid, raw[..raw.len().min(16384)].to_vec());
+            } else {
+                rem.push(uid);
+            }
+        }
+        (guard.disk.clone(), guard.archives.clone(), rem)
+    };
+    if !remaining.is_empty()
+        && let Some(disk) = disk
+    {
+        let storage_owned = storage.to_string();
+        let folder_owned = folder.to_string();
+        let query_uids = remaining.clone();
+        if let Ok(disk_hits) = tokio::task::spawn_blocking(move || {
+            let mut hits = Vec::new();
+            for uid in query_uids {
+                if let Some(prefix) =
+                    disk.read_prefix(&storage_owned, &folder_owned, validity, uid, 16384)
+                {
+                    hits.push((uid, prefix));
+                }
+            }
+            hits
+        })
+        .await
+        {
+            for (uid, prefix) in disk_hits {
+                found_prefixes.insert(uid, prefix);
+            }
+            remaining.retain(|uid| !found_prefixes.contains_key(uid));
+        }
+    }
+    if !remaining.is_empty()
+        && let Some(archives) = archives
+    {
+        let storage_owned = storage.to_string();
+        let folder_owned = folder.to_string();
+        let query_uids = remaining.clone();
+        if let Some(archive_hits) = archives
+            .within(&storage_owned.clone(), ARCHIVE_READ_TIMEOUT, move |a| {
+                let started = Instant::now();
+                let mut hits = Vec::new();
+                for uid in query_uids {
+                    if !hits.is_empty() && started.elapsed() >= Duration::from_millis(1500) {
+                        break;
+                    }
+                    if let Some(prefix) =
+                        a.read_prefix(&storage_owned, &folder_owned, validity, uid, 16384)
+                    {
+                        hits.push((uid, prefix));
+                    }
+                }
+                Some(hits)
+            })
+            .await
+        {
+            for (uid, prefix) in archive_hits {
+                found_prefixes.insert(uid, prefix);
+            }
+        }
+    }
     let mut previews = Vec::new();
     let mut missing = Vec::new();
     for &uid in uids {
-        let body = if validity > 0 {
-            cached_body(cache, &(storage.into(), folder.into(), validity, uid)).await
-        } else {
-            None
-        };
-        let text = body.and_then(|(raw, _)| {
-            // Match the server's 16 KiB preview limit even for a large cached mail.
-            let message = mime::parse(&raw[..raw.len().min(16384)]).ok()?;
-            let preview = message.body_preview(400)?;
-            Some(
-                preview
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(140)
-                    .collect(),
-            )
-        });
-        if let Some(text) = text {
+        if let Some(prefix) = found_prefixes.get(&uid)
+            && let Some(text) = parse_preview_text(prefix)
+        {
             previews.push(Preview { uid, text });
         } else {
             missing.push(uid);
@@ -2915,13 +3019,23 @@ async fn select_list_snapshot<T: lanes::Stream>(
 
 /// 先查内存，再查磁盘（磁盘上的读出来放进内存）。
 async fn cached_body(cache: &Mutex<BodyCache>, key: &MsgKey) -> Option<CachedBody> {
-    cached_body_with_origin(cache, key, body_store::CacheOrigin::Interactive).await
+    cached_body_inner(cache, key, body_store::CacheOrigin::Interactive, true).await
 }
 
 async fn cached_body_with_origin(
     cache: &Mutex<BodyCache>,
     key: &MsgKey,
     origin: body_store::CacheOrigin,
+) -> Option<CachedBody> {
+    let touch = origin == body_store::CacheOrigin::Interactive;
+    cached_body_inner(cache, key, origin, touch).await
+}
+
+async fn cached_body_inner(
+    cache: &Mutex<BodyCache>,
+    key: &MsgKey,
+    origin: body_store::CacheOrigin,
+    touch_access: bool,
 ) -> Option<CachedBody> {
     let (cached, disk) = {
         let mut cache = cache.lock().unwrap();
@@ -2935,16 +3049,28 @@ async fn cached_body_with_origin(
         {
             return None;
         }
+        if touch_access && let Some(disk) = disk {
+            let (account, folder, validity, uid) = key.clone();
+            tokio::task::spawn_blocking(move || {
+                disk.touch_access(&account, &folder, validity, uid);
+            });
+        }
         return cached;
     }
     let ticket = body_write_ticket(disk.as_ref(), &key.0, origin);
     let check_disk = disk.clone();
     let (account, folder, validity, uid) = key.clone();
-    let from_disk =
-        tokio::task::spawn_blocking(move || disk?.get(&account, &folder, validity, uid))
-            .await
-            .ok()
-            .flatten();
+    let from_disk = tokio::task::spawn_blocking(move || {
+        let disk = disk?;
+        if touch_access {
+            disk.get(&account, &folder, validity, uid)
+        } else {
+            disk.peek(&account, &folder, validity, uid)
+        }
+    })
+    .await
+    .ok()
+    .flatten();
     // 磁盘缓存里没有：看看下载目录里有没有（只读；只放进内存缓存，不占磁盘缓存）
     let (raw, date) = match from_disk {
         Some(found) => found,
@@ -2992,18 +3118,6 @@ const ARCHIVE_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const ARCHIVE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 下载整封原文（已 SELECT 好文件夹），存进内存和磁盘缓存。
-async fn download_body<T>(
-    session: &mut async_imap::Session<T>,
-    cache: &Mutex<BodyCache>,
-    key: MsgKey,
-    peek: bool,
-) -> Result<CachedBody>
-where
-    T: lanes::Stream,
-{
-    download_body_report(session, cache, key, peek, |_| {}).await
-}
-
 async fn download_body_report<T>(
     session: &mut async_imap::Session<T>,
     cache: &Mutex<BodyCache>,
@@ -3036,20 +3150,107 @@ async fn download_body_with_origin<T>(
 where
     T: lanes::Stream,
 {
-    let disk = cache.lock().unwrap().disk.clone();
+    download_body_inner(
+        session,
+        cache,
+        key,
+        peek,
+        |prog| on_resume(prog.resumed),
+        origin,
+    )
+    .await
+    .map(|(body, _)| body)
+}
+
+async fn download_body_inner<T>(
+    session: &mut async_imap::Session<T>,
+    cache: &Mutex<BodyCache>,
+    key: MsgKey,
+    peek: bool,
+    mut on_progress: impl FnMut(body_download::FlightProgress),
+    origin: body_store::CacheOrigin,
+) -> Result<(CachedBody, bool)>
+where
+    T: lanes::Stream,
+{
+    let interactive = origin == body_store::CacheOrigin::Interactive;
+    let (disk, search_index) = {
+        let guard = cache.lock().unwrap();
+        (guard.disk.clone(), guard.search_index.clone())
+    };
     let ticket = body_write_ticket(disk.as_ref(), &key.0, origin);
-    let resume = if let Some(disk) = disk.clone() {
+    let mut leader_opt = None;
+    if let Some(ref disk_ref) = disk {
+        for _ in 0..2 {
+            match disk_ref
+                .singleflight()
+                .acquire(&key.0, &key.1, key.2, key.3, interactive)
+            {
+                body_download::FlightRole::Follower(follower) => {
+                    if let Ok((raw, date)) = follower.wait_with_progress(&mut on_progress).await {
+                        let mut guard = cache.lock().unwrap();
+                        if disk
+                            .as_ref()
+                            .zip(ticket.as_ref())
+                            .is_none_or(|(d, t)| d.ticket_valid(t, date))
+                        {
+                            guard.insert(key, raw.clone(), date);
+                        }
+                        return Ok(((raw, date), true));
+                    }
+                }
+                body_download::FlightRole::Leader(leader) => {
+                    leader_opt = Some(leader);
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(ref disk_ref) = disk {
+        let disk_clone = disk_ref.clone();
         let (account, folder, validity, uid) = key.clone();
-        tokio::task::spawn_blocking(move || disk.load_resume(&account, &folder, validity, uid))
-            .await?
+        if let Ok(Some((raw_vec, date))) =
+            tokio::task::spawn_blocking(move || disk_clone.peek(&account, &folder, validity, uid))
+                .await
+            && offline::validate_cached_body(&raw_vec).is_ok()
+        {
+            let (raw, date) = match leader_opt.take() {
+                Some(leader) => leader.finish(Ok((raw_vec, date)))?,
+                None => (Arc::new(raw_vec), date),
+            };
+            let mut guard = cache.lock().unwrap();
+            if disk
+                .as_ref()
+                .zip(ticket.as_ref())
+                .is_none_or(|(d, t)| d.ticket_valid(t, date))
+            {
+                guard.insert(key, raw.clone(), date);
+            }
+            return Ok(((raw, date), true));
+        }
+    }
+    let resume = if let Some(disk_clone) = disk.clone() {
+        let (account, folder, validity, uid) = key.clone();
+        tokio::task::spawn_blocking(move || {
+            disk_clone.load_resume(&account, &folder, validity, uid)
+        })
+        .await?
     } else {
         None
     };
-    on_resume(
-        resume
-            .as_ref()
-            .map_or(0, |pending| pending.raw.len() as u64),
-    );
+    let resumed_bytes = resume
+        .as_ref()
+        .map_or(0, |pending| pending.raw.len() as u64);
+    let initial_total = resume.as_ref().map(|pending| pending.total);
+    on_progress(body_download::FlightProgress {
+        received: resumed_bytes,
+        total: initial_total,
+        resumed: resumed_bytes,
+    });
+    if let Some(ref leader) = leader_opt {
+        leader.report_progress(resumed_bytes, initial_total, resumed_bytes);
+    }
+    let leader_ref = leader_opt.as_ref();
     let result = body_download::fetch_controlled(
         session,
         key.3,
@@ -3057,6 +3258,10 @@ where
         resume,
         (origin == body_store::CacheOrigin::Background).then_some(body_store::MAX_FILE),
         |total, date, offset, bytes| {
+            let next_received = (offset + bytes.len()) as u64;
+            if let Some(leader) = leader_ref {
+                leader.report_progress(next_received, Some(total), resumed_bytes);
+            }
             let disk = disk.clone();
             let ticket = ticket.clone();
             let (_, folder, validity, uid) = key.clone();
@@ -3098,13 +3303,37 @@ where
             .await;
         }
     }
-    let (raw, date) = result?;
-    let raw = Arc::new(raw);
+    let (raw, date) = match leader_opt {
+        Some(leader) => leader.finish(result)?,
+        None => {
+            let (raw_vec, date) = result?;
+            (Arc::new(raw_vec), date)
+        }
+    };
     if let (Some(disk), Some(ticket)) = (disk.clone(), ticket.clone()) {
-        let (_, folder, validity, uid) = key.clone();
+        let (account, folder, validity, uid) = key.clone();
         let raw = raw.clone();
-        // 后台写盘，不让用户等（偶尔还要清理旧缓存）
+        // 后台写盘，不让用户等（超上限时先按星标/未读权重淘汰低优缓存）
         tokio::task::spawn_blocking(move || {
+            let needed = (raw.len() as u64).saturating_add(8);
+            if disk.room(&account) < needed {
+                let limit = disk.usage(&account).1.saturating_add(disk.room(&account));
+                let flags = search_index
+                    .as_ref()
+                    .map(|idx| idx.important_flags_by_folder_hash(&account))
+                    .unwrap_or_default();
+                disk.prune_weighted(
+                    &account,
+                    None,
+                    (limit / 10 * 9).saturating_sub(needed),
+                    |fh, v, u| {
+                        flags
+                            .get(&(fh.to_string(), v, u))
+                            .copied()
+                            .unwrap_or((true, false))
+                    },
+                );
+            }
             if disk
                 .put_with_ticket(&ticket, &folder, validity, uid, &raw, date)
                 .unwrap_or(false)
@@ -3121,7 +3350,7 @@ where
     {
         cache.insert(key, raw.clone(), date);
     }
-    Ok((raw, date))
+    Ok(((raw, date), false))
 }
 
 /// 邮件大小（RFC822.SIZE）；服务器没给就是 None。
@@ -3147,6 +3376,7 @@ where
 }
 
 // 每次操作确认文件夹代际，再访问缓存；同一连接已选中同目录且代际一致时零 RTT 复用。
+#[cfg(test)]
 async fn read_raw<T>(
     session: &mut async_imap::Session<T>,
     cache: &Mutex<BodyCache>,
@@ -3211,7 +3441,23 @@ where
         }
         return Ok((raw, date, validity));
     }
-    let (raw, date) = download_body(session, cache, key, peek).await?;
+    let ((raw, date), joined_follower) = download_body_inner(
+        session,
+        cache,
+        key,
+        peek,
+        |_| {},
+        body_store::CacheOrigin::Interactive,
+    )
+    .await?;
+    if !peek && joined_follower {
+        timeout(
+            OP_TIMEOUT,
+            checked_command(session, &format!("UID STORE {uid} +FLAGS.SILENT (\\Seen)")),
+        )
+        .await
+        .context("标记邮件已读超时")??;
+    }
     Ok((raw, date, validity))
 }
 
@@ -3448,9 +3694,11 @@ async fn prefetch_raw<T>(
 where
     T: lanes::Stream,
 {
-    prefetch_raw_selected(session, cache, account_id, folder, uid, max_size, None, None)
-        .await
-        .map(|(done, _)| done)
+    prefetch_raw_selected(
+        session, cache, account_id, folder, uid, max_size, None, None,
+    )
+    .await
+    .map(|(done, _)| done)
 }
 
 async fn prefetch_raw_selected<T>(
@@ -3608,6 +3856,57 @@ async fn open_raw(
     let (turn, app) = (open.turn, open.app.clone());
     let expected_validity = open.expected_validity;
     let download_full = open.download_full;
+    if let Some(disk) = state.body_store()
+        && let Ok(storage) = state.receive_namespace(account_id)
+        && let Some(v) = expected_validity
+            .or_else(|| state.known_body_validity(account_id, &folder))
+            .filter(|&v| v > 0)
+    {
+        // 前景提权：若后台 cache_arrival 正在拉取同一封邮件，立即免除 wait_idle 全速下载；
+        // 若预期代际已确认，直接在进入读信通道前合并在途下载并实时转发进度，杜绝双连接与 .partial 冲突。
+        disk.singleflight().promote(&storage, &folder, v, uid);
+        if expected_validity == Some(v)
+            && let Some(follower) = disk
+                .singleflight()
+                .join_if_in_flight(&storage, &folder, v, uid, true)
+        {
+            let progress_app = app.clone();
+            let progress_folder = folder.clone();
+            let joined = tokio::select! {
+                res = follower.wait_with_progress(|prog| {
+                    sync::emit(
+                        &progress_app,
+                        Event::MessageProgress {
+                            account_id,
+                            folder: &progress_folder,
+                            uid,
+                            uid_validity: Some(v),
+                            received: prog.received,
+                            total: prog.total,
+                            resumed: prog.resumed > 0,
+                        },
+                    );
+                }) => Some(res),
+                _ = turns.superseded(account_id, turn) => None,
+            };
+            match joined {
+                None => return Err(Superseded.into()),
+                Some(Ok((raw, date))) if offline::validate_cached_body(&raw).is_ok() => {
+                    let key = (storage, folder, v, uid);
+                    let mut guard = cache.lock().unwrap();
+                    if open
+                        .cache_ticket
+                        .as_ref()
+                        .is_none_or(|t| disk.ticket_valid(t, date))
+                    {
+                        guard.insert(key, raw.clone(), date);
+                    }
+                    return Ok(OpenedBody::Complete(raw, date, v));
+                }
+                Some(Ok(_)) | Some(Err(_)) => {}
+            }
+        }
+    }
     CACHE_WRITE_TICKET
         .scope(
             open.cache_ticket.clone(),
@@ -3627,6 +3926,7 @@ async fn open_raw(
                     let total = Mutex::new(None);
                     let resumed = std::sync::atomic::AtomicU64::new(0);
                     let report = |current_received| {
+                        let resumed_bytes = resumed.load(Ordering::Relaxed);
                         sync::emit(
                             &app,
                             Event::MessageProgress {
@@ -3634,8 +3934,9 @@ async fn open_raw(
                                 folder: &folder,
                                 uid,
                                 uid_validity: expected_validity,
-                                received: current_received + resumed.load(Ordering::Relaxed),
+                                received: current_received + resumed_bytes,
                                 total: *total.lock().unwrap(),
+                                resumed: resumed_bytes > 0,
                             },
                         )
                     };
@@ -3939,12 +4240,46 @@ async fn prefetch_message_view(
         source.uid_validity,
         source.uid,
     );
-    if let Some((raw, date)) = cached_body(&state.bodies, &key).await
+    if let Some((raw, date)) = cached_body_inner(
+        &state.bodies,
+        &key,
+        body_store::CacheOrigin::Interactive,
+        false,
+    )
+    .await
         && offline::validate_cached_body(&raw).is_ok()
     {
         return parse_or_cached_view(&state.bodies, &key, &raw, date, source.uid_validity)
             .map(Some)
             .map_err(err);
+    }
+    let turn = state.turns.current(&source.account_id);
+    if let Some(disk) = state.body_store()
+        && let Some(follower) = disk.singleflight().join_if_in_flight(
+            &storage,
+            &source.folder,
+            source.uid_validity,
+            source.uid,
+            false,
+        )
+    {
+        let joined = tokio::select! {
+            res = follower.wait() => Some(res),
+            _ = state.turns.superseded(&source.account_id, turn) => None,
+        };
+        if let Some(Ok((raw, date))) = joined
+            && offline::validate_cached_body(&raw).is_ok()
+        {
+            state
+                .bodies
+                .lock()
+                .unwrap()
+                .insert(key.clone(), raw.clone(), date);
+            return parse_or_cached_view(&state.bodies, &key, &raw, date, source.uid_validity)
+                .map(Some)
+                .map_err(err);
+        }
+        return Ok(None);
     }
     if !state.lanes.reader_available(&source.account_id)
         || state.lanes.reader_busy(&source.account_id)
@@ -3952,7 +4287,6 @@ async fn prefetch_message_view(
         return Ok(None);
     }
     let max_bytes = acct.body_cache.max_mail_bytes();
-    let turn = state.turns.current(&source.account_id);
     let cache = state.bodies.clone();
     let turns = state.turns.clone();
     let folder = source.folder.clone();
@@ -3972,8 +4306,7 @@ async fn prefetch_message_view(
                     .filter(|sel| imap::mailbox_eq(&sel.folder, &folder))
                     .map(|sel| sel.uid_validity);
                 c.clear_selected();
-                let storage =
-                    mail_ref::namespace(&current_acct.id, current_acct.receive_epoch);
+                let storage = mail_ref::namespace(&current_acct.id, current_acct.receive_epoch);
                 let fut = prefetch_raw_selected(
                     &mut c.s,
                     &cache,
@@ -4003,7 +4336,13 @@ async fn prefetch_message_view(
         Err(e) if e.is::<lanes::RetireOnCancel<lanes::SupersededMarker>>() => return Ok(None),
         Err(_) => return Ok(None),
     }
-    if let Some((raw, date)) = cached_body(&state.bodies, &key).await
+    if let Some((raw, date)) = cached_body_inner(
+        &state.bodies,
+        &key,
+        body_store::CacheOrigin::Interactive,
+        false,
+    )
+    .await
         && offline::validate_cached_body(&raw).is_ok()
     {
         return parse_or_cached_view(&state.bodies, &key, &raw, date, source.uid_validity)
@@ -4083,8 +4422,12 @@ async fn get_message(
             // 请求已读回执的邮件先不查服务器的 $MDNSent（那要再连一次）；用户
             // 点了「发送回执」也会再确认一次，不会因为缓存路径重复发送。
             state.record_sender(&account_id, &folder, uid, &view.from.name, &view.from.addr);
-            let (app, account_id, folder, evict_storage) =
-                (app.clone(), account_id.clone(), folder.clone(), storage.clone());
+            let (app, account_id, folder, evict_storage) = (
+                app.clone(),
+                account_id.clone(),
+                folder.clone(),
+                storage.clone(),
+            );
             tauri::async_runtime::spawn(async move {
                 let state = app.state::<AppState>();
                 if state.lanes.reader_busy(&account_id) {
@@ -4225,19 +4568,13 @@ async fn schedule_mail(
     let attachments = resolve_attachments(&state, &draft.attachments)
         .await
         .map_err(err)?;
-    let quote = quote.as_deref().map(Vec::as_slice);
-    let (msg, message_id) = smtp::compose(
+    let composed = smtp::compose_send_and_draft_raw(
         &acct,
         &draft,
-        quote,
-        attachments.clone(),
-        smtp::Purpose::Send,
+        quote.as_deref().map(Vec::as_slice),
+        attachments,
     )
     .map_err(err)?;
-    let recipients: Vec<String> = msg.envelope().to().iter().map(|a| a.to_string()).collect();
-    // 取消定时后转成草稿：草稿要保留密送
-    let (draft_msg, _) =
-        smtp::compose(&acct, &draft, quote, attachments, smtp::Purpose::Draft).map_err(err)?;
     let to = [&draft.to, &draft.cc]
         .into_iter()
         .map(|s| s.trim())
@@ -4251,13 +4588,13 @@ async fn schedule_mail(
         compose_revision,
         subject: draft.subject.clone(),
         to,
-        recipients,
-        message_id,
+        recipients: composed.recipients.clone(),
+        message_id: composed.message_id.clone(),
         ..Default::default()
     };
     let item = state
         .outbox
-        .add(item, &msg.formatted(), &draft_msg.formatted())
+        .add(item, &composed.send_raw, composed.draft_raw())
         .map_err(err)?;
     let tokens: Vec<String> = draft
         .attachments
@@ -4442,6 +4779,7 @@ async fn outbox_worker(app: AppHandle) {
         Ok(n) => eprintln!("{n} 封定时邮件上次发送时被中断，等待用户确认"),
         Err(e) => eprintln!("检查定时邮件失败：{e:#}"),
     }
+    let mut sys_wake = app.state::<AppState>().wake.subscribe();
     loop {
         let due = app
             .state::<AppState>()
@@ -4452,9 +4790,25 @@ async fn outbox_worker(app: AppHandle) {
             let _ = send_scheduled(&app, &item.account_id, item.id, false).await;
         }
         let state = app.state::<AppState>();
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(15)) => {}
-            _ = state.outbox_wake.notified() => {}
+        match state.outbox.next_wake_duration(now_ms()) {
+            Some(wait) => {
+                let bounded = if wait.is_zero() {
+                    Duration::from_secs(5)
+                } else {
+                    wait.max(Duration::from_millis(100))
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(bounded) => {}
+                    _ = state.outbox_wake.notified() => {}
+                    _ = sys_wake.recv() => {}
+                }
+            }
+            None => {
+                tokio::select! {
+                    _ = state.outbox_wake.notified() => {}
+                    _ = sys_wake.recv() => {}
+                }
+            }
         }
     }
 }
@@ -6754,7 +7108,7 @@ fn build_tray(app: &AppHandle, enabled: bool) -> tauri::Result<()> {
                 show_main_window(app);
                 let _ = app.emit("tray-compose", ());
             }
-            "tray-quit" => app.exit(0),
+            "tray-quit" => request_graceful_exit(app, 0),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -7078,6 +7432,7 @@ pub fn run() {
                 no_text_first: Mutex::default(),
                 bodies: Arc::new(Mutex::new(BodyCache {
                     archives: Some(archives),
+                    search_index: search_index.as_ref().ok().cloned(),
                     ..BodyCache::with_disk(Arc::new(body_store))
                 })),
                 pop3: Mutex::default(),
@@ -7253,6 +7608,7 @@ pub fn run() {
             sending::cancel_buffered_send,
             sending::send_buffered_now,
             sending::restore_buffered_send,
+            sending::verify_unknown_send,
             sending::check_mail_reminders,
             sending::cancel_mail_reminder_scan,
             sending::list_mail_reminders,
@@ -7336,19 +7692,71 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("启动 MailBeacon 失败")
-        .run(|app, event| {
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested { api, code, .. } => {
+                if !EXIT_FLUSHED.load(Ordering::Acquire)
+                    && app
+                        .try_state::<AppState>()
+                        .is_some_and(|st| has_in_flight_or_due_sends(&st))
+                {
+                    api.prevent_exit();
+                    request_graceful_exit(app, code.unwrap_or(0));
+                }
+            }
             // 点 Dock 图标时把隐藏的主窗口找回来。
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen {
+            tauri::RunEvent::Reopen {
                 has_visible_windows: false,
                 ..
-            } = event
-            {
+            } => {
                 show_main_window(app);
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = (app, event);
+            _ => {}
         });
+}
+
+static EXIT_FLUSHING: AtomicBool = AtomicBool::new(false);
+static EXIT_FLUSHED: AtomicBool = AtomicBool::new(false);
+
+fn has_in_flight_or_due_sends(state: &AppState) -> bool {
+    let now = now_ms();
+    let store_busy = state.sending().ok().is_some_and(|store| {
+        store
+            .pending_buffers()
+            .map(|rows| rows.iter().any(|r| r.deadline.unwrap_or(i64::MAX) <= now))
+            .unwrap_or(false)
+            || store
+                .active_sends()
+                .map(|rows| {
+                    rows.iter()
+                        .any(|r| r.status == send_records::Status::Submitting)
+                })
+                .unwrap_or(false)
+    });
+    store_busy
+        || state
+            .outbox
+            .list(None)
+            .map(|items| items.iter().any(|i| i.sending))
+            .unwrap_or(false)
+}
+
+fn request_graceful_exit(app: &AppHandle, code: i32) {
+    if EXIT_FLUSHED.load(Ordering::Acquire) {
+        app.exit(code);
+        return;
+    }
+    if EXIT_FLUSHING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(state) = handle.try_state::<AppState>() {
+            sending::flush_due_sends_for_exit(&state, Duration::from_secs(3)).await;
+        }
+        EXIT_FLUSHED.store(true, Ordering::Release);
+        handle.exit(code);
+    });
 }
 
 /// 关闭主窗口时是否只隐藏：要有托盘图标或 Dock 图标能把窗口找回来。
@@ -8955,5 +9363,127 @@ mod local_preview_tests {
             assert!(found.is_empty());
             assert_eq!(missing, vec![42]);
         }
+    }
+
+    #[tokio::test]
+    async fn cross_slice_prefix_previews_weighted_lru_and_singleflight_join() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(body_store::BodyStore::new(
+            dir.path().join("bodies"),
+            10 * 1024 * 1024,
+        ));
+        let index = Arc::new(search_index::SearchIndex::in_memory().unwrap());
+        let storage = mail_ref::namespace("acct1", 1);
+
+        // 1. 16 KiB read_prefix extracts preview from large disk body without polluting memory BodyCache
+        let mut big_eml =
+            b"Subject: Large Prefix\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nFast prefix summary\r\n"
+                .to_vec();
+        big_eml.extend(std::iter::repeat_n(b'X', 256 * 1024));
+        disk.put(&storage, "INBOX", 9, 101, &big_eml, 1_700_000_000_000);
+
+        let cache = Mutex::new(BodyCache {
+            search_index: Some(index.clone()),
+            ..BodyCache::with_disk(disk.clone())
+        });
+        let (previews, missing) =
+            cached_list_previews(&cache, &storage, "INBOX", 9, &[101, 102]).await;
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].uid, 101);
+        assert!(previews[0].text.starts_with("Fast prefix summary"));
+        assert_eq!(missing, vec![102]);
+        assert!(
+            cache.lock().unwrap().entries.is_empty(),
+            "list preview prefix read must not load full bodies into memory BodyCache"
+        );
+
+        // 2. SearchIndex::important_flags_by_folder_hash + BodyStore::prune_weighted protects starred & unread
+        let mk_summary = |uid: u32, seen: bool, flagged: bool| Summary {
+            account_id: "acct1".into(),
+            receive_epoch: 1,
+            folder: "INBOX".into(),
+            uid,
+            uid_validity: 9,
+            subject: format!("M{uid}"),
+            from_name: "Alice".into(),
+            from_addr: "alice@example.com".into(),
+            to: "bob@example.com".into(),
+            recipients: vec!["bob@example.com".into()],
+            date: 1_700_000_000_000,
+            seen,
+            flagged,
+            attachment: false,
+            message_id: format!("<m{uid}@example.com>"),
+            in_reply_to: String::new(),
+            references: Vec::new(),
+        };
+        index.record_snapshot(&storage, "INBOX", 9).unwrap();
+        index
+            .upsert_summaries(
+                &storage,
+                "INBOX",
+                9,
+                &[
+                    mk_summary(1, false, true),  // Starred (oldest mtime) -> must survive
+                    mk_summary(2, true, false),  // Read -> evicted first
+                    mk_summary(3, false, false), // Unread -> protected above read
+                ],
+            )
+            .unwrap();
+        let payload = vec![b'A'; 4096];
+        disk.put_aged(&storage, "INBOX", 9, 1, &payload, 1_000);
+        disk.put_aged(&storage, "INBOX", 9, 2, &payload, 2_000);
+        disk.put_aged(&storage, "INBOX", 9, 3, &payload, 1_500);
+        let flags_map = index.important_flags_by_folder_hash(&storage);
+        disk.prune_weighted(&storage, None, 9_000, |fh, v, u| {
+            flags_map
+                .get(&(fh.to_string(), v, u))
+                .copied()
+                .unwrap_or((true, false))
+        });
+        assert!(disk.contains(&storage, "INBOX", 9, 1), "starred preserved");
+        assert!(disk.contains(&storage, "INBOX", 9, 3), "unread preserved");
+        assert!(
+            !disk.contains(&storage, "INBOX", 9, 2),
+            "read evicted first"
+        );
+
+        // 3. BodySingleflight::join_if_in_flight promotes background leader and streams resumed progress
+        assert!(
+            disk.singleflight()
+                .join_if_in_flight(&storage, "INBOX", 9, 777, true)
+                .is_none()
+        );
+        let body_download::FlightRole::Leader(leader) = disk
+            .singleflight()
+            .acquire(&storage, "INBOX", 9, 777, false)
+        else {
+            panic!("expected leader");
+        };
+        assert!(!leader.is_promoted());
+        leader.report_progress(65_536, Some(131_072), 65_536);
+        let follower = disk
+            .singleflight()
+            .join_if_in_flight(&storage, "INBOX", 9, 777, true)
+            .expect("join active flight");
+        assert!(
+            leader.is_promoted(),
+            "interactive join promotes background flight"
+        );
+        let finish_handle = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            leader
+                .finish(Ok((b"Subject: Joined\r\n\r\nJoined body".to_vec(), 42_000)))
+                .unwrap()
+        });
+        let mut observed_resumed = 0;
+        let (joined_raw, joined_date) = follower
+            .wait_with_progress(|p| observed_resumed = p.resumed)
+            .await
+            .unwrap();
+        let _ = finish_handle.await.unwrap();
+        assert_eq!(observed_resumed, 65_536);
+        assert_eq!(joined_date, 42_000);
+        assert!(joined_raw.starts_with(b"Subject: Joined"));
     }
 }

@@ -318,6 +318,7 @@ impl BodyStore {
         ))
     }
 
+    #[cfg(test)]
     pub fn cleanup_with(
         &self,
         account: &str,
@@ -471,6 +472,7 @@ impl BodyStore {
     }
 
     /// 设置账号的总量上限；现在就超了的话立刻删掉最久没用的。
+    #[cfg(test)]
     pub fn set_limit(&self, account: &str, limit: u64) {
         self.preset_limit(account, limit);
         let mut stats = self.stats.lock().unwrap();
@@ -567,7 +569,8 @@ impl BodyStore {
             return None;
         }
         let capped = max_bytes.min(MAX_FILE);
-        let to_read = (8usize.saturating_add(capped)).min(usize::try_from(len).unwrap_or(usize::MAX));
+        let to_read =
+            (8usize.saturating_add(capped)).min(usize::try_from(len).unwrap_or(usize::MAX));
         let mut buf = Vec::with_capacity(to_read);
         fs::File::open(&path)
             .ok()?
@@ -623,11 +626,13 @@ impl BodyStore {
     }
 
     /// 存一封原文（太大的不存）；超出总量就删掉最久没用的。
+    #[cfg(test)]
     pub fn put(&self, account: &str, folder: &str, validity: u32, uid: u32, raw: &[u8], date: i64) {
         self.put_inner(account, folder, validity, uid, raw, date, false);
     }
 
     /// A completed download can discard its checkpoint only after cache storage succeeds.
+    #[cfg(test)]
     pub(crate) fn put_download(
         &self,
         account: &str,
@@ -653,6 +658,7 @@ impl BodyStore {
 
     /// 后台预先缓存的邮件：「最近使用」时间记成邮件的收件时间，
     /// 这样总量满了先删的是最老的邮件，而不是刚预先存下的新邮件。
+    #[cfg(test)]
     pub fn put_aged(
         &self,
         account: &str,
@@ -665,6 +671,7 @@ impl BodyStore {
         self.put_inner(account, folder, validity, uid, raw, date, true);
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn put_inner(
         &self,
@@ -856,6 +863,7 @@ impl BodyStore {
 
     /// 后台预先缓存时腾地方：删掉比这封邮件（收件时间 `date`）更老的缓存，
     /// 直到放得下 `needed` 字节（再留 `reserve` 给打开的邮件）。返回是否放得下。
+    #[cfg(test)]
     pub fn make_room(&self, account: &str, needed: u64, reserve: u64, date: i64) -> bool {
         let limit = self.limit(account);
         let mut stats = self.stats.lock().unwrap();
@@ -1014,6 +1022,7 @@ impl BodyStore {
         let removed = self.removed.lock().unwrap();
         removed.contains(account) || removed.contains(crate::mail_ref::storage_account(account))
     }
+    #[cfg(test)]
     pub fn remove_account(&self, account: &str) {
         let mut stats = self.stats.lock().unwrap();
         self.removed.lock().unwrap().insert(account.to_string());

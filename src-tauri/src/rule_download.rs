@@ -108,7 +108,9 @@ pub(crate) async fn preserve_rule_mail(
     let candidates: Vec<u32> = uids
         .iter()
         .copied()
-        .filter(|&uid| admission(&app.state::<AppState>().store, connection, validity, uid).is_some())
+        .filter(|&uid| {
+            admission(&app.state::<AppState>().store, connection, validity, uid).is_some()
+        })
         .collect();
     if candidates.is_empty() {
         return Ok(());

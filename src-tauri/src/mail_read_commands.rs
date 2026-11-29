@@ -460,9 +460,7 @@ fn spawn_post_read_tasks(
     already_seen: bool,
     already_full: bool,
 ) {
-    if !already_full
-        && let Some(index) = flag_index.clone()
-    {
+    if !already_full && let Some(index) = flag_index.clone() {
         let src = source.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let _ = index.index_full_body(&src, &raw);
@@ -856,7 +854,9 @@ mod tests {
         assert_eq!(index.flags_revision(&account, "INBOX"), revision);
         let commands = server.lock().unwrap().commands.clone();
         assert!(
-            !commands.iter().any(|c| c.starts_with("SELECT") || c.starts_with("UID STORE")),
+            !commands
+                .iter()
+                .any(|c| c.starts_with("SELECT") || c.starts_with("UID STORE")),
             "already-selected + already-seen message must take 1 FETCH and 0 SELECT/STORE: {commands:?}"
         );
     }

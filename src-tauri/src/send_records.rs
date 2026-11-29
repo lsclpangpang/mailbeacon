@@ -27,7 +27,7 @@ pub enum CopyStatus {
     Pending,
     Saved,
     Failed,
-    #[serde(alias = "skipped")]
+    #[serde(alias = "skipped", alias = "not_applicable")]
     NotApplicable,
 }
 
@@ -35,13 +35,7 @@ fn default_true() -> bool {
     true
 }
 
-pub const COPY_BACKOFF_MS: [i64; 5] = [
-    15_000,
-    60_000,
-    5 * 60_000,
-    15 * 60_000,
-    60 * 60_000,
-];
+pub const COPY_BACKOFF_MS: [i64; 5] = [15_000, 60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000];
 
 pub fn copy_backoff_ms(attempts: u32) -> i64 {
     let idx = (attempts.saturating_sub(1) as usize).min(COPY_BACKOFF_MS.len() - 1);
@@ -254,7 +248,8 @@ impl Store {
                 "SELECT record FROM send_records WHERE json_extract(record, '$.status') IN ('buffered', 'submitting')",
             )?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect::<Result<Vec<_>>>()?
+            rows.map(|r| Ok(serde_json::from_str(&r?)?))
+                .collect::<Result<Vec<_>>>()?
         };
         for record in interrupted {
             if record.status == Status::Buffered {
@@ -335,7 +330,11 @@ impl Store {
         conn.execute("INSERT INTO send_records(id,account_id,created_at,previous_id,record) VALUES(?1,?2,?3,?4,?5)", params![record.id, record.account_id, record.created_at, record.previous_id, serde_json::to_string(&record)?])?;
         Ok(record)
     }
-    pub fn attach_draft_refs(&self, id: &str, draft_refs: Vec<crate::drafts::DraftRef>) -> Result<Record> {
+    pub fn attach_draft_refs(
+        &self,
+        id: &str,
+        draft_refs: Vec<crate::drafts::DraftRef>,
+    ) -> Result<Record> {
         if draft_refs.is_empty() {
             return self.get(id)?.ok_or_else(|| anyhow!("发送记录不存在"));
         }
@@ -370,7 +369,12 @@ impl Store {
         json.map(|v| serde_json::from_str(&v).map_err(Into::into))
             .transpose()
     }
-    pub fn scheduled_records(&self, account: &str, scheduled_id: u32, legacy_key: &str) -> Result<Vec<Record>> {
+    pub fn scheduled_records(
+        &self,
+        account: &str,
+        scheduled_id: u32,
+        legacy_key: &str,
+    ) -> Result<Vec<Record>> {
         let conn = self.conn.lock().map_err(|_| anyhow!("发送记录锁不可用"))?;
         let mut stmt = conn.prepare(
             "SELECT record FROM send_records
@@ -390,7 +394,12 @@ impl Store {
         let rows = stmt.query_map([account], |r| r.get::<_, String>(0))?;
         rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
     }
-    pub fn list_page(&self, account: Option<&str>, offset: usize, limit: usize) -> Result<Vec<Record>> {
+    pub fn list_page(
+        &self,
+        account: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<Record>> {
         let conn = self.conn.lock().map_err(|_| anyhow!("发送记录锁不可用"))?;
         let mut stmt = conn.prepare(
             "SELECT record FROM send_records

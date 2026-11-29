@@ -69,14 +69,20 @@ enum FailureClass {
 
 fn classify_smtp_error(e: &anyhow::Error) -> (FailureClass, SendError) {
     if smtp::rejected(e) {
-        (FailureClass::Rejected, SendError::Rejected(format!("{e:#}")))
+        (
+            FailureClass::Rejected,
+            SendError::Rejected(format!("{e:#}")),
+        )
     } else if smtp::transient(e) {
         (
             FailureClass::Transient,
             SendError::Transient(format!("{e:#}")),
         )
     } else if smtp::not_accepted(e) {
-        (FailureClass::Rejected, SendError::Rejected(format!("{e:#}")))
+        (
+            FailureClass::Rejected,
+            SendError::Rejected(format!("{e:#}")),
+        )
     } else {
         (FailureClass::Unknown, SendError::Unknown(format!("{e:#}")))
     }
@@ -317,9 +323,12 @@ fn legacy_uncertain(item: &outbox::Item) -> bool {
 pub(crate) fn ensure_reschedulable(store: &send_records::Store, item: &outbox::Item) -> Result<()> {
     let key = scheduled_key(&item.account_id, item.id);
     let records = store.scheduled_records(&item.account_id, item.id, &key)?;
-    let locked = records
-        .iter()
-        .any(|r| matches!(r.status, Status::Accepted | Status::Submitting | Status::Unknown));
+    let locked = records.iter().any(|r| {
+        matches!(
+            r.status,
+            Status::Accepted | Status::Submitting | Status::Unknown
+        )
+    });
     if locked || (records.is_empty() && legacy_uncertain(item)) {
         bail!("这封邮件已有提交记录或结果未确认，不能通过改时间再次发送；请查看发送记录");
     }
@@ -422,9 +431,7 @@ pub(crate) async fn send_scheduled(
             return Err(e);
         }
     };
-    let attempt_no = (existing.len() as u32)
-        .max(item.tries)
-        .saturating_add(1);
+    let attempt_no = (existing.len() as u32).max(item.tries).saturating_add(1);
     let key = scheduled_attempt_key(account_id, id, attempt_no);
     let raw = smtp::with_date(&state.outbox.raw(account_id, id)?, &chrono::Local::now());
     store.prepare(
@@ -485,8 +492,9 @@ pub(crate) async fn send_scheduled(
                     state.outbox.modify(account_id, id, |i| {
                         i.sending = false;
                         i.attempts = outbox::MAX_ATTEMPTS;
-                        i.last_error =
-                            Some(format!("{detail}；结果待确认，已停止自动重试，请查看发送记录"));
+                        i.last_error = Some(format!(
+                            "{detail}；结果待确认，已停止自动重试，请查看发送记录"
+                        ));
                     })?;
                 }
             }
@@ -496,11 +504,17 @@ pub(crate) async fn send_scheduled(
     }
 }
 
-fn is_permanent_draft_cleanup_skip(state: &AppState, draft: &drafts::DraftRef, err: &anyhow::Error) -> bool {
+fn is_permanent_draft_cleanup_skip(
+    state: &AppState,
+    draft: &drafts::DraftRef,
+    err: &anyhow::Error,
+) -> bool {
     let Ok(acct) = state.configured_account(&draft.account_id) else {
         return true;
     };
-    if acct.receive_epoch != draft.receive_epoch || acct.receive_protocol == config::ReceiveProtocol::Pop3 {
+    if acct.receive_epoch != draft.receive_epoch
+        || acct.receive_protocol == config::ReceiveProtocol::Pop3
+    {
         return true;
     }
     let msg = format!("{err:#}");
@@ -553,18 +567,11 @@ async fn copy_one(app: &AppHandle, id: &str) -> Result<Record> {
         CopyStatus::Saved | CopyStatus::NotApplicable
     ) {
         let _account_access = state.account_gate(&record.account_id).read_owned().await;
-        let acct_opt = state
-            .store
-            .lock()
-            .unwrap()
-            .get(&record.account_id)
-            .cloned();
+        let acct_opt = state.store.lock().unwrap().get(&record.account_id).cloned();
         match acct_opt {
             None => {
-                record = store.copy_not_applicable(
-                    id,
-                    Some("原邮箱已移除；本地原文仍保留，可导出".into()),
-                )?;
+                record = store
+                    .copy_not_applicable(id, Some("原邮箱已移除；本地原文仍保留，可导出".into()))?;
             }
             Some(acct)
                 if endpoint(&acct) != record.endpoint.to_lowercase()
@@ -580,13 +587,8 @@ async fn copy_one(app: &AppHandle, id: &str) -> Result<Record> {
             }
             Some(_) => {
                 let raw = store.raw(id)?;
-                let res =
-                    save_to_sent(&state, &record.account_id, &record.message_id, raw).await;
-                record = store.copy_result_at(
-                    id,
-                    res.map_err(|e| format!("{e:#}")),
-                    now_ms(),
-                )?;
+                let res = save_to_sent(&state, &record.account_id, &record.message_id, raw).await;
+                record = store.copy_result_at(id, res.map_err(|e| format!("{e:#}")), now_ms())?;
             }
         }
     } else if draft_clean_failed {
@@ -639,7 +641,9 @@ pub(crate) async fn copy_worker(app: AppHandle) {
         }
         match next_sleep {
             Some(wait) => {
-                let bounded = wait.max(Duration::from_millis(200)).min(Duration::from_secs(60));
+                let bounded = wait
+                    .max(Duration::from_millis(200))
+                    .min(Duration::from_secs(60));
                 tokio::select! {
                     _ = tokio::time::sleep(bounded) => {}
                     _ = state.send_records_wake.notified() => {}
@@ -994,20 +998,20 @@ pub(crate) async fn restore_buffered_send(
         .map_err(err)?;
     let store = state.sending().map_err(err)?;
     let meta = store.buffer_metadata(&send_id).map_err(err)?;
-    let (message, attachments) = if include_attachments == Some(true) {
+    let (message, attachments) = if include_attachments.unwrap_or(true) {
         let message = imap::parse_message(&raw, record.created_at).map_err(err)?;
         let mut attachments = Vec::with_capacity(message.attachments.len());
         for attachment in &message.attachments {
             let part = imap::attachment_part(&raw, attachment.index).map_err(err)?;
-            attachments.push(
-                state
-                    .attachments
-                    .register_bytes(part.name, part.content_type, part.data),
-            );
+            attachments.push(state.attachments.register_bytes(
+                part.name,
+                part.content_type,
+                part.data,
+            ));
         }
         (message, attachments)
     } else {
-        // 默认轻量恢复：仅解析轻量头部（<4KB），免除数十 MB 附件二次磁盘读取与三重 Base64 解码。
+        // 轻量恢复（includeAttachments = false）：仅解析轻量头部（<4KB），免除数十 MB 附件二次磁盘读取与三重 Base64 解码。
         let message = parse_header_only_view(&raw, record.created_at).map_err(err)?;
         (message, Vec::new())
     };
@@ -1111,7 +1115,6 @@ async fn submit_buffer(
 }
 
 /// 应用退出前的优雅排空：冲刷已到期（含 0 秒缓冲）的待发任务，并等待正在进行的 SMTP 提交收尾以避免截断成 Unknown。
-#[allow(dead_code)]
 pub(crate) async fn flush_due_sends_for_exit(state: &AppState, timeout: Duration) {
     let _ = tokio::time::timeout(timeout, async {
         if let Ok(store) = state.sending() {
@@ -1153,7 +1156,6 @@ fn valid_search_message_id(message_id: &str) -> bool {
 }
 
 /// 在 IMAP 已发送文件夹按 Message-ID 核对 `Status::Unknown` 记录；确已存在则原子晋升为 `Accepted + Saved`。
-#[allow(dead_code)]
 pub(crate) async fn verify_unknown_send_record(
     state: &AppState,
     send_id: &str,
@@ -1245,7 +1247,6 @@ pub(crate) async fn verify_unknown_send_record(
 }
 
 #[tauri::command]
-#[allow(dead_code)]
 pub(crate) async fn verify_unknown_send(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1259,7 +1260,13 @@ pub(crate) async fn verify_unknown_send(
     if record.status == Status::Accepted {
         changed(&app, &record);
         if let Some(scheduled_id) = record.scheduled_id {
-            outbox_changed(&app, &record.account_id, scheduled_id, "sent", &record.subject);
+            outbox_changed(
+                &app,
+                &record.account_id,
+                scheduled_id,
+                "sent",
+                &record.subject,
+            );
         }
     }
     Ok(record)
@@ -1720,7 +1727,10 @@ mod endpoint_tests {
             .unwrap();
         drop(store);
         let store = send_records::Store::open(dir.path()).unwrap();
-        assert_eq!(store.get("b-paused").unwrap().unwrap().status, Status::Paused);
+        assert_eq!(
+            store.get("b-paused").unwrap().unwrap().status,
+            Status::Paused
+        );
         // Paused 可原子转 Cancelled 并取出含 Bcc 的 .draft 原文，轻量解析仅读头部
         let cancelled = store.cancel_buffered("b-paused").unwrap();
         assert_eq!(cancelled.status, Status::Cancelled);

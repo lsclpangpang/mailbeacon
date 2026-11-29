@@ -292,11 +292,18 @@ pub async fn refresh_sidebar_counts(
             .unwrap()
             .get(&account.id)
             .cloned()
-            .or_else(|| index.catalog_folders(&account.id, account.receive_epoch).ok())
+            .or_else(|| {
+                index
+                    .catalog_folders(&account.id, account.receive_epoch)
+                    .ok()
+            })
             .unwrap_or_default();
 
         // Fast path: partial refresh on already-cataloged folders skips `LIST` completely.
-        if let Some(subset) = requested_folders.as_ref().filter(|_| !cached_catalog.is_empty()) {
+        if let Some(subset) = requested_folders
+            .as_ref()
+            .filter(|_| !cached_catalog.is_empty())
+        {
             let targets: Vec<String> = subset
                 .iter()
                 .map(|want| {
@@ -320,12 +327,16 @@ pub async fn refresh_sidebar_counts(
                         let mut out = Vec::with_capacity(targets.len());
                         let mut first_error = None;
                         for path in targets {
-                            let rev =
-                                index_for_lane.sidebar_status_revision(&account_id_ref, epoch, &path)?;
+                            let rev = index_for_lane.sidebar_status_revision(
+                                &account_id_ref,
+                                epoch,
+                                &path,
+                            )?;
                             match status(&mut c.s, &path).await {
                                 Ok((validity, total)) => out.push((path, validity, total, rev)),
                                 Err(error) => {
-                                    let disconnected = download_protocol::connection_problem(&error);
+                                    let disconnected =
+                                        download_protocol::connection_problem(&error);
                                     if first_error.is_none() {
                                         first_error = Some(error);
                                     }
@@ -400,10 +411,7 @@ pub async fn refresh_sidebar_counts(
                             .iter()
                             .find(|(name, _, _)| imap::mailbox_eq(name, &path))
                         {
-                            let rev = pre_revisions
-                                .get(&path)
-                                .copied()
-                                .unwrap_or((0, 0));
+                            let rev = pre_revisions.get(&path).copied().unwrap_or((0, 0));
                             rows.push((path, validity, total, rev));
                             continue;
                         }

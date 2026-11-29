@@ -376,7 +376,9 @@ fn copy_backoff_not_applicable_deferred_drafts_and_unknown_reconciliation_work_e
             3_000,
         )
         .unwrap();
-    let confirmed = store.confirm_unknown_as_accepted("ambiguous", 5_000).unwrap();
+    let confirmed = store
+        .confirm_unknown_as_accepted("ambiguous", 5_000)
+        .unwrap();
     assert_eq!(confirmed.status, Status::Accepted);
     assert_eq!(confirmed.copy_status, CopyStatus::Saved);
     assert_eq!(confirmed.accepted_at, Some(5_000));

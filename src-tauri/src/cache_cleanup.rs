@@ -28,6 +28,7 @@ pub enum CacheKind {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct CacheEntry {
     pub kind: CacheKind,
     pub account: String,

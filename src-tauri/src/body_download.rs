@@ -155,6 +155,28 @@ impl BodySingleflight {
         true
     }
 
+    pub fn join_if_in_flight(
+        &self,
+        namespace: &str,
+        folder: &str,
+        uid_validity: u32,
+        uid: u32,
+        interactive: bool,
+    ) -> Option<FlightFollower> {
+        let key = flight_key(namespace, folder, uid_validity, uid);
+        let guard = self.flights.lock().unwrap();
+        let entry = guard.get(&key)?;
+        if interactive && !entry.promoted.swap(true, Ordering::AcqRel) {
+            entry.promote_notify.notify_waiters();
+        }
+        Some(FlightFollower {
+            progress_rx: entry.progress_rx.clone(),
+            done_rx: entry.done_rx.clone(),
+            promoted: entry.promoted.clone(),
+            promote_notify: entry.promote_notify.clone(),
+        })
+    }
+
     pub fn is_in_flight(&self, namespace: &str, folder: &str, uid_validity: u32, uid: u32) -> bool {
         let key = flight_key(namespace, folder, uid_validity, uid);
         self.flights.lock().unwrap().contains_key(&key)
@@ -281,6 +303,7 @@ fn unsupported(error: &anyhow::Error) -> bool {
     })
 }
 
+#[cfg(test)]
 pub(crate) async fn fetch<T, F, Fut>(
     session: &mut Session<T>,
     uid: u32,

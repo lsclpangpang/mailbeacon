@@ -403,17 +403,48 @@ impl SearchIndex {
         Ok((self.progress(account_id, folder)?, replaced))
     }
 
-    fn clear_folder(&self, account_id: &str, folder: &str) -> Result<()> {
+    /// 查询账号下所有未读或星标邮件的 `(folder_hash, uid_validity, uid) -> (seen, flagged)` 映射，
+    /// 供 `BodyStore::prune_weighted` 在容量淘汰时优先保护星标与未读邮件。
+    pub(crate) fn important_flags_by_folder_hash(
+        &self,
+        storage_account: &str,
+    ) -> HashMap<(String, u32, u32), (bool, bool)> {
         let conn = self.lock();
-        conn.execute(
-            "DELETE FROM mail_index WHERE account_id = ?1 AND folder = ?2",
-            params![account_id, folder],
-        )?;
-        conn.execute(
-            "DELETE FROM mail_index_meta WHERE account_id = ?1 AND folder = ?2",
-            params![account_id, folder],
-        )?;
-        Ok(())
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT folder, uid_validity, uid, \
+                    COALESCE(json_extract(summary, '$.seen'), 1), \
+                    COALESCE(json_extract(summary, '$.flagged'), 0) \
+             FROM mail_index \
+             WHERE account_id = ?1 \
+               AND (json_extract(summary, '$.seen') = 0 OR json_extract(summary, '$.flagged') = 1)",
+        ) else {
+            return HashMap::new();
+        };
+        let mut folder_hashes: HashMap<String, String> = HashMap::new();
+        let mut out = HashMap::new();
+        let Ok(rows) = stmt.query_map(params![storage_account], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, u32>(1)?,
+                row.get::<_, u32>(2)?,
+                row.get::<_, i64>(3)? != 0,
+                row.get::<_, i64>(4)? != 0,
+            ))
+        }) else {
+            return HashMap::new();
+        };
+        for row in rows.flatten() {
+            let (folder, validity, uid, seen, flagged) = row;
+            if validity == 0 || uid == 0 {
+                continue;
+            }
+            let fh = folder_hashes
+                .entry(folder)
+                .or_insert_with_key(|f| crate::body_store::folder_hash(f))
+                .clone();
+            out.insert((fh, validity, uid), (seen, flagged));
+        }
+        out
     }
 
     fn stored_uids(&self, account_id: &str, folder: &str) -> Result<Vec<u32>> {
@@ -1259,7 +1290,9 @@ where
             )?;
             pass.ensure_current()?;
         } else {
-            pass.write(|index| index.upsert_summaries(account_id, folder, uid_validity, &summaries))?;
+            pass.write(|index| {
+                index.upsert_summaries(account_id, folder, uid_validity, &summaries)
+            })?;
         }
         progress.indexed = index.count(account_id, folder)?;
         pass.write(|index| {
@@ -1374,7 +1407,9 @@ where
                     uid_validity,
                     uid,
                 };
-                indexed_locally = pass.write(|index| index.index_full_body(&source, &raw)).is_ok();
+                indexed_locally = pass
+                    .write(|index| index.index_full_body(&source, &raw))
+                    .is_ok();
             } else if let Ok(parsed) = crate::mime::parse(&crate::mime::fix_headers(&raw)) {
                 let mut text = String::new();
                 for n in 0..parsed.text_body_count().max(parsed.html_body.len()) {

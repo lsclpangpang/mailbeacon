@@ -1,7 +1,5 @@
 //! 用户主动发起的全账号归档，可复用已保存的过滤规则，不修改自动下载设置或进度。
 
-#[cfg(test)]
-use crate::download_protocol::checked_command;
 use crate::{
     AppState,
     auto_download::{self, Checkpoint, FilterDecision, FilterMode, KeywordScope, Settings},
@@ -11,9 +9,11 @@ use crate::{
         LARGE_MESSAGE_THRESHOLD, checked_boundary, checked_folders, checked_message_probes,
         checked_raw_batch, checked_raw_message_sized, checked_search,
     },
-    imap::{self, Folder, Imap},
+    imap::{self, Folder},
     sync::{self, Event},
 };
+#[cfg(test)]
+use crate::{download_protocol::checked_command, imap::Imap};
 use anyhow::{Context, Result, bail};
 use async_imap::Session;
 use serde::Serialize;
@@ -461,6 +461,7 @@ const MAX_RECONNECTS: u32 = 5;
 
 /// 独立于 Tauri 的实际下载循环，便于用隔离服务器验证完整邮件与未读标记。
 /// parent 是用户选择的父目录。取消时保留已提交文件，再次运行可核对复用。
+#[cfg(test)]
 pub(crate) async fn run_session<F>(
     session: &mut Imap,
     account: &Account,
@@ -770,75 +771,77 @@ where
             let filter_clone = filter.clone();
             let store_clone = body_store.cloned();
             let chunk_vec = chunk.to_vec();
-            tokio::task::spawn_blocking(move || -> Result<Vec<(u32, Option<Result<SaveOutcome>>)>> {
-                let _gate = gate;
-                let existing_dir = find_folder_directory(&root_buf, &folder_clone.path);
-                let mut touched_dir: Option<PathBuf> = None;
-                let mut results = Vec::with_capacity(chunk_vec.len());
-                for uid in chunk_vec {
-                    if control_clone.is_cancelled() {
-                        break;
-                    }
-                    if let Some(ref dir) = existing_dir {
-                        match auto_download::verify_archived_local(
-                            dir,
-                            &account_id,
-                            checkpoint,
-                            uid,
-                            &filter_clone,
-                        ) {
-                            Ok(Some(true)) => {
-                                results.push((uid, Some(Ok(SaveOutcome::Existing))));
-                                continue;
-                            }
-                            Ok(Some(false)) => {
-                                results.push((uid, Some(Ok(SaveOutcome::Skipped))));
-                                continue;
-                            }
-                            Ok(None) => {}
-                            Err(err) => {
-                                results.push((uid, Some(Err(err))));
-                                continue;
-                            }
+            tokio::task::spawn_blocking(
+                move || -> Result<Vec<(u32, Option<Result<SaveOutcome>>)>> {
+                    let _gate = gate;
+                    let existing_dir = find_folder_directory(&root_buf, &folder_clone.path);
+                    let mut touched_dir: Option<PathBuf> = None;
+                    let mut results = Vec::with_capacity(chunk_vec.len());
+                    for uid in chunk_vec {
+                        if control_clone.is_cancelled() {
+                            break;
                         }
-                    }
-                    if let Some(ref disk) = store_clone
-                        && let Some(raw) = auto_download::cached_verified_raw(
-                            disk,
-                            &ns,
-                            &folder_clone.path,
-                            checkpoint.uid_validity,
-                            uid,
-                            None,
-                        )
-                    {
-                        match save_filtered_message_opts(
-                            &root_buf,
-                            &folder_clone,
-                            &account_id,
-                            checkpoint,
-                            uid,
-                            &raw,
-                            &filter_clone,
-                            false,
-                        ) {
-                            Ok((outcome, saved_dir)) => {
-                                if saved_dir.is_some() {
-                                    touched_dir = saved_dir;
+                        if let Some(ref dir) = existing_dir {
+                            match auto_download::verify_archived_local(
+                                dir,
+                                &account_id,
+                                checkpoint,
+                                uid,
+                                &filter_clone,
+                            ) {
+                                Ok(Some(true)) => {
+                                    results.push((uid, Some(Ok(SaveOutcome::Existing))));
+                                    continue;
                                 }
-                                results.push((uid, Some(Ok(outcome))));
+                                Ok(Some(false)) => {
+                                    results.push((uid, Some(Ok(SaveOutcome::Skipped))));
+                                    continue;
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    results.push((uid, Some(Err(err))));
+                                    continue;
+                                }
                             }
-                            Err(err) => results.push((uid, Some(Err(err)))),
                         }
-                        continue;
+                        if let Some(ref disk) = store_clone
+                            && let Some(raw) = auto_download::cached_verified_raw(
+                                disk,
+                                &ns,
+                                &folder_clone.path,
+                                checkpoint.uid_validity,
+                                uid,
+                                None,
+                            )
+                        {
+                            match save_filtered_message_opts(
+                                &root_buf,
+                                &folder_clone,
+                                &account_id,
+                                checkpoint,
+                                uid,
+                                &raw,
+                                &filter_clone,
+                                false,
+                            ) {
+                                Ok((outcome, saved_dir)) => {
+                                    if saved_dir.is_some() {
+                                        touched_dir = saved_dir;
+                                    }
+                                    results.push((uid, Some(Ok(outcome))));
+                                }
+                                Err(err) => results.push((uid, Some(Err(err)))),
+                            }
+                            continue;
+                        }
+                        results.push((uid, None));
                     }
-                    results.push((uid, None));
-                }
-                if let Some(dir) = touched_dir {
-                    auto_download::sync_archive_directories(&dir)?;
-                }
-                Ok(results)
-            })
+                    if let Some(dir) = touched_dir {
+                        auto_download::sync_archive_directories(&dir)?;
+                    }
+                    Ok(results)
+                },
+            )
             .await
             .context("本地归档核验任务中断")??
         };
@@ -1103,7 +1106,10 @@ where
                         break;
                     }
                     Err(error) => {
-                        message_failure(status, format!("{} / UID {}：{error:#}", folder.name, uid));
+                        message_failure(
+                            status,
+                            format!("{} / UID {}：{error:#}", folder.name, uid),
+                        );
                         emit_item(status, progress, true);
                     }
                 }
@@ -1889,10 +1895,7 @@ mod tests {
                         }
                         let seq = idx + 1;
                         if upper.contains("BODY.PEEK[HEADER]") {
-                            let hdr_end = raw
-                                .find("\r\n\r\n")
-                                .map(|i| i + 4)
-                                .unwrap_or(raw.len());
+                            let hdr_end = raw.find("\r\n\r\n").map(|i| i + 4).unwrap_or(raw.len());
                             let hdr = &raw[..hdr_end];
                             body.push_str(&format!(
                                 "* {seq} FETCH (UID {uid} RFC822.SIZE {} INTERNALDATE \"02-Jan-2025 03:04:05 +0000\" BODY[HEADER] {{{}}}\r\n{hdr})\r\n",
@@ -1940,7 +1943,8 @@ mod tests {
         acct.auto_download.field_keywords.subject = vec!["spam-drop".into()];
 
         let raw1 = "From: a@test\r\nSubject: Cached Mail 1\r\n\r\ncached body".to_string();
-        let raw2 = "From: a@test\r\nSubject: SPAM-DROP huge\r\n\r\nshould never fetch body".to_string();
+        let raw2 =
+            "From: a@test\r\nSubject: SPAM-DROP huge\r\n\r\nshould never fetch body".to_string();
         let raw3 = "From: a@test\r\nSubject: Fresh Mail 3\r\n\r\nfresh body".to_string();
         let raw4 = "From: a@test\r\nSubject: Fresh Mail 4\r\n\r\nfresh body 4".to_string();
         let mails = vec![

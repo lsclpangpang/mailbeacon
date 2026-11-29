@@ -459,7 +459,9 @@ mod tests {
             references: vec![],
         };
         index.record_snapshot(&key, "INBOX", 7).unwrap();
-        index.upsert_summaries(&key, "INBOX", 7, &[summary]).unwrap();
+        index
+            .upsert_summaries(&key, "INBOX", 7, &[summary])
+            .unwrap();
 
         let bytes = raw();
         index.index_attachments(&src, &bytes).unwrap();

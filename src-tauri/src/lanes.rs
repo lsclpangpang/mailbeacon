@@ -71,6 +71,7 @@ pub struct Conn<T: Stream> {
 }
 
 impl<T: Stream> Conn<T> {
+    #[cfg(test)]
     pub fn new(s: Session<T>) -> Self {
         Self::new_with_epoch(s, 1)
     }
@@ -376,9 +377,7 @@ where
         if epoch_changed {
             // 系统刚从睡眠唤醒或切换了网络：旧套接字大概率已成半开僵尸连接，直接丢弃重连。
             **guard = None;
-        } else if stale
-            && !matches!(timeout(PROBE_TIMEOUT, c.s.noop()).await, Ok(Ok(_)))
-        {
+        } else if stale && !matches!(timeout(PROBE_TIMEOUT, c.s.noop()).await, Ok(Ok(_))) {
             **guard = None;
         }
     }
@@ -1103,11 +1102,7 @@ mod tests {
             "空闲超时后归还连接预算槽位"
         );
         assert!(
-            srv.lock()
-                .unwrap()
-                .commands
-                .iter()
-                .any(|c| c == "LOGOUT"),
+            srv.lock().unwrap().commands.iter().any(|c| c == "LOGOUT"),
             "空闲后台连接应主动发送 LOGOUT"
         );
     }

@@ -528,6 +528,7 @@ where
 }
 
 /// PEEK 读取原文不改变未读标记；精确确认删除竞争后才跳过已消失的邮件。
+#[cfg(test)]
 pub async fn raw_message<T>(s: &mut async_imap::Session<T>, uid: u32) -> Result<Option<Vec<u8>>>
 where
     T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
@@ -1234,9 +1235,8 @@ async fn download_batch(app: &AppHandle, account: &Account, s: &mut Imap) -> Res
             }
             continue;
         }
-        let raw =
-            download_protocol::checked_raw_message_sized(s, uid, probe.and_then(|p| p.size))
-                .await?;
+        let raw = download_protocol::checked_raw_message_sized(s, uid, probe.and_then(|p| p.size))
+            .await?;
         checkpoint.last_uid = uid;
         if !commit_async(
             app,

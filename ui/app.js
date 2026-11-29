@@ -2463,7 +2463,7 @@ function renderReader() {
     card = `<div class="mail-card"><div class="mail-head">${avatar(m.fromName || m.fromAddr, m.fromAddr)}
       <div class="who"><div class="line1"><span class="name">${esc(m.fromName || m.fromAddr)}</span><span class="addr">${esc(m.fromAddr)}</span></div></div>
       <div class="when">${esc(fmtDate(m.date, true))}</div></div>
-      <div class="mail-body"><div class="dl-progress" role="status">${esc(progressText(S.msgProgress, S.msgTotal))}</div><div class="skeleton" style="border:0;padding:0 26px 24px"><i style="width:80%"></i><i style="width:92%"></i><i style="width:64%"></i></div></div></div>`;
+      <div class="mail-body"><div class="dl-progress" role="status">${esc(progressText(S.msgProgress, S.msgTotal, S.msgResumed))}</div><div class="skeleton" style="border:0;padding:0 26px 24px"><i style="width:80%"></i><i style="width:92%"></i><i style="width:64%"></i></div></div></div>`;
   } else {
     const me = account(m.accountId)?.email.toLowerCase();
     const toLine = [
@@ -2479,7 +2479,7 @@ function renderReader() {
         ? '<span>图片和附件下载失败，正文仍可阅读</span><button class="secondary" data-action="download-full">重试下载</button>'
         : v.downloadDeferred
           ? `<span>正文已加载</span><button class="secondary" data-action="download-full">下载图片和附件${v.size ? `（${esc(fmtBytes(v.size))}）` : ""}</button>`
-          : `<span>图片和附件还在下载</span><span class="dl-progress">${esc(progressText(S.msgProgress, S.msgTotal ?? v.size))}</span>`}</div>` : "");
+          : `<span>图片和附件还在下载</span><span class="dl-progress">${esc(progressText(S.msgProgress, S.msgTotal ?? v.size, S.msgResumed))}</span>`}</div>` : "");
     const attList = v.attachments || [];
     const atts = attList.length
       ? `<div class="atts">${attList.map((x) => `<button class="att" data-att="${x.index}" data-attachment-source="${esc(JSON.stringify({ ...selectionOf(m), receiveEpoch: m.receiveEpoch ?? v.receiveEpoch ?? 1, uidValidity: v.uidValidity, localOnly: !!v.localOnly, index: x.index }))}" title="单击预览，双击打开，右键显示更多">${icon("file")}<span class="n">${esc(x.name)}</span><span class="s">${fmtSize(x.size)}</span></button>`).join("")}${attList.length >= 2 ? `<button class="secondary att-save-all" type="button" data-action="save-all-attachments" title="将全部附件保存到下载文件夹">${icon("download")}<span>全部保存</span></button>` : ""}</div>` : "";
@@ -9131,7 +9131,7 @@ async function bufferAction(action,record) {
     action='restore';
   }
   if(action==='restore'){
-    const result=await invoke('restore_buffered_send',{sendId:record.id});
+    const result=await invoke('restore_buffered_send',{sendId:record.id,includeAttachments:false});
     try {offerBufferedDraft(result.draftRef,result.record?.subject,{requestReceipt:result.requestReceipt,followupSeconds:result.followupSeconds});}
     finally {if(result.attachments?.length)await invoke('release_attachments',{tokens:result.attachments.map(a=>a.token)}).catch(()=>{});}
     return;

@@ -199,7 +199,7 @@ const MAX_DEPTH: usize = 200;
 pub const MAX_INLINE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
 /// 阅读器内嵌图片的宽松上限（匹配本地缓存单封上限 32 MB）
-const MAX_READER_DATA_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_READER_DATA_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
 /// 草稿重编时阻断外链追踪像素所用的透明 1x1 GIF 占位符与保存原地址的属性名
 pub const BLOCKED_REMOTE_PLACEHOLDER_SRC: &str =
@@ -1106,6 +1106,7 @@ pub fn sanitize_and_detect_remote_reader_html(html: &str) -> (String, bool) {
 }
 
 /// 净化阅读器中展示的不可信邮件 HTML：保留 `<style>` 与丰富排版，剥离脚本、内联事件、危险协议与危险 CSS，并将协议相对外链 `//` 规范化为 `https://`。
+#[cfg(test)]
 pub fn sanitize_reader_html(html: &str) -> String {
     sanitize_and_detect_remote_reader_html(html).0
 }
@@ -1126,6 +1127,7 @@ fn css_contains_remote_url(css: &str) -> bool {
 }
 
 /// 精确检测邮件 HTML 是否包含远程图片、懒加载图或 CSS 远程背景图（排除 `<a href>` 普通超链接）。
+#[cfg(test)]
 pub fn detect_has_remote_resources(html: &str) -> bool {
     let doc = Document::from(html);
     let mut stack = vec![doc.root()];
@@ -1379,14 +1381,35 @@ pub fn extract_merged_html_body(msg: &mailbeacon_parser::Message<'_>) -> Option<
     (!segments.is_empty()).then(|| segments.join("\n"))
 }
 
-/// 尝试将邮件部件作为内联图片（优先 `Content-ID`，其次 `Content-Location`）嵌入阅读器 HTML。
+/// 尝试将邮件部件作为内联图片（优先 `Content-ID`，其次可选 `Content-Location` 占位或直连）嵌入阅读器 HTML。
 /// 仅当该部件确实是有效图片且在 HTML 中被引用时返回 `true`（非图片部件始终保留在附件列表中）。
+#[cfg(test)]
 pub fn try_embed_inline_part(html: &mut String, part: &mailbeacon_parser::MessagePart<'_>) -> bool {
+    try_embed_inline_part_with_placeholder(html, part, None)
+}
+
+pub(crate) fn try_embed_inline_part_with_placeholder(
+    html: &mut String,
+    part: &mailbeacon_parser::MessagePart<'_>,
+    placeholder_cid: Option<&str>,
+) -> bool {
     let has_cid = part.content_id().is_some_and(|s| !s.trim().is_empty());
     let has_loc = part
         .content_location()
         .is_some_and(|s| !s.trim().is_empty());
-    if !has_cid && !has_loc {
+    if !has_cid && !has_loc && placeholder_cid.is_none() {
+        return false;
+    }
+    if part.contents().len() > MAX_READER_DATA_IMAGE_BYTES {
+        return false;
+    }
+    if placeholder_cid.is_none()
+        && !has_loc
+        && !html
+            .as_bytes()
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"cid:"))
+    {
         return false;
     }
     let Some(mime) = sniff_inline_image_mime(part, true) else {
@@ -1395,21 +1418,28 @@ pub fn try_embed_inline_part(html: &mut String, part: &mailbeacon_parser::Messag
     let encoded = base64::engine::general_purpose::STANDARD.encode(part.contents());
     let data_url = format!("data:{mime};base64,{encoded}");
 
+    let mut embedded = false;
     if let Some(cid) = part.content_id() {
         let (next, matched) = embed_cid_in_html(html, cid, &data_url);
         if matched {
             *html = next;
-            return true;
+            embedded = true;
         }
     }
-    if let Some(loc) = part.content_location() {
+    if let Some(placeholder) = placeholder_cid {
+        let (next, matched) = embed_cid_in_html(html, placeholder, &data_url);
+        if matched {
+            *html = next;
+            embedded = true;
+        }
+    } else if !embedded && let Some(loc) = part.content_location() {
         let (next, matched) = embed_content_location_in_html(html, loc, &data_url);
         if matched {
             *html = next;
-            return true;
+            embedded = true;
         }
     }
-    false
+    embedded
 }
 
 // ---------------------------------------------------------------------------

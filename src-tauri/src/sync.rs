@@ -194,6 +194,8 @@ pub enum Event<'a> {
         received: u64,
         /// 整封大小（服务器给了才有）
         total: Option<u32>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        resumed: bool,
     },
     /// 大邮件先出的文字版（图片和附件还在下载）
     #[serde(rename_all = "camelCase")]
@@ -740,8 +742,7 @@ async fn run(
         }
         let retry_min = cursor.pending_rules.iter().map(|mail| mail.uid).min();
         if let Some(min) = retry_min {
-            cursor.rule_flags_floor =
-                Some(cursor.rule_flags_floor.map_or(min, |old| old.min(min)));
+            cursor.rule_flags_floor = Some(cursor.rule_flags_floor.map_or(min, |old| old.min(min)));
         }
         if cursor.uid_validity == validity && cursor.last_uid > 0 {
             let missed: Vec<_> = first
@@ -838,7 +839,10 @@ async fn run(
             account_id: &acct.id,
             state: "online",
             detail: if use_idle {
-                format!("实时推送（约 {} 分钟兜底检查）", IDLE_FALLBACK.as_secs() / 60)
+                format!(
+                    "实时推送（约 {} 分钟兜底检查）",
+                    IDLE_FALLBACK.as_secs() / 60
+                )
             } else {
                 format!("每 {} 秒检查一次", POLL.as_secs())
             },

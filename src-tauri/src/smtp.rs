@@ -251,6 +251,7 @@ fn parse_list(s: &str) -> Result<Vec<Mailbox>> {
 }
 
 /// 草稿里所有收件人（收件、抄送、密送）的名字和地址，用于记录最近联系人。
+#[cfg(test)]
 pub fn recipients(d: &Draft) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
     for list in [&d.to, &d.cc, &d.bcc] {
@@ -400,7 +401,6 @@ pub fn compose(
 }
 
 /// 组装一次发送原文，并在存在密送（Bcc）时仅改写轻量头部生成草稿原文（零二次 Base64 附件编码）。
-#[allow(dead_code)]
 pub fn compose_send_and_draft_raw(
     acct: &Account,
     d: &Draft,
@@ -409,7 +409,12 @@ pub fn compose_send_and_draft_raw(
 ) -> Result<ComposedSendAndDraft> {
     let bcc = parse_list(&d.bcc)?;
     let (msg, message_id) = compose(acct, d, quote_raw, attachments, Purpose::Send)?;
-    let recipients: Vec<String> = msg.envelope().to().iter().map(ToString::to_string).collect();
+    let recipients: Vec<String> = msg
+        .envelope()
+        .to()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
     let send_raw = msg.formatted();
     drop(msg);
     let draft_raw = if bcc.is_empty() {
@@ -969,7 +974,10 @@ pub async fn send_raw_with_proxy(
             Ok(()) => return Ok(()),
             Err(err) if transient(&err) && attempt < PRE_DATA_RETRY_DELAYS_MS.len() => {
                 let base_ms = PRE_DATA_RETRY_DELAYS_MS[attempt];
-                let jitter_ms = ((raw.len() as u64).wrapping_mul(31).wrapping_add(attempt as u64 * 53)) % 90;
+                let jitter_ms = ((raw.len() as u64)
+                    .wrapping_mul(31)
+                    .wrapping_add(attempt as u64 * 53))
+                    % 90;
                 attempt += 1;
                 tokio::time::sleep(Duration::from_millis(base_ms + jitter_ms)).await;
             }
@@ -997,7 +1005,12 @@ fn send_error(e: lettre::transport::smtp::Error) -> anyhow::Error {
 
 #[allow(dead_code)]
 pub async fn send(acct: &Account, pass: &str, msg: Message) -> Result<()> {
-    let to: Vec<String> = msg.envelope().to().iter().map(ToString::to_string).collect();
+    let to: Vec<String> = msg
+        .envelope()
+        .to()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
     let raw = msg.formatted();
     send_raw_with_proxy(acct, pass, None, &to, &raw).await
 }
@@ -1568,7 +1581,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             with_bcc.recipients,
-            vec!["reader@example.com", "audit@example.com", "archive@example.com"]
+            vec![
+                "reader@example.com",
+                "audit@example.com",
+                "archive@example.com"
+            ]
         );
         let parsed_send = MessageParser::default().parse(&with_bcc.send_raw).unwrap();
         assert!(parsed_send.bcc().is_none(), "外发原文不得泄露 Bcc");
@@ -1656,14 +1673,12 @@ mod tests {
         }
 
         let (direct_port, direct_hits) = run_direct_tls_drop_server().await;
-        let (port_421, hits_421) = run_http_connect_smtp_greeting_server(
-            b"421 4.7.0 Service temporarily unavailable\r\n",
-        )
-        .await;
-        let (port_554, hits_554) = run_http_connect_smtp_greeting_server(
-            b"554 5.7.1 Service permanently unavailable\r\n",
-        )
-        .await;
+        let (port_421, hits_421) =
+            run_http_connect_smtp_greeting_server(b"421 4.7.0 Service temporarily unavailable\r\n")
+                .await;
+        let (port_554, hits_554) =
+            run_http_connect_smtp_greeting_server(b"554 5.7.1 Service permanently unavailable\r\n")
+                .await;
 
         // 1) 直连非代理路径（含方括号剥离）TLS 握手中断 + 2) SMTP 421 临时响应：
         //    均重试 2 次（共 3 次建连），归为 Transient / not_accepted，绝不误标 Unknown
@@ -1690,7 +1705,10 @@ mod tests {
         );
 
         let err_direct = res_direct.unwrap_err();
-        assert!(transient(&err_direct), "expected transient, got: {err_direct:#}");
+        assert!(
+            transient(&err_direct),
+            "expected transient, got: {err_direct:#}"
+        );
         assert!(not_accepted(&err_direct));
         assert!(!rejected(&err_direct));
         assert_eq!(
@@ -1700,7 +1718,10 @@ mod tests {
         );
 
         let err_421 = res_421.unwrap_err();
-        assert!(transient(&err_421), "expected 421 transient, got: {err_421:#}");
+        assert!(
+            transient(&err_421),
+            "expected 421 transient, got: {err_421:#}"
+        );
         assert!(not_accepted(&err_421));
         assert!(!rejected(&err_421));
         assert_eq!(
@@ -1721,7 +1742,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(rejected(&err_554), "expected 554 rejected, got: {err_554:#}");
+        assert!(
+            rejected(&err_554),
+            "expected 554 rejected, got: {err_554:#}"
+        );
         assert!(not_accepted(&err_554));
         assert!(!transient(&err_554));
         assert_eq!(

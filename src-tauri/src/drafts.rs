@@ -145,7 +145,10 @@ impl AttachmentRegistry {
     }
 
     /// 快速探测附件元数据与已知 SHA-256（本地文件未改动时无需重读磁盘内容）。
-    pub fn cached_descriptor(&self, token: &str) -> Result<Option<(String, String, usize, String)>> {
+    pub fn cached_descriptor(
+        &self,
+        token: &str,
+    ) -> Result<Option<(String, String, usize, String)>> {
         let (path, cached_digest) = match self.files.lock().unwrap().get(token) {
             None => bail!("附件已失效，请重新添加"),
             Some(Entry::Memory {
@@ -199,7 +202,10 @@ impl AttachmentRegistry {
     }
 
     /// 按令牌零冗余读回共享附件字节并返回其 SHA-256 哈希。
-    pub fn read_shared_with_hash(&self, token: &str) -> Result<(crate::smtp::SharedAttachment, String)> {
+    pub fn read_shared_with_hash(
+        &self,
+        token: &str,
+    ) -> Result<(crate::smtp::SharedAttachment, String)> {
         let (path, cached_digest) = match self.files.lock().unwrap().get(token) {
             None => bail!("附件已失效，请重新添加"),
             Some(Entry::Memory {
@@ -248,7 +254,9 @@ impl AttachmentRegistry {
             return Err(too_large());
         }
         let digest = sha256_hex(&data);
-        let mtime_after = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        let mtime_after = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok());
         if mtime_before == mtime_after && data.len() as u64 == meta.len() {
             *cached_digest.lock().unwrap() = Some((data.len() as u64, mtime_after, digest.clone()));
         }
