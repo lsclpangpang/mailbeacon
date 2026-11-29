@@ -1,11 +1,10 @@
-//! 每个账号的两条按需连接：
-//! - 命令连接：翻页、摘要、标记、移动等界面操作，串行排队；
-//! - 读信连接：下载邮件原文。大邮件动辄几秒，不能排在一批摘要后面，也不能挡住翻页。
-//!
-//! 服务器不肯再开一条连接时（连接数超限等），读信暂时退回命令连接，过一阵再试。
+//! 每个账号受预算管控的按需 IMAP 连接通道：
+//! - 命令连接（`cmd`）：双优先级队列（`Interactive` 抢占 `Low`），界面翻页与增删改标记优先于摘要拉取和后台回写；
+//! - 读信连接（`reader`）：下载邮件原文，大邮件不挡住翻页，换信时异步快超时 `LOGOUT` 释放服务端槽位；
+//! - 后台连接（`bg`）：侧栏计数、辅助同步等共享复用，空闲 30s 自动 `LOGOUT` 释放，配合单账号后台预算信号量防止 10+ 并发连接触发风控。
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     pin::Pin,
     sync::{
@@ -13,19 +12,22 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     task::{self, Poll},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use async_imap::Session;
 use futures::future::BoxFuture;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::OwnedMutexGuard,
+    sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, oneshot},
     time::timeout,
 };
 
-use crate::{download_protocol, imap};
+use crate::{
+    download_protocol::{self, ArchiveData},
+    imap,
+};
 
 /// IMAP 连接底下的字节流
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send {}
@@ -35,48 +37,284 @@ impl<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send> Stream for T {}
 const READER_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 /// 网络问题导致读信连接没开出来：过一会儿就再试
 const READER_RETRY_AFTER_NETWORK: Duration = Duration::from_secs(60);
+/// 墙上时钟空闲超过这么久先发 3 秒 NOOP 探活（macOS 休眠期间 Instant 停走，必须用 SystemTime）
+const PROBE_IDLE_AFTER: Duration = Duration::from_secs(45);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// 共享后台连接空闲这么久自动 LOGOUT 释放服务端连接槽位
+pub const BG_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 丢弃旧连接或空闲后台连接时尽力发送 LOGOUT 的快速超时
+const FAST_LOGOUT_TIMEOUT: Duration = Duration::from_millis(1500);
+/// 单账号后台并发连接预算（1 条共享 bg 槽 + 1 条长周期索引槽，避免多任务叠加突破邮箱限制）
+const ACCOUNT_BG_CONCURRENCY: usize = 2;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedMailbox {
+    pub folder: String,
+    pub uid_validity: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CmdPriority {
+    /// 用户显式触发的列表加载、文件夹创建、标记/移动/删除等高优交互
+    Interactive,
+    /// 列表正文摘要（get_previews）、读信后异步标已读、会话聚合、后台目录扫描等低优任务
+    Low,
+}
 
 pub struct Conn<T: Stream> {
     pub s: Session<T>,
-    pub selected: Option<String>,
-    pub last: Instant,
+    pub selected: Option<SelectedMailbox>,
+    pub last_wall: SystemTime,
+    pub network_epoch: u64,
+    /// 由后台预算池借出的连接许可，连接关闭时自动归还
+    bg_permit: Option<OwnedSemaphorePermit>,
 }
 
 impl<T: Stream> Conn<T> {
     pub fn new(s: Session<T>) -> Self {
+        Self::new_with_epoch(s, 1)
+    }
+
+    pub fn new_with_epoch(s: Session<T>, network_epoch: u64) -> Self {
         Self {
             s,
             selected: None,
-            last: Instant::now(),
+            last_wall: SystemTime::now(),
+            network_epoch,
+            bg_permit: None,
         }
     }
 
+    pub fn clear_selected(&mut self) {
+        self.selected = None;
+    }
+
+    pub fn set_selected(&mut self, folder: impl Into<String>, uid_validity: u32) {
+        let folder = folder.into();
+        self.selected = Some(SelectedMailbox {
+            folder,
+            uid_validity,
+        });
+    }
+
+    /// 选中指定文件夹；同一连接已选中该文件夹时直接复用，不重复发送 SELECT。
     pub async fn select(&mut self, folder: &str) -> Result<()> {
-        if self.selected.as_deref() != Some(folder) {
-            self.selected = None;
-            timeout(
-                imap::OP_TIMEOUT,
-                download_protocol::checked_command(
-                    &mut self.s,
-                    &format!("SELECT {}", download_protocol::quoted_mailbox(folder)?),
-                ),
-            )
-            .await
-            .context("打开文件夹超时")?
-            .with_context(|| format!("打开文件夹 {} 失败", imap::decode_mutf7(folder)))?;
-            self.selected = Some(folder.to_string());
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|sel| imap::mailbox_eq(&sel.folder, folder))
+        {
+            return Ok(());
         }
+        self.selected = None;
+        let responses = timeout(
+            imap::OP_TIMEOUT,
+            download_protocol::checked_command(
+                &mut self.s,
+                &format!("SELECT {}", download_protocol::quoted_mailbox(folder)?),
+            ),
+        )
+        .await
+        .context("打开文件夹超时")?
+        .with_context(|| format!("打开文件夹 {} 失败", imap::decode_mutf7(folder)))?;
+        let validity = responses
+            .into_iter()
+            .filter_map(|r| match r {
+                ArchiveData::Validity(v) if v > 0 => Some(v),
+                _ => None,
+            })
+            .last()
+            .unwrap_or(0);
+        self.selected = Some(SelectedMailbox {
+            folder: folder.to_string(),
+            uid_validity: validity,
+        });
         Ok(())
+    }
+
+    /// 确保已选中指定文件夹并返回服务器确认过的非零 `UIDVALIDITY`。
+    /// 同一连接已持有该文件夹的有效 `UIDVALIDITY` 时零网络往返直接返回。
+    pub async fn ensure_selected(&mut self, folder: &str) -> Result<u32> {
+        if let Some(sel) = &self.selected
+            && imap::mailbox_eq(&sel.folder, folder)
+            && sel.uid_validity > 0
+        {
+            return Ok(sel.uid_validity);
+        }
+        self.force_select(folder).await
+    }
+
+    /// 强制重新向服务器发送 `SELECT` 并返回确认的 `UIDVALIDITY`（用于显式刷新或跨文件夹校验）。
+    pub async fn force_select(&mut self, folder: &str) -> Result<u32> {
+        self.selected = None;
+        let responses = timeout(
+            imap::OP_TIMEOUT,
+            download_protocol::checked_command(
+                &mut self.s,
+                &format!("SELECT {}", download_protocol::quoted_mailbox(folder)?),
+            ),
+        )
+        .await
+        .context("打开文件夹超时")?
+        .with_context(|| format!("打开文件夹 {} 失败", imap::decode_mutf7(folder)))?;
+        let validity = responses
+            .into_iter()
+            .filter_map(|r| match r {
+                ArchiveData::Validity(v) if v > 0 => Some(v),
+                _ => None,
+            })
+            .last()
+            .ok_or_else(|| anyhow!("服务器未提供 UIDVALIDITY，无法确认邮件身份"))?;
+        self.selected = Some(SelectedMailbox {
+            folder: folder.to_string(),
+            uid_validity: validity,
+        });
+        Ok(validity)
+    }
+}
+
+/// 异步尽力发送 LOGOUT 关闭会话，不阻塞前景调用方。
+pub fn retire_session<T: Stream + 'static>(mut s: Session<T>) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _ = timeout(FAST_LOGOUT_TIMEOUT, s.logout()).await;
+        });
     }
 }
 
 type Slot<T> = Arc<tokio::sync::Mutex<Option<Conn<T>>>>;
 
+#[derive(Default)]
+struct PriorityQueueState {
+    busy: bool,
+    high: VecDeque<oneshot::Sender<()>>,
+    low: VecDeque<oneshot::Sender<()>>,
+}
+
+struct PrioritySlot<T: Stream> {
+    queue: Mutex<PriorityQueueState>,
+    conn: Slot<T>,
+}
+
+impl<T: Stream> Default for PrioritySlot<T> {
+    fn default() -> Self {
+        Self {
+            queue: Mutex::default(),
+            conn: Arc::default(),
+        }
+    }
+}
+
+struct PriorityTurn<'a, T: Stream> {
+    slot: &'a PrioritySlot<T>,
+}
+
+impl<T: Stream> Drop for PriorityTurn<'_, T> {
+    fn drop(&mut self) {
+        let mut q = self.queue_lock();
+        while let Some(next) = q.high.pop_front().or_else(|| q.low.pop_front()) {
+            // 若等待方已被取消丢弃，send 会返回 Err，继续唤醒队列中的下一个有效请求。
+            if next.send(()).is_ok() {
+                return;
+            }
+        }
+        q.busy = false;
+    }
+}
+
+impl<T: Stream> PriorityTurn<'_, T> {
+    fn queue_lock(&self) -> std::sync::MutexGuard<'_, PriorityQueueState> {
+        self.slot.queue.lock().unwrap()
+    }
+}
+
+impl<T: Stream> PrioritySlot<T> {
+    async fn acquire(&self, priority: CmdPriority) -> OwnedMutexGuard<Option<Conn<T>>> {
+        let rx = {
+            let mut q = self.queue.lock().unwrap();
+            if !q.busy {
+                q.busy = true;
+                None
+            } else {
+                let (tx, rx) = oneshot::channel();
+                match priority {
+                    CmdPriority::Interactive => q.high.push_back(tx),
+                    CmdPriority::Low => q.low.push_back(tx),
+                }
+                Some(rx)
+            }
+        };
+        if let Some(rx) = rx {
+            let _ = rx.await;
+        }
+        // 已拿到队首令牌，此时底层 Mutex 无竞争；返回前需搭配外层 PriorityTurn 保障异常/取消时唤醒后继。
+        self.conn.clone().lock_owned().await
+    }
+
+    fn is_busy(&self) -> bool {
+        self.queue.lock().unwrap().busy
+    }
+}
+
+/// 读信换信主动取消时携带此标记，触发旧会话异步快超时 LOGOUT 释放服务器连接槽。
+#[derive(Debug)]
+pub struct RetireOnCancel<E>(pub E);
+
+impl<E: std::fmt::Display> std::fmt::Display for RetireOnCancel<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for RetireOnCancel<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+pub struct AccountBgBudget {
+    /// 控制该账号允许同时持有的后台 IMAP 连接总数
+    pub connections: Arc<Semaphore>,
+    /// 串行化该账号的全文索引与列表摘要补建索引，防止双索引任务同时开两条连接
+    pub index_serial: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Default for AccountBgBudget {
+    fn default() -> Self {
+        Self {
+            connections: Arc::new(Semaphore::new(ACCOUNT_BG_CONCURRENCY)),
+            index_serial: Arc::default(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ActiveFolders(Arc<Mutex<HashMap<String, HashSet<String>>>>);
+
+impl ActiveFolders {
+    pub fn is_open(&self, id: &str, folder: &str) -> bool {
+        let map = self.0.lock().unwrap();
+        let Some(set) = map.get(id) else {
+            return true;
+        };
+        if set.is_empty() {
+            return true;
+        }
+        set.iter().any(|open| imap::mailbox_eq(open, folder))
+    }
+}
+
 pub struct Lanes<T: Stream> {
-    cmd: Mutex<HashMap<String, Slot<T>>>,
+    cmd: Mutex<HashMap<String, Arc<PrioritySlot<T>>>>,
     reader: Mutex<HashMap<String, Slot<T>>>,
+    bg: Mutex<HashMap<String, Slot<T>>>,
+    bg_budgets: Mutex<HashMap<String, Arc<AccountBgBudget>>>,
     /// 读信连接开不出来的账号：到这个时间之前读信都走命令连接
     no_reader: Mutex<HashMap<String, Instant>>,
+    /// 每个账号当前在前端打开的真实文件夹集合（用于拦截切走目录后积压的旧 get_previews）
+    active_folders: ActiveFolders,
+    /// 网络/睡眠恢复纪元：递增后旧纪元连接在下次借用时零等待丢弃重连
+    network_epoch: AtomicU64,
 }
 
 impl<T: Stream> Default for Lanes<T> {
@@ -84,7 +322,11 @@ impl<T: Stream> Default for Lanes<T> {
         Self {
             cmd: Mutex::default(),
             reader: Mutex::default(),
+            bg: Mutex::default(),
+            bg_budgets: Mutex::default(),
             no_reader: Mutex::default(),
+            active_folders: ActiveFolders::default(),
+            network_epoch: AtomicU64::new(1),
         }
     }
 }
@@ -97,9 +339,69 @@ fn slot<T: Stream>(map: &Mutex<HashMap<String, Slot<T>>>, id: &str) -> Slot<T> {
         .clone()
 }
 
-/// 拿到连接的独占使用权；没有连接或空闲太久已失效时重新登录。
+fn cmd_slot<T: Stream>(
+    map: &Mutex<HashMap<String, Arc<PrioritySlot<T>>>>,
+    id: &str,
+) -> Arc<PrioritySlot<T>> {
+    map.lock()
+        .unwrap()
+        .entry(id.to_string())
+        .or_default()
+        .clone()
+}
+
+fn needs_probe(conn_wall: SystemTime, conn_epoch: u64, current_epoch: u64) -> (bool, bool) {
+    if conn_epoch != current_epoch {
+        return (true, true);
+    }
+    let stale = SystemTime::now()
+        .duration_since(conn_wall)
+        .map_or(true, |elapsed| elapsed > PROBE_IDLE_AFTER);
+    (stale, false)
+}
+
+async fn ensure_guard_connected<T, C, Fut>(
+    guard: &mut OwnedMutexGuard<Option<Conn<T>>>,
+    current_epoch: u64,
+    connect: &C,
+    bg_semaphore: Option<Arc<Semaphore>>,
+) -> Result<()>
+where
+    T: Stream,
+    C: Fn() -> Fut,
+    Fut: Future<Output = Result<Session<T>>>,
+{
+    if let Some(c) = guard.as_mut() {
+        let (stale, epoch_changed) = needs_probe(c.last_wall, c.network_epoch, current_epoch);
+        if epoch_changed {
+            // 系统刚从睡眠唤醒或切换了网络：旧套接字大概率已成半开僵尸连接，直接丢弃重连。
+            **guard = None;
+        } else if stale
+            && !matches!(timeout(PROBE_TIMEOUT, c.s.noop()).await, Ok(Ok(_)))
+        {
+            **guard = None;
+        }
+    }
+    if guard.is_none() {
+        let permit = match bg_semaphore {
+            Some(sem) => Some(
+                sem.acquire_owned()
+                    .await
+                    .map_err(|_| anyhow!("后台连接池已关闭"))?,
+            ),
+            None => None,
+        };
+        let mut conn = Conn::new_with_epoch(connect().await?, current_epoch);
+        conn.bg_permit = permit;
+        **guard = Some(conn);
+    }
+    Ok(())
+}
+
+/// 拿到连接的独占使用权；没有连接、网络纪元变更或空闲太久已失效时重新登录。
 async fn connected<T, C, Fut>(
     slot: Slot<T>,
+    current_epoch: u64,
     connect: &C,
 ) -> Result<OwnedMutexGuard<Option<Conn<T>>>>
 where
@@ -108,17 +410,7 @@ where
     Fut: Future<Output = Result<Session<T>>>,
 {
     let mut guard = slot.lock_owned().await;
-    if let Some(c) = guard.as_mut() {
-        // 空闲久了的连接可能已被服务器或 NAT 断开，先探活
-        if c.last.elapsed() > Duration::from_secs(60)
-            && !matches!(timeout(Duration::from_secs(5), c.s.noop()).await, Ok(Ok(_)))
-        {
-            *guard = None;
-        }
-    }
-    if guard.is_none() {
-        *guard = Some(Conn::new(connect().await?));
-    }
+    ensure_guard_connected(&mut guard, current_epoch, connect, None).await?;
     Ok(guard)
 }
 
@@ -132,14 +424,100 @@ where
     let c = guard.as_mut().expect("connected() 保证有连接");
     let r = f(c, ctx).await;
     match &r {
-        Ok(_) => c.last = Instant::now(),
+        Ok(_) => c.last_wall = SystemTime::now(),
         Err(_) => *guard = None,
     }
     r
 }
 
+/// 读信/后台连接专用的执行包装：当换信主动取消（携带 `RetireOnCancel`）时异步快超时发送 `LOGOUT`。
+async fn run_retiring<T, X, R, F>(
+    mut guard: OwnedMutexGuard<Option<Conn<T>>>,
+    ctx: &X,
+    f: F,
+) -> Result<R>
+where
+    T: Stream + 'static,
+    X: ?Sized,
+    F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
+{
+    let c = guard.as_mut().expect("connected() 保证有连接");
+    let r = f(c, ctx).await;
+    match &r {
+        Ok(_) => c.last_wall = SystemTime::now(),
+        Err(err) => {
+            let should_logout = err
+                .chain()
+                .any(|cause| cause.is::<RetireOnCancel<SupersededMarker>>());
+            if let Some(old) = guard.take()
+                && should_logout
+            {
+                retire_session(old.s);
+            }
+        }
+    }
+    r
+}
+
+#[derive(Debug)]
+pub struct SupersededMarker;
+
+impl std::fmt::Display for SupersededMarker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("已打开别的邮件")
+    }
+}
+
+impl std::error::Error for SupersededMarker {}
+
 impl<T: Stream> Lanes<T> {
-    /// 在该账号的命令连接上执行一组操作。
+    pub fn network_epoch(&self) -> u64 {
+        self.network_epoch.load(Ordering::Acquire)
+    }
+
+    /// 系统睡眠唤醒或前端检测到网络恢复时递增纪元，下次命令/读信/后台操作自动换新连接。
+    pub fn bump_network_epoch(&self) -> u64 {
+        self.no_reader.lock().unwrap().clear();
+        self.network_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// 记录账号当前活跃浏览的真实文件夹：`exclusive = true` 表示单文件夹切换，淘汰旧文件夹摘要批次；
+    /// `exclusive = false` 表示聚合视图分页/多源并发读取，累加活跃集合。
+    pub fn mark_folder_open(&self, id: &str, folder: &str, exclusive: bool) {
+        if folder.starts_with("__") {
+            return;
+        }
+        let mut map = self.active_folders.0.lock().unwrap();
+        let set = map.entry(id.to_string()).or_default();
+        if exclusive {
+            set.clear();
+        }
+        if folder.eq_ignore_ascii_case("INBOX") {
+            set.insert("INBOX".to_string());
+        } else {
+            set.insert(folder.to_string());
+        }
+    }
+
+    /// 判断文件夹是否仍属于该账号当前打开的视图；尚未登记过任何视图时默认放行。
+    pub fn is_folder_open(&self, id: &str, folder: &str) -> bool {
+        self.active_folders.is_open(id, folder)
+    }
+
+    pub fn active_folders_handle(&self) -> ActiveFolders {
+        self.active_folders.clone()
+    }
+
+    pub fn bg_budget(&self, id: &str) -> Arc<AccountBgBudget> {
+        self.bg_budgets
+            .lock()
+            .unwrap()
+            .entry(id.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// 在该账号的命令连接上以高优先级（`Interactive`）执行一组操作。
     pub async fn with_cmd<X, R, C, Fut, F>(&self, id: &str, ctx: &X, connect: C, f: F) -> Result<R>
     where
         X: ?Sized,
@@ -147,12 +525,12 @@ impl<T: Stream> Lanes<T> {
         Fut: Future<Output = Result<Session<T>>>,
         F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
     {
-        let guard = connected(slot(&self.cmd, id), &connect).await?;
-        run(guard, ctx, f).await
+        self.with_cmd_priority(id, CmdPriority::Interactive, ctx, connect, f)
+            .await
     }
 
-    /// 在该账号的读信连接上执行；读信连接开不出来时退回命令连接。
-    pub async fn with_reader<X, R, C, Fut, F>(
+    /// 在该账号的命令连接上以低优先级（`Low`）执行操作；排队中的高优交互会插队先行。
+    pub async fn with_cmd_low<X, R, C, Fut, F>(
         &self,
         id: &str,
         ctx: &X,
@@ -165,13 +543,54 @@ impl<T: Stream> Lanes<T> {
         Fut: Future<Output = Result<Session<T>>>,
         F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
     {
+        self.with_cmd_priority(id, CmdPriority::Low, ctx, connect, f)
+            .await
+    }
+
+    pub async fn with_cmd_priority<X, R, C, Fut, F>(
+        &self,
+        id: &str,
+        priority: CmdPriority,
+        ctx: &X,
+        connect: C,
+        f: F,
+    ) -> Result<R>
+    where
+        X: ?Sized,
+        C: Fn() -> Fut,
+        Fut: Future<Output = Result<Session<T>>>,
+        F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
+    {
+        let pslot = cmd_slot(&self.cmd, id);
+        let mut guard = pslot.acquire(priority).await;
+        let _turn = PriorityTurn { slot: &pslot };
+        ensure_guard_connected(&mut guard, self.network_epoch(), &connect, None).await?;
+        run(guard, ctx, f).await
+    }
+
+    /// 在该账号的读信连接上执行；读信连接开不出来时退回命令连接。
+    pub async fn with_reader<X, R, C, Fut, F>(
+        &self,
+        id: &str,
+        ctx: &X,
+        connect: C,
+        f: F,
+    ) -> Result<R>
+    where
+        T: 'static,
+        X: ?Sized,
+        C: Fn() -> Fut,
+        Fut: Future<Output = Result<Session<T>>>,
+        F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
+    {
         if !self.reader_available(id) {
             return self.with_cmd(id, ctx, connect, f).await;
         }
-        let refused = match connected(slot(&self.reader, id), &connect).await {
+        let refused = match connected(slot(&self.reader, id), self.network_epoch(), &connect).await
+        {
             Ok(guard) => {
                 self.no_reader.lock().unwrap().remove(id);
-                return run(guard, ctx, f).await;
+                return run_retiring(guard, ctx, f).await;
             }
             Err(e) => e,
         };
@@ -193,6 +612,73 @@ impl<T: Stream> Lanes<T> {
         r
     }
 
+    /// 在该账号的共享后台连接上执行辅助任务（如侧栏计数等），受单账号后台预算限制，
+    /// 空闲 `BG_IDLE_TIMEOUT`（30 秒）后自动发送 `LOGOUT` 释放连接槽位。
+    pub async fn with_bg<X, R, C, Fut, F>(&self, id: &str, ctx: &X, connect: C, f: F) -> Result<R>
+    where
+        T: 'static,
+        X: ?Sized,
+        C: Fn() -> Fut,
+        Fut: Future<Output = Result<Session<T>>>,
+        F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
+    {
+        self.with_bg_idle(id, BG_IDLE_TIMEOUT, ctx, connect, f)
+            .await
+    }
+
+    pub async fn with_bg_idle<X, R, C, Fut, F>(
+        &self,
+        id: &str,
+        idle_timeout: Duration,
+        ctx: &X,
+        connect: C,
+        f: F,
+    ) -> Result<R>
+    where
+        T: 'static,
+        X: ?Sized,
+        C: Fn() -> Fut,
+        Fut: Future<Output = Result<Session<T>>>,
+        F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
+    {
+        let bg_slot = slot(&self.bg, id);
+        let budget = self.bg_budget(id);
+        let mut guard = bg_slot.clone().lock_owned().await;
+        ensure_guard_connected(
+            &mut guard,
+            self.network_epoch(),
+            &connect,
+            Some(budget.connections.clone()),
+        )
+        .await?;
+        let result = run(guard, ctx, f).await;
+        if result.is_ok()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let reaper_slot = bg_slot;
+            handle.spawn(async move {
+                tokio::time::sleep(idle_timeout).await;
+                let retired = {
+                    let Ok(mut guard) = reaper_slot.try_lock() else {
+                        return;
+                    };
+                    let expired = guard.as_ref().is_some_and(|c| {
+                        SystemTime::now()
+                            .duration_since(c.last_wall)
+                            .map_or(true, |d| d >= idle_timeout)
+                    });
+                    if expired { guard.take() } else { None }
+                };
+                if let Some(mut conn) = retired {
+                    // 先释放后台连接预算许可，再在锁外发 LOGOUT
+                    drop(conn.bg_permit.take());
+                    let _ = timeout(FAST_LOGOUT_TIMEOUT, conn.s.logout()).await;
+                }
+            });
+        }
+        result
+    }
+
     /// 读信连接现在能不能用（开不出来时读信退回命令连接）
     pub fn reader_available(&self, id: &str) -> bool {
         !self
@@ -206,11 +692,15 @@ impl<T: Stream> Lanes<T> {
     /// Background downloads yield while a foreground read or command owns a
     /// lane, including the first fallback before no_reader has been recorded.
     pub fn reader_busy(&self, id: &str) -> bool {
-        for map in [&self.reader, &self.cmd] {
-            let slot = map.lock().unwrap().get(id).cloned();
-            if slot.is_some_and(|slot| slot.try_lock().is_err()) {
-                return true;
-            }
+        if let Some(reader_slot) = self.reader.lock().unwrap().get(id).cloned()
+            && reader_slot.try_lock().is_err()
+        {
+            return true;
+        }
+        if let Some(pslot) = self.cmd.lock().unwrap().get(id).cloned()
+            && (pslot.is_busy() || pslot.conn.try_lock().is_err())
+        {
+            return true;
         }
         false
     }
@@ -219,7 +709,10 @@ impl<T: Stream> Lanes<T> {
     pub fn remove_account(&self, id: &str) {
         self.cmd.lock().unwrap().remove(id);
         self.reader.lock().unwrap().remove(id);
+        self.bg.lock().unwrap().remove(id);
+        self.bg_budgets.lock().unwrap().remove(id);
         self.no_reader.lock().unwrap().remove(id);
+        self.active_folders.0.lock().unwrap().remove(id);
     }
 }
 
@@ -394,7 +887,7 @@ mod tests {
     use tokio::io::DuplexStream;
 
     fn server() -> test_imap::Shared {
-        let s = test_imap::state("IMAP4rev1", &[("INBOX", 1)]);
+        let s = test_imap::state("IMAP4rev1", &[("INBOX", 7), ("Archive", 9)]);
         s.lock()
             .unwrap()
             .add("INBOX", "Subject: a\r\n\r\nbody\r\n", &[]);
@@ -410,11 +903,227 @@ mod tests {
         assert!(lanes.reader_busy("a"));
         assert!(!lanes.reader_busy("b"));
         drop(held);
-        let command = slot(&lanes.cmd, "a");
-        let held = command.lock().await;
+        let command = cmd_slot(&lanes.cmd, "a");
+        let held = command.conn.lock().await;
         assert!(lanes.reader_busy("a"));
         drop(held);
         assert!(!lanes.reader_busy("a"));
+    }
+
+    #[tokio::test]
+    async fn ensure_selected_reuses_cached_mailbox_validity_without_extra_select_rtt() {
+        let lanes: Lanes<DuplexStream> = Lanes::default();
+        let srv = server();
+        let connect = || {
+            let srv = srv.clone();
+            async move { Ok(test_imap::session(srv).await) }
+        };
+        let v1 = lanes
+            .with_cmd("a", &(), connect, |c, _| {
+                Box::pin(c.ensure_selected("INBOX"))
+            })
+            .await
+            .unwrap();
+        let v2 = lanes
+            .with_cmd("a", &(), connect, |c, _| {
+                Box::pin(c.ensure_selected("inbox"))
+            })
+            .await
+            .unwrap();
+        assert_eq!((v1, v2), (7, 7));
+        let selects = srv
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .filter(|c| c.starts_with("SELECT"))
+            .count();
+        assert_eq!(selects, 1, "同一文件夹大小写等价时也只发一次 SELECT");
+
+        let v3 = lanes
+            .with_cmd("a", &(), connect, |c, _| {
+                Box::pin(c.ensure_selected("Archive"))
+            })
+            .await
+            .unwrap();
+        assert_eq!(v3, 9);
+        let selects = srv
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .filter(|c| c.starts_with("SELECT"))
+            .count();
+        assert_eq!(selects, 2, "切换不同文件夹时发送新的 SELECT");
+    }
+
+    #[tokio::test]
+    async fn interactive_commands_preempt_queued_low_priority_commands() {
+        let lanes: Arc<Lanes<DuplexStream>> = Arc::default();
+        let srv = server();
+        let order: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+
+        let holder = {
+            let (lanes, srv, order) = (lanes.clone(), srv.clone(), order.clone());
+            tokio::spawn(async move {
+                let connect = || {
+                    let srv = srv.clone();
+                    async move { Ok(test_imap::session(srv).await) }
+                };
+                lanes
+                    .with_cmd_low("a", &(), connect, |_, _| {
+                        Box::pin(async move {
+                            started_tx.send(()).unwrap();
+                            release_rx.await.unwrap();
+                            order.lock().unwrap().push("holder");
+                            Ok(())
+                        })
+                    })
+                    .await
+                    .unwrap();
+            })
+        };
+        started_rx.await.unwrap();
+
+        let low_waiter = {
+            let (lanes, srv, order) = (lanes.clone(), srv.clone(), order.clone());
+            tokio::spawn(async move {
+                let connect = || {
+                    let srv = srv.clone();
+                    async move { Ok(test_imap::session(srv).await) }
+                };
+                lanes
+                    .with_cmd_low("a", &(), connect, |_, _| {
+                        Box::pin(async move {
+                            order.lock().unwrap().push("low");
+                            Ok(())
+                        })
+                    })
+                    .await
+                    .unwrap();
+            })
+        };
+        // 确保 low_waiter 已进入排队
+        while cmd_slot(&lanes.cmd, "a").queue.lock().unwrap().low.len() < 1 {
+            tokio::task::yield_now().await;
+        }
+
+        let high_waiter = {
+            let (lanes, srv, order) = (lanes.clone(), srv.clone(), order.clone());
+            tokio::spawn(async move {
+                let connect = || {
+                    let srv = srv.clone();
+                    async move { Ok(test_imap::session(srv).await) }
+                };
+                lanes
+                    .with_cmd("a", &(), connect, |_, _| {
+                        Box::pin(async move {
+                            order.lock().unwrap().push("interactive");
+                            Ok(())
+                        })
+                    })
+                    .await
+                    .unwrap();
+            })
+        };
+        while cmd_slot(&lanes.cmd, "a").queue.lock().unwrap().high.len() < 1 {
+            tokio::task::yield_now().await;
+        }
+
+        release_tx.send(()).unwrap();
+        holder.await.unwrap();
+        high_waiter.await.unwrap();
+        low_waiter.await.unwrap();
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["holder", "interactive", "low"],
+            "高优交互请求必须插队在低优摘要之前执行"
+        );
+    }
+
+    #[tokio::test]
+    async fn network_epoch_bump_replaces_stale_connections_immediately() {
+        let lanes: Lanes<DuplexStream> = Lanes::default();
+        let srv = server();
+        let logins = Arc::new(AtomicUsize::new(0));
+        let connect = || {
+            let n = logins.clone();
+            let srv = srv.clone();
+            async move {
+                n.fetch_add(1, Ordering::SeqCst);
+                Ok(test_imap::session(srv).await)
+            }
+        };
+        lanes
+            .with_cmd("a", &(), connect, |c, _| {
+                Box::pin(c.ensure_selected("INBOX"))
+            })
+            .await
+            .unwrap();
+        assert_eq!(logins.load(Ordering::SeqCst), 1);
+
+        lanes.bump_network_epoch();
+        lanes
+            .with_cmd("a", &(), connect, |c, _| {
+                Box::pin(c.ensure_selected("INBOX"))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            logins.load(Ordering::SeqCst),
+            2,
+            "睡眠唤醒/网络切换递增纪元后应立即丢弃旧连接重连"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_bg_lane_logs_out_after_idle_and_releases_budget() {
+        let lanes: Lanes<DuplexStream> = Lanes::default();
+        let srv = server();
+        let connect = || {
+            let srv = srv.clone();
+            async move { Ok(test_imap::session(srv).await) }
+        };
+        lanes
+            .with_bg_idle("a", Duration::from_millis(30), &(), connect, |c, _| {
+                Box::pin(c.ensure_selected("INBOX"))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            lanes.bg_budget("a").connections.available_permits(),
+            ACCOUNT_BG_CONCURRENCY - 1
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            lanes.bg_budget("a").connections.available_permits(),
+            ACCOUNT_BG_CONCURRENCY,
+            "空闲超时后归还连接预算槽位"
+        );
+        assert!(
+            srv.lock()
+                .unwrap()
+                .commands
+                .iter()
+                .any(|c| c == "LOGOUT"),
+            "空闲后台连接应主动发送 LOGOUT"
+        );
+    }
+
+    #[test]
+    fn active_folder_tracking_cancels_previous_folder_but_keeps_virtual_sources() {
+        let lanes: Lanes<DuplexStream> = Lanes::default();
+        assert!(lanes.is_folder_open("a", "INBOX"));
+        lanes.mark_folder_open("a", "INBOX", true);
+        assert!(lanes.is_folder_open("a", "inbox"));
+        lanes.mark_folder_open("a", "Archive", true);
+        assert!(!lanes.is_folder_open("a", "INBOX"));
+        assert!(lanes.is_folder_open("a", "Archive"));
+        lanes.mark_folder_open("a", "Sent", false);
+        assert!(lanes.is_folder_open("a", "Archive"));
+        assert!(lanes.is_folder_open("a", "Sent"));
     }
 
     #[tokio::test]

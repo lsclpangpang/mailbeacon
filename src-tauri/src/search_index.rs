@@ -92,8 +92,11 @@ pub struct Progress {
 
 pub struct SearchIndex {
     conn: Mutex<Connection>,
-    // Only live workers need a revision. The incomplete metadata survives restart.
+    // Structural generation (folder invalidation, UID removal, UIDVALIDITY replacement).
+    // Never bumped by flag-only mutations so reading/starring mail never aborts indexing.
     revisions: Mutex<HashMap<(String, String), u64>>,
+    // Flag mutation generation (seen / flagged confirmations vs delayed server flag reads).
+    flags_revisions: Mutex<HashMap<(String, String), u64>>,
     // An online page can be actionable before its first summary reaches the index.
     unindexed_flags: Mutex<HashMap<(String, String, u32, u32), flag_query::PendingFlags>>,
 }
@@ -111,16 +114,53 @@ struct FolderPass<'a> {
     index: &'a SearchIndex,
     key: (String, String),
     revision: u64,
+    flags_revision: u64,
 }
 impl FolderPass<'_> {
-    // Keep the revision check and each database mutation atomic against invalidation.
-    // Always acquire revisions before conn; never retain either lock across an await.
+    fn ensure_current(&self) -> Result<()> {
+        let revisions = self.index.revisions.lock().unwrap();
+        if revisions.get(&self.key).copied().unwrap_or(0) != self.revision {
+            return Err(StaleIndexPass.into());
+        }
+        Ok(())
+    }
+
+    // Keep the structural revision check and each database mutation atomic against invalidation.
+    // Always follow lock order: flags_revisions -> revisions -> conn -> unindexed_flags.
     fn write<T>(&self, action: impl FnOnce(&SearchIndex) -> Result<T>) -> Result<T> {
         let revisions = self.index.revisions.lock().unwrap();
         if revisions.get(&self.key).copied().unwrap_or(0) != self.revision {
             return Err(StaleIndexPass.into());
         }
         action(self.index)
+    }
+
+    // Apply a background server FLAGS snapshot only if no local flag confirmation happened
+    // since this pass began; discard stale flag snapshots without aborting the index pass.
+    fn write_flags(
+        &self,
+        account_id: &str,
+        folder: &str,
+        uid_validity: u32,
+        flags: &[(u32, bool, bool)],
+    ) -> Result<bool> {
+        self.ensure_current()?;
+        if uid_validity > 0 {
+            self.index.update_flags_if_current(
+                account_id,
+                folder,
+                uid_validity,
+                self.flags_revision,
+                flags,
+            )
+        } else {
+            let current_flag_rev = self.index.flags_revision(account_id, folder);
+            if current_flag_rev != self.flags_revision {
+                return Ok(false);
+            }
+            self.write(|index| index.update_flags(account_id, folder, flags))?;
+            Ok(true)
+        }
     }
 }
 
@@ -141,6 +181,7 @@ impl SearchIndex {
         Ok(Self {
             conn: Mutex::new(conn),
             revisions: Mutex::default(),
+            flags_revisions: Mutex::default(),
             unindexed_flags: Mutex::default(),
         })
     }
@@ -153,8 +194,19 @@ impl SearchIndex {
         Ok(Self {
             conn: Mutex::new(conn),
             revisions: Mutex::default(),
+            flags_revisions: Mutex::default(),
             unindexed_flags: Mutex::default(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn structure_revision(&self, account: &str, folder: &str) -> u64 {
+        self.revisions
+            .lock()
+            .unwrap()
+            .get(&(account.into(), folder.into()))
+            .copied()
+            .unwrap_or(0)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -301,6 +353,22 @@ impl SearchIndex {
 
     /// 开始处理一个文件夹：UIDVALIDITY 变了就清空旧索引，并返回已有进度。
     fn begin_folder(&self, account_id: &str, folder: &str, uid_validity: u32) -> Result<Progress> {
+        let mut revisions = self.revisions.lock().unwrap();
+        let (progress, replaced) = self.begin_folder_locked(account_id, folder, uid_validity)?;
+        if replaced {
+            *revisions
+                .entry((account_id.to_owned(), folder.to_owned()))
+                .or_default() += 1;
+        }
+        Ok(progress)
+    }
+
+    fn begin_folder_locked(
+        &self,
+        account_id: &str,
+        folder: &str,
+        uid_validity: u32,
+    ) -> Result<(Progress, bool)> {
         // Generation checks and replacement share one write transaction: an older worker
         // cannot clear a newer generation between separate lock acquisitions.
         let mut conn = self.lock();
@@ -332,7 +400,7 @@ impl SearchIndex {
         }
         tx.commit()?;
         drop(conn);
-        self.progress(account_id, folder)
+        Ok((self.progress(account_id, folder)?, replaced))
     }
 
     fn clear_folder(&self, account_id: &str, folder: &str) -> Result<()> {
@@ -529,7 +597,7 @@ impl SearchIndex {
         flagged: Option<bool>,
         validity: Option<u32>,
     ) -> Result<u64> {
-        let mut revisions = self.revisions.lock().unwrap();
+        let mut revisions = self.flags_revisions.lock().unwrap();
         let revision = revisions
             .entry((account_id.into(), folder.into()))
             .or_default();
@@ -824,6 +892,15 @@ impl SearchIndex {
             )?;
         }
         tx.commit()?;
+        drop(conn);
+        self.flags_revisions
+            .lock()
+            .unwrap()
+            .retain(|(account, _), _| account != account_id && !account.starts_with(&prefix));
+        self.revisions
+            .lock()
+            .unwrap()
+            .retain(|(account, _), _| account != account_id && !account.starts_with(&prefix));
         self.unindexed_flags
             .lock()
             .unwrap()
@@ -907,6 +984,7 @@ impl Run {
         folder: &str,
     ) -> Result<FolderPass<'a>> {
         let key = (account.to_owned(), folder.to_owned());
+        let flags_revision = index.flags_revision(account, folder);
         let revision = index
             .revisions
             .lock()
@@ -922,6 +1000,7 @@ impl Run {
             index,
             key,
             revision,
+            flags_revision,
         })
     }
     /// 单独取 `uid` 的正文失败后，要不要跳过它的正文：只算超时（断线不是这封邮件的问题），
@@ -972,12 +1051,14 @@ where
     T: AsyncRead + AsyncWrite + Unpin + fmt::Debug + Send,
     F: FnMut(&Progress),
 {
+    let mut no_local = |_: u32, _: u32| std::future::ready(None::<Vec<u8>>);
     index_pass(
         session,
         index,
         account_id,
         folder,
         &mut Run::default(),
+        &mut no_local,
         &mut report,
     )
     .await
@@ -999,17 +1080,47 @@ pub fn worth_retrying(e: &anyhow::Error) -> bool {
 /// 邮件多、服务器慢时也能建完的索引：超时或断线后缩小批次、重新登录接着建
 /// （已建好的部分不重拉）；某一封的正文单独取也超时就跳过它的正文。
 /// 连续多次重连都没有进展才报错；服务器拒绝命令之类的错误不重试。
+#[allow(dead_code)]
 pub async fn index_folder_resilient<T, C, Fut, F>(
+    connect: C,
+    index: &SearchIndex,
+    account_id: &str,
+    folder: &str,
+    report: F,
+) -> Result<Progress>
+where
+    T: AsyncRead + AsyncWrite + Unpin + fmt::Debug + Send,
+    C: FnMut() -> Fut,
+    Fut: Future<Output = Result<Session<T>>>,
+    F: FnMut(&Progress),
+{
+    index_folder_resilient_with_local(
+        connect,
+        index,
+        account_id,
+        folder,
+        |_, _| std::future::ready(None),
+        report,
+    )
+    .await
+}
+
+/// 同 `index_folder_resilient`，但在拉取远程 `BODY.PEEK[]<0.16384>` 前优先查询本地原文缓存：
+/// 命中本地完整 MIME 时直接做全文与附件索引，零 IMAP 请求。
+pub async fn index_folder_resilient_with_local<T, C, Fut, L, LFut, F>(
     mut connect: C,
     index: &SearchIndex,
     account_id: &str,
     folder: &str,
+    mut local_raw: L,
     mut report: F,
 ) -> Result<Progress>
 where
     T: AsyncRead + AsyncWrite + Unpin + fmt::Debug + Send,
     C: FnMut() -> Fut,
     Fut: Future<Output = Result<Session<T>>>,
+    L: FnMut(u32, u32) -> LFut,
+    LFut: Future<Output = Option<Vec<u8>>>,
     F: FnMut(&Progress),
 {
     let mut run = Run::default();
@@ -1018,15 +1129,18 @@ where
         let before = index.stats(account_id, folder)?;
         let attempt = async {
             let mut session = connect().await?;
-            index_pass(
+            let progress = index_pass(
                 &mut session,
                 index,
                 account_id,
                 folder,
                 &mut run,
+                &mut local_raw,
                 &mut report,
             )
-            .await
+            .await?;
+            let _ = timeout(Duration::from_millis(1500), session.logout()).await;
+            Ok::<Progress, anyhow::Error>(progress)
         }
         .await;
         let error = match attempt {
@@ -1122,7 +1236,7 @@ where
     let mut rest = &missing[..];
     while !rest.is_empty() {
         let (chunk, after) = rest.split_at(run.headers.size.min(rest.len()));
-        let summaries =
+        let mut summaries =
             match imap::fetch_summaries(session, &imap::uid_set(chunk), account_id, folder).await {
                 Ok(summaries) => summaries,
                 Err(e) => {
@@ -1134,7 +1248,19 @@ where
             };
         run.headers.grow();
         rest = after;
-        pass.write(|index| index.upsert_summaries(account_id, folder, uid_validity, &summaries))?;
+        if uid_validity > 0 {
+            pass.ensure_current()?;
+            let _ = index.upsert_snapshot_summaries(
+                account_id,
+                folder,
+                uid_validity,
+                Some(pass.flags_revision),
+                &mut summaries,
+            )?;
+            pass.ensure_current()?;
+        } else {
+            pass.write(|index| index.upsert_summaries(account_id, folder, uid_validity, &summaries))?;
+        }
         progress.indexed = index.count(account_id, folder)?;
         pass.write(|index| {
             index.save_meta(
@@ -1150,16 +1276,29 @@ where
         report(progress);
     }
 
-    refresh_flags(session, &pass, account_id, folder).await?;
+    refresh_flags(session, &pass, account_id, folder, uid_validity).await?;
     Ok(())
 }
 
-/// 用服务器上最新的已读/星标刷新本地索引（失败不影响索引本身）。
+fn parse_storage_namespace(storage: &str) -> (&str, u64) {
+    if let Some((id, suffix)) = storage.rsplit_once('\u{1f}') {
+        if let Some(epoch) = suffix
+            .strip_prefix("receive:")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            return (id, epoch);
+        }
+    }
+    (storage, crate::mail_ref::initial_epoch())
+}
+
+/// 用服务器上最新的已读/星标刷新本地索引（失败或期间发生过本地标记确认均不中断索引）。
 async fn refresh_flags<T>(
     session: &mut Session<T>,
     pass: &FolderPass<'_>,
     account_id: &str,
     folder: &str,
+    uid_validity: u32,
 ) -> Result<()>
 where
     T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
@@ -1169,21 +1308,24 @@ where
             .into_iter()
             .map(|f| (f.uid, f.seen, f.flagged))
             .collect();
-        pass.write(|index| index.update_flags(account_id, folder, &flags))?;
+        let _ = pass.write_flags(account_id, folder, uid_validity, &flags)?;
     }
     Ok(())
 }
 
-async fn index_pass<T, F>(
+async fn index_pass<T, L, LFut, F>(
     session: &mut Session<T>,
     index: &SearchIndex,
     account_id: &str,
     folder: &str,
     run: &mut Run,
+    local_raw: &mut L,
     report: &mut F,
 ) -> Result<Progress>
 where
     T: AsyncRead + AsyncWrite + Unpin + fmt::Debug + Send,
+    L: FnMut(u32, u32) -> LFut,
+    LFut: Future<Output = Option<Vec<u8>>>,
     F: FnMut(&Progress),
 {
     let pass = run.pass(index, account_id, folder)?;
@@ -1193,7 +1335,11 @@ where
         .with_context(|| format!("打开文件夹 {} 失败", imap::decode_mutf7(folder)))?;
     let uid_validity = mailbox.uid_validity.unwrap_or(0);
 
-    let mut progress = pass.write(|index| index.begin_folder(account_id, folder, uid_validity))?;
+    let mut progress = pass.write(|index| {
+        index
+            .begin_folder_locked(account_id, folder, uid_validity)
+            .map(|(p, _)| p)
+    })?;
     progress.running = true;
     progress.complete = false;
     progress.error = None;
@@ -1212,9 +1358,75 @@ where
     )
     .await?;
 
-    // 阶段二：正文开头。中断过或上次没补完的都在这里继续。
+    // 阶段二：正文开头。优先直接复用本地已缓存完整原文（零网络往返），仅对缺失项走 IMAP。
     let pending = index.uids_without_body(account_id, folder)?;
-    let mut rest = &pending[..];
+    let (public_account, receive_epoch) = parse_storage_namespace(account_id);
+    let mut remote_pending = Vec::with_capacity(pending.len());
+    let mut local_hits = 0usize;
+    for &uid in &pending {
+        let mut indexed_locally = false;
+        if let Some(raw) = local_raw(uid_validity, uid).await {
+            if uid_validity > 0 && uid > 0 {
+                let source = crate::mail_ref::MessageRef {
+                    account_id: public_account.to_owned(),
+                    receive_epoch,
+                    folder: folder.to_owned(),
+                    uid_validity,
+                    uid,
+                };
+                indexed_locally = pass.write(|index| index.index_full_body(&source, &raw)).is_ok();
+            } else if let Ok(parsed) = crate::mime::parse(&crate::mime::fix_headers(&raw)) {
+                let mut text = String::new();
+                for n in 0..parsed.text_body_count().max(parsed.html_body.len()) {
+                    if let Some(body) = parsed.body_text(n) {
+                        text.push_str(&body);
+                        text.push('\n');
+                    }
+                }
+                let batch = [(uid, text)];
+                indexed_locally = pass
+                    .write(|index| index.update_bodies(account_id, folder, uid_validity, &batch))
+                    .is_ok();
+            }
+        }
+        if indexed_locally {
+            local_hits += 1;
+            if local_hits % BATCH_BODIES == 0 {
+                progress.body_indexed = index.stats(account_id, folder)?.1;
+                pass.write(|index| {
+                    index.save_meta(
+                        account_id,
+                        folder,
+                        uid_validity,
+                        false,
+                        progress.indexed,
+                        progress.total,
+                        progress.body_indexed,
+                    )
+                })?;
+                report(&progress);
+            }
+        } else {
+            remote_pending.push(uid);
+        }
+    }
+    if local_hits % BATCH_BODIES != 0 {
+        progress.body_indexed = index.stats(account_id, folder)?.1;
+        pass.write(|index| {
+            index.save_meta(
+                account_id,
+                folder,
+                uid_validity,
+                false,
+                progress.indexed,
+                progress.total,
+                progress.body_indexed,
+            )
+        })?;
+        report(&progress);
+    }
+
+    let mut rest = &remote_pending[..];
     while !rest.is_empty() {
         let (chunk, after) = rest.split_at(run.bodies.size.min(rest.len()));
         let previews: Vec<Preview> =
@@ -1300,7 +1512,10 @@ where
         let before = index.stats(account_id, folder)?;
         let attempt = async {
             let mut session = connect().await?;
-            index_headers_pass(&mut session, index, account_id, folder, &mut run).await
+            let progress =
+                index_headers_pass(&mut session, index, account_id, folder, &mut run).await?;
+            let _ = timeout(Duration::from_millis(1500), session.logout()).await;
+            Ok::<Progress, anyhow::Error>(progress)
         }
         .await;
         let error = match attempt {
@@ -1342,7 +1557,11 @@ where
         .with_context(|| format!("打开文件夹 {} 失败", imap::decode_mutf7(folder)))?;
     let uid_validity = mailbox.uid_validity.unwrap_or(0);
 
-    let mut progress = pass.write(|index| index.begin_folder(account_id, folder, uid_validity))?;
+    let mut progress = pass.write(|index| {
+        index
+            .begin_folder_locked(account_id, folder, uid_validity)
+            .map(|(p, _)| p)
+    })?;
     progress.running = true;
     progress.complete = false;
     progress.error = None;
@@ -2113,12 +2332,17 @@ mod tests {
         index
             .set_flags("acct", "INBOX", &[1], None, Some(true))
             .unwrap();
-        let delayed =
-            background.write(|index| index.update_flags("acct", "INBOX", &[(1, false, false)]));
+        let applied = background
+            .write_flags("acct", "INBOX", 1, &[(1, false, false)])
+            .unwrap();
 
         assert!(
-            delayed.is_err(),
+            !applied,
             "a delayed pre-mutation flag snapshot must be discarded"
+        );
+        assert!(
+            background.write(|_| Ok(())).is_ok(),
+            "flag mutations must not abort structural/body index writes"
         );
         assert!(index.listed("acct", "INBOX").unwrap().unwrap()[0].flagged);
     }
@@ -2219,6 +2443,143 @@ mod tests {
         index.remove_uids("acct", "INBOX", &[2]).unwrap();
         let items = index.listed("acct", "INBOX").unwrap().unwrap();
         assert_eq!(items.iter().map(|m| m.uid).collect::<Vec<_>>(), [1]);
+    }
+
+    #[tokio::test]
+    async fn flag_mutations_do_not_abort_or_reconnect_active_index_pass() {
+        let server = crate::test_imap::state("IMAP4rev1", &[("INBOX", 7)]);
+        for uid in 1..=5 {
+            server.lock().unwrap().add(
+                "INBOX",
+                &format!("Subject: mail-{uid}\r\n\r\nsearchable-body-{uid}"),
+                &[],
+            );
+        }
+        let index = SearchIndex::in_memory().unwrap();
+        let logins = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let logins_in_connect = logins.clone();
+        let before_struct = index.structure_revision("acct", "INBOX");
+        let mut flipped = false;
+        let progress = index_folder_resilient(
+            || {
+                let server = server.clone();
+                let logins = logins_in_connect.clone();
+                async move {
+                    logins.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(crate::test_imap::session(server).await)
+                }
+            },
+            &index,
+            "acct",
+            "INBOX",
+            |p| {
+                // Simulate user reading & starring uid 1 mid-indexing!
+                if !flipped && p.indexed > 0 {
+                    flipped = true;
+                    let src = crate::mail_ref::MessageRef {
+                        account_id: "acct".into(),
+                        receive_epoch: 1,
+                        folder: "INBOX".into(),
+                        uid_validity: 7,
+                        uid: 1,
+                    };
+                    index
+                        .confirm_source_flags(&src, Some(true), Some(true))
+                        .unwrap();
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(flipped, "callback must have mutated flags mid-pass");
+        assert!(progress.complete);
+        assert_eq!(
+            logins.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "flag confirmations must never trigger StaleIndexPass reconnects"
+        );
+        assert_eq!(
+            index.structure_revision("acct", "INBOX"),
+            before_struct,
+            "flag confirmations must not bump structure_revision"
+        );
+        let listed = index.listed("acct", "INBOX").unwrap().unwrap();
+        let uid1 = listed.iter().find(|m| m.uid == 1).unwrap();
+        assert!(
+            uid1.seen && uid1.flagged,
+            "confirmed flags must survive refresh_flags"
+        );
+    }
+
+    #[tokio::test]
+    async fn index_folder_reuses_locally_cached_raw_bodies_without_imap_body_fetch() {
+        let server = crate::test_imap::state("IMAP4rev1", &[("INBOX", 9)]);
+        let raw1 = b"From: alice@example.com\r\nSubject: Cached One\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nlocal-zero-rtt-token-alpha".to_vec();
+        let raw2 = b"From: bob@example.com\r\nSubject: Remote Two\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nremote-fallback-token-beta".to_vec();
+        server
+            .lock()
+            .unwrap()
+            .add("INBOX", std::str::from_utf8(&raw1).unwrap(), &[]);
+        server
+            .lock()
+            .unwrap()
+            .add("INBOX", std::str::from_utf8(&raw2).unwrap(), &[]);
+        let index = SearchIndex::in_memory().unwrap();
+        let key = crate::mail_ref::namespace("acct", 2);
+        let progress = index_folder_resilient_with_local(
+            || {
+                let server = server.clone();
+                async move { Ok(crate::test_imap::session(server).await) }
+            },
+            &index,
+            &key,
+            "INBOX",
+            move |validity, uid| {
+                let raw1 = raw1.clone();
+                async move {
+                    if validity == 9 && uid == 1 {
+                        Some(raw1)
+                    } else {
+                        None
+                    }
+                }
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(progress.complete);
+        assert_eq!(
+            index
+                .search(&key, "INBOX", "local-zero-rtt-token-alpha")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            index
+                .search(&key, "INBOX", "remote-fallback-token-beta")
+                .unwrap()
+                .len(),
+            1
+        );
+        let body_fetches: Vec<String> = server
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .filter(|c| c.contains("BODY.PEEK[]<0."))
+            .cloned()
+            .collect();
+        assert_eq!(
+            body_fetches.len(),
+            1,
+            "only uncached uid 2 should hit IMAP BODY.PEEK: {body_fetches:?}"
+        );
+        assert!(
+            body_fetches[0].starts_with("UID FETCH 2 "),
+            "cached uid 1 must not be fetched over IMAP: {body_fetches:?}"
+        );
     }
 }
 
