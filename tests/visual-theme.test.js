@@ -125,6 +125,13 @@ test('UX-1..UX-12: shared CSS component contracts for peer modules are present',
 
   assert.match(styleCss, /\.image-lightbox\s*\{[^}]*z-index:\s*260/);
   assert.match(styleCss, /\.reader-link-preview\s*\{[^}]*z-index:\s*25/);
+  assert.match(styleCss, /\.nav-item\s+\.count\.is-zero\s*\{[^}]*color:\s*var\(--text-3\)/);
+  assert.match(styleCss, /\.row:has\(\.row-actions\)[\s\S]*?padding-right:\s*120px/);
+  assert.match(composeSessionCss, /padding-bottom:\s*var\(--docked-reply-pad,\s*290px\)/);
+  assert.match(productivityCss, /body\.rail-collapsed:has\(>\s*#compose-host\.is-docked:not\(\[hidden\]\)\)\s+\.send-buffer-stack/);
+  const appJs = readUi('app.js');
+  assert.doesNotMatch(appJs, /#2f6fe4/i, 'primary account palette slot must avoid colliding with selected row blue');
+  assert.match(appJs, /document\.documentElement\?\.style\?\.setProperty\("--list-w"/);
 });
 
 test('VIS-4 & VIS-8: productivity panels and send records render crisp SVG icons instead of raw glyphs', async () => {

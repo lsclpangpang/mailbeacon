@@ -280,7 +280,9 @@ body.resizing-list .list, body.resizing-list .reader { pointer-events: none; }
 .nav-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .nav-item .label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .nav-item .count { color: var(--text-2); font-size: 12px; font-variant-numeric: tabular-nums; }
-.nav-item[data-go="INBOX"] .count, .nav-item[data-go="__unread"] .count { color: var(--text); font-weight: 500; }
+.nav-item .count.is-zero { color: var(--text-3); font-weight: 400; }
+.nav-item[data-go="INBOX"] .count:not(.is-zero),
+.nav-item[data-go="__unread"] .count:not(.is-zero) { color: var(--text); font-weight: 500; }
 .side-sep { height: 1px; background: var(--line); margin: 8px 10px; }
 .side-label { font-size: 11px; font-weight: 500; letter-spacing: 0.01em; color: var(--text-3); padding: 12px 10px 4px; }
 .folder-label { display: flex; align-items: center; justify-content: space-between; padding-top: 6px; }
@@ -381,6 +383,16 @@ body.resizing-list .list, body.resizing-list .reader { pointer-events: none; }
 .mail-row > .row-actions { right: 16px; }
 .row:hover .row-actions, .row:focus-within .row-actions,
 .mail-row:hover .row-actions, .mail-row:focus-within .row-actions { opacity: 1; pointer-events: auto; }
+.rows:not(.selection-mode) .mail-row:not(.selectable):is(:hover, :focus-within) .row:has(.row-actions) .l1,
+.rows:not(.selection-mode) .row:has(.row-actions):is(:hover, :focus-within) .l1,
+.rows:not(.selection-mode) .mail-row:not(.selectable):is(:hover, :focus-within) .row:has(.row-actions) .l2,
+.rows:not(.selection-mode) .row:has(.row-actions):is(:hover, :focus-within) .l2 {
+  padding-right: 120px;
+}
+.rows:not(.selection-mode) .mail-row:not(.selectable):is(:hover, :focus-within) .row:has(.row-actions) .date,
+.rows:not(.selection-mode) .row:has(.row-actions):is(:hover, :focus-within) .date {
+  opacity: 0; pointer-events: none; width: 0; overflow: hidden; margin: 0;
+}
 .rows.selection-mode .row-actions, .mail-row.selectable .row-actions { display: none; }
 .row-action-btn {
   width: 26px; height: 26px; border-radius: 5px;

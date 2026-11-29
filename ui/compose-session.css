@@ -41,7 +41,7 @@ body > #compose-host.is-docked .compose-sheet {
 }
 #app.has-docked-reply .read-scroll,
 body:has(> #compose-host.is-docked:not([hidden])) #reader .read-scroll {
-  padding-bottom: 290px;
+  padding-bottom: var(--docked-reply-pad, 290px);
 }
 
 .compose-inline-summary {

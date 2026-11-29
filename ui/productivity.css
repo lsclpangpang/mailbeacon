@@ -63,6 +63,10 @@ body:has(> #compose-host.is-docked:not([hidden])) .send-buffer-stack {
   left: 20px; transform: none;
   width: min(420px, calc(var(--side-w, 252px) + var(--list-w, 400px) - 40px));
 }
+body.rail-collapsed:has(#reader #compose-host:not([hidden])) .send-buffer-stack,
+body.rail-collapsed:has(> #compose-host.is-docked:not([hidden])) .send-buffer-stack {
+  width: min(420px, calc(var(--list-w, 400px) - 40px));
+}
 .send-buffer-item {
   display: flex; align-items: center; gap: 10px; min-height: 42px; padding: 8px 14px;
   border-radius: 12px; color: #fff;

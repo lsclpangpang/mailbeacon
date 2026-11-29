@@ -211,7 +211,7 @@ const avatar = (label, seed, cls = "") => `<div class="avatar ${cls}" style="bac
 
 // 账户色独立于联系人头像；先用差异较大的色相，并为每个账户记住色槽。
 const ACCOUNT_PALETTE = [
-  "#2f6fe4", "#c47710", "#168b55", "#8d5bd6", "#d34d75", "#148ba6",
+  "#8d5bd6", "#c47710", "#168b55", "#4f5bd5", "#d34d75", "#148ba6",
   "#dc1818", "#809210", "#e119b3", "#12a012", "#b419e4", "#c77258",
   "#846d2c", "#6788cc", "#cb64b6", "#f15c4b",
 ];
@@ -354,6 +354,7 @@ function updateSidebarCountBadges() {
     }
     badge.textContent = model.text;
     badge.classList.toggle('partial', model.partial);
+    badge.classList.toggle('is-zero', model.text === '0' || model.text === '—');
     badge.setAttribute('title', model.title);
     badge.setAttribute('aria-label', model.ariaLabel);
   }
@@ -1531,8 +1532,9 @@ function syncSummary() {
 function navItem(label, iconName, active, attrs, count) {
   const badge = count && typeof count === 'object' ? window.MailBeaconSidebarCounts?.badge(count, attrs.match(/data-go="([^"]+)"/)?.[1] || attrs.match(/data-action="([^"]+)"/)?.[1])
     : count !== undefined && count !== null && count !== '' ? { text: String(count) } : null;
+  const isZero = !!badge && (badge.text === '0' || badge.text === '—');
   return `<button class="nav-item ${active ? "active" : ""}" ${attrs}>
-    ${icon(iconName)}<span class="label">${esc(label)}</span>${badge ? `<span class="count${badge.partial ? ' partial' : ''}"${badge.title ? ` title="${esc(badge.title)}" aria-label="${esc(badge.ariaLabel)}"` : ''}>${esc(badge.text)}</span>` : ""}
+    ${icon(iconName)}<span class="label">${esc(label)}</span>${badge ? `<span class="count${badge.partial ? ' partial' : ''}${isZero ? ' is-zero' : ''}"${badge.title ? ` title="${esc(badge.title)}" aria-label="${esc(badge.ariaLabel)}"` : ''}>${esc(badge.text)}</span>` : ""}
   </button>`;
 }
 
@@ -1654,10 +1656,13 @@ function saveUiPrefs() {
 function applyLayout() {
   const app = document.querySelector(".app");
   if (!app) return;
-  app.style.setProperty("--list-w", `${clampListWidth(S.ui.listWidth)}px`);
+  const listW = `${clampListWidth(S.ui.listWidth)}px`;
+  app.style.setProperty("--list-w", listW);
+  document.documentElement?.style?.setProperty("--list-w", listW);
   app.classList.toggle("rail-collapsed", S.ui.collapsed);
   if (!S.ui.collapsed) app.classList.remove("rail-peek");
   document.body.classList.toggle("rail-collapsed", !!S.ui.collapsed);
+  updateDockedReplyPad();
 }
 
 function setRailPeek(on) {
@@ -4392,6 +4397,20 @@ function composePersistenceBarrier(sheet) {
   return sheet._saveBarrier;
 }
 
+let dockedComposeObserver = null;
+
+function updateDockedReplyPad() {
+  const host = $("#compose-host");
+  const docked = !!host && !host.hidden && !!host.classList?.contains("is-docked");
+  if (!docked) {
+    document.documentElement?.style?.removeProperty("--docked-reply-pad");
+    return;
+  }
+  const height = Math.ceil(host.getBoundingClientRect?.().height || host.offsetHeight || 0);
+  const pad = `${Math.max(220, height + 28)}px`;
+  document.documentElement?.style?.setProperty("--docked-reply-pad", pad);
+}
+
 function syncComposeInlineSummary(sheet = activeCompose()) {
   if (!sheet) return;
   const summary = $(".compose-inline-summary", sheet);
@@ -4402,10 +4421,18 @@ function syncComposeInlineSummary(sheet = activeCompose()) {
     sheet.classList?.remove("inline-headers-open");
     return;
   }
-  const toVal = ($("#c-to", sheet)?.value || "").trim() || "(未填写收件人)";
-  const ccVal = ($("#c-cc", sheet)?.value || "").trim();
+  const headersOpen = !!sheet.classList?.contains("inline-headers-open");
   const label = $(".compose-inline-target", summary);
-  if (label) label.textContent = `回复：${toVal}${ccVal ? ` · 抄送 ${ccVal}` : ""}`;
+  const toggleBtn = $('[data-action="compose-toggle-headers"]', summary);
+  if (headersOpen) {
+    if (label) label.textContent = "快速回复信头";
+    if (toggleBtn) toggleBtn.textContent = "收起信头";
+  } else {
+    const toVal = ($("#c-to", sheet)?.value || "").trim() || "(未填写收件人)";
+    const ccVal = ($("#c-cc", sheet)?.value || "").trim();
+    if (label) label.textContent = `回复：${toVal}${ccVal ? ` · 抄送 ${ccVal}` : ""}`;
+    if (toggleBtn) toggleBtn.textContent = "收件人 / 主题";
+  }
 }
 
 function syncDockedComposeLayout() {
@@ -4417,7 +4444,12 @@ function syncDockedComposeLayout() {
   const docked = inlineOpen && readerOpen;
   host?.classList?.toggle("is-docked", docked);
   appEl?.classList?.toggle("has-docked-reply", docked);
+  if (host && !dockedComposeObserver && typeof ResizeObserver === "function") {
+    dockedComposeObserver = new ResizeObserver(() => updateDockedReplyPad());
+    dockedComposeObserver.observe(host);
+  }
   if (sheet) syncComposeInlineSummary(sheet);
+  updateDockedReplyPad();
 }
 
 function setComposeMode(sheet, mode) {
@@ -4672,11 +4704,14 @@ function renderRecipientFieldFeedback(sheet, input, { forceComplete = false } = 
   if (!chips.length) {
     box.hidden = true;
     box.innerHTML = "";
+    syncComposeInlineSummary(sheet);
+    updateDockedReplyPad();
     return;
   }
   box.hidden = false;
   box.innerHTML = chips.map((chip, idx) => `<span class="recipient-chip${chip.valid ? "" : " is-invalid"}" title="${esc(chip.valid ? chip.raw : `邮箱格式有误：${chip.raw}`)}"><span>${esc(chip.display)}${chip.valid ? "" : " ⚠"}</span><button class="recipient-chip-remove" type="button" tabindex="-1" data-action="remove-recipient-chip" data-field="${esc(input.id)}" data-chip-raw="${esc(chip.raw)}" aria-label="移除 ${esc(chip.display)}">×</button></span>`).join("");
   syncComposeInlineSummary(sheet);
+  updateDockedReplyPad();
 }
 
 function refreshAllRecipientChips(sheet) {
@@ -5581,11 +5616,13 @@ function renderComposeAttachments(sheet) {
   box.hidden = !list.length;
   if (!list.length) {
     box.innerHTML = "";
+    updateDockedReplyPad();
     return;
   }
   const summary = summarizeAttachmentsCompat(list, MAX_ATTACHMENT_BYTES);
   box.innerHTML = `<span class="compose-att-summary${summary.nearLimit || summary.overLimit ? " is-warn" : ""}">${esc(summary.label)}</span>` +
     list.map((a) => `<span class="att-chip">${icon("file")}<span class="n">${esc(a.name)}</span><span class="s">${fmtSize(a.size || 0)}</span><button class="icon-btn" data-action="remove-attachment" data-key="${esc(window.MailPulseDraft.attachmentKey(a))}" title="移除附件" aria-label="移除 ${esc(a.name)}">${icon("x")}</button></span>`).join("");
+  updateDockedReplyPad();
 }
 
 function releasePickedTokens(list) {
@@ -7734,7 +7771,10 @@ document.addEventListener("click", async (e) => {
       const sheet = btn.closest(".compose-sheet");
       if (sheet) {
         sheet.classList.toggle("inline-headers-open");
+        syncComposeInlineSummary(sheet);
+        updateDockedReplyPad();
         if (sheet.classList.contains("inline-headers-open")) $("#c-to", sheet)?.focus();
+        else $("#c-body", sheet)?.focus();
       }
       return;
     }
