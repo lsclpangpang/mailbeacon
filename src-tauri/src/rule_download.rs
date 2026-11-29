@@ -1,10 +1,9 @@
 //! 规则 MOVE 前独立持久保留原文。配置账本授权消费，主 INBOX 扫描独立推进。
 
 use super::*;
-use std::{
-    future::Future,
-    io::{BufRead, BufReader, Read},
-};
+#[cfg(test)]
+use std::future::Future;
+use std::io::{BufRead, BufReader, Read};
 
 #[derive(Debug)]
 struct LocalRuleMailError;
@@ -81,6 +80,23 @@ fn admission(
     .then(|| Identity::new(current, validity, uid))
 }
 
+struct DownloadTimeoutGuard<'a> {
+    session: &'a mut Imap,
+}
+
+impl<'a> DownloadTimeoutGuard<'a> {
+    fn new(session: &'a mut Imap) -> Self {
+        session.get_mut().set_download_timeout(true);
+        Self { session }
+    }
+}
+
+impl Drop for DownloadTimeoutGuard<'_> {
+    fn drop(&mut self) {
+        self.session.get_mut().set_download_timeout(false);
+    }
+}
+
 /// 在仍 SELECT INBOX、执行规则 MOVE 之前调用；只要保留失败，调用者就必须保留源邮件。
 pub(crate) async fn preserve_rule_mail(
     app: &AppHandle,
@@ -89,44 +105,115 @@ pub(crate) async fn preserve_rule_mail(
     validity: u32,
     uids: &[u32],
 ) -> Result<()> {
-    preserve_messages(
-        s,
-        uids,
-        |uid| admission(&app.state::<AppState>().store, connection, validity, uid),
-        |identity, raw| {
-            let app = app.clone();
-            let connection = connection.clone();
-            async move {
-                let id = identity.account.clone();
-                let gate = app
-                    .state::<AppState>()
-                    .download_gate(&connection.id)
-                    .lock_owned()
-                    .await;
-                let handle = app.clone();
-                let staged = tokio::task::spawn_blocking(move || {
-                    let _gate = gate;
-                    register(
-                        &handle.state::<AppState>().store,
-                        &connection,
-                        &identity,
-                        &raw,
-                    )
-                })
-                .await
-                .context("规则邮件原文保留任务中断")
-                .and_then(|result| result)
-                .context(LocalRuleMailError)?;
-                if staged {
-                    let _ = app.state::<AppState>().download_wake.send(id);
+    let candidates: Vec<u32> = uids
+        .iter()
+        .copied()
+        .filter(|&uid| admission(&app.state::<AppState>().store, connection, validity, uid).is_some())
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let namespace = crate::mail_ref::namespace(&connection.id, connection.receive_epoch);
+    let mut local_raws = BTreeMap::new();
+    if let Some(disk) = app.state::<AppState>().body_store() {
+        let disk = disk.clone();
+        let ns = namespace.clone();
+        let ids = candidates.clone();
+        local_raws = tokio::task::spawn_blocking(move || {
+            let mut out = BTreeMap::new();
+            for uid in ids {
+                if let Some(raw) =
+                    super::cached_verified_raw(&disk, &ns, "INBOX", validity, uid, None)
+                {
+                    out.insert(uid, raw);
                 }
-                Ok(())
             }
-        },
-    )
-    .await
+            out
+        })
+        .await
+        .context("读取本地邮件缓存中断")?;
+    }
+    let uncached: Vec<u32> = candidates
+        .iter()
+        .copied()
+        .filter(|uid| !local_raws.contains_key(uid))
+        .collect();
+    let filter_snapshot = app
+        .state::<AppState>()
+        .store
+        .lock()
+        .unwrap()
+        .get(&connection.id)
+        .map(|a| a.auto_download.clone())
+        .unwrap_or_default();
+    let guard = DownloadTimeoutGuard::new(s);
+    let probes = if !uncached.is_empty() {
+        download_protocol::checked_message_probes(
+            guard.session,
+            &uncached,
+            filter_snapshot.filter_mode != FilterMode::None,
+        )
+        .await?
+    } else {
+        std::collections::HashMap::new()
+    };
+    for &uid in &candidates {
+        let Some(identity) = admission(&app.state::<AppState>().store, connection, validity, uid)
+        else {
+            continue;
+        };
+        let raw = if let Some(cached) = local_raws.remove(&uid) {
+            Some(cached)
+        } else {
+            let probe = probes.get(&uid);
+            if filter_snapshot.filter_mode != FilterMode::None
+                && let Some(header) = probe.and_then(|p| p.header.as_deref())
+                && filter_snapshot
+                    .decide_from_headers(header)
+                    .context(LocalRuleMailError)?
+                    == super::FilterDecision::Skip
+            {
+                continue;
+            }
+            download_protocol::checked_raw_message_sized(
+                guard.session,
+                uid,
+                probe.and_then(|p| p.size),
+            )
+            .await?
+        };
+        let Some(raw) = raw else {
+            continue;
+        };
+        let id = identity.account.clone();
+        let gate = app
+            .state::<AppState>()
+            .download_gate(&connection.id)
+            .lock_owned()
+            .await;
+        let handle = app.clone();
+        let conn_clone = connection.clone();
+        let staged = tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            register(
+                &handle.state::<AppState>().store,
+                &conn_clone,
+                &identity,
+                &raw,
+            )
+        })
+        .await
+        .context("规则邮件原文保留任务中断")
+        .and_then(|result| result)
+        .context(LocalRuleMailError)?;
+        if staged {
+            let _ = app.state::<AppState>().download_wake.send(id);
+        }
+    }
+    Ok(())
 }
 
+#[cfg(test)]
 async fn preserve_messages<T, A, W, F>(
     s: &mut async_imap::Session<T>,
     uids: &[u32],

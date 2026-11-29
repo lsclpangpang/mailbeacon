@@ -44,6 +44,15 @@ impl CacheEntry {
     pub fn matches(&self, cutoff: Option<i64>) -> bool {
         cutoff.is_none_or(|cutoff| self.date > 0 && self.date < cutoff)
     }
+
+    pub fn last_accessed_ms(&self) -> Option<i64> {
+        self.paths
+            .iter()
+            .filter_map(|path| fs::symlink_metadata(path).ok())
+            .filter(|meta| meta.is_file() && !crate::private_fs::is_link(meta))
+            .filter_map(|meta| file_mtime_ms(&meta))
+            .max()
+    }
 }
 
 #[derive(Clone, Default, Debug, Serialize, PartialEq, Eq)]
@@ -68,10 +77,17 @@ impl CleanupReport {
     }
 
     pub(crate) fn preview(entries: &[CacheEntry], cutoff: Option<i64>) -> Self {
+        Self::preview_filtered(entries, |entry| entry.matches(cutoff))
+    }
+
+    pub(crate) fn preview_filtered(
+        entries: &[CacheEntry],
+        mut should_remove: impl FnMut(&CacheEntry) -> bool,
+    ) -> Self {
         let mut report = Self::default();
         for entry in entries {
             report.unknown_date_count += u64::from(entry.date <= 0);
-            if entry.matches(cutoff) {
+            if should_remove(entry) {
                 report.count += 1;
                 report.bytes += entry.bytes;
             }
@@ -266,6 +282,15 @@ pub(crate) fn materialize_private_inline_image(
         );
         if meta.len() == bytes.len() as u64 {
             crate::private_fs::protect_file(&path)?;
+            let now = std::time::SystemTime::now();
+            let needs_touch = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_none_or(|age| age >= std::time::Duration::from_secs(60));
+            if needs_touch && let Ok(file) = fs::File::options().append(true).open(&path) {
+                let _ = file.set_modified(now);
+            }
             return Ok(path);
         }
     }
@@ -570,5 +595,25 @@ mod tests {
             .unwrap();
         assert_eq!(report.removed_count, 1);
         assert_eq!(fs::read(external).unwrap(), b"user archive");
+    }
+
+    #[test]
+    fn reused_inline_image_refreshes_stale_mtime_to_survive_sweep() {
+        let root = tempfile::tempdir().unwrap();
+        let img = materialize_private_inline_image(root.path(), "png", b"inline-bytes").unwrap();
+        let ten_days_ago =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 86_400);
+        fs::File::options()
+            .append(true)
+            .open(&img)
+            .unwrap()
+            .set_modified(ten_days_ago)
+            .unwrap();
+        // Viewing the mail again re-materializes the same image and refreshes mtime
+        materialize_private_inline_image(root.path(), "png", b"inline-bytes").unwrap();
+        let cutoff = chrono::Utc::now().timestamp_millis() - 7 * 86_400_000;
+        let report = cleanup_inline_images(root.path(), Some(cutoff));
+        assert_eq!(report.removed_count, 0);
+        assert!(img.exists());
     }
 }

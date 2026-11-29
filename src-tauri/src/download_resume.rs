@@ -180,17 +180,17 @@ impl Store {
 
     /// Retention cleanup is not message deletion: do not create permanent
     /// tombstones. BodyStore's generation gate rejects the previous writers.
-    pub fn cleanup_selected(
+    pub fn cleanup_filtered(
         &self,
         entries: &[crate::cache_cleanup::CacheEntry],
-        cutoff: Option<i64>,
+        should_remove: impl Fn(&crate::cache_cleanup::CacheEntry) -> bool,
     ) -> crate::cache_cleanup::CleanupReport {
         use crate::cache_cleanup::{self, CacheKind, CleanupReport};
         let mut state = self.0.lock().unwrap();
         let mut result = CleanupReport::default();
         for entry in entries
             .iter()
-            .filter(|entry| entry.kind == CacheKind::Pending && entry.matches(cutoff))
+            .filter(|entry| entry.kind == CacheKind::Pending && should_remove(entry))
         {
             for path in &entry.paths {
                 state.active.remove(path);

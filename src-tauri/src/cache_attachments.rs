@@ -251,6 +251,54 @@ pub(crate) fn remove(candidate: &Candidate) -> Result<()> {
     fs::remove_dir_all(&candidate.path).context("清理附件缓存失败")
 }
 
+/// 当 `BodyStore` 因容量淘汰或删除移除某封缓存邮件时，同步清理其名下独立的解压附件目录。
+pub(crate) fn remove_for_identities(
+    root: &Path,
+    storage: &str,
+    removed: &HashSet<(String, u32, u32)>,
+) {
+    if removed.is_empty() {
+        return;
+    }
+    let cache_root = root.join("attachment-cache");
+    let safe_root = fs::symlink_metadata(&cache_root)
+        .is_ok_and(|m| m.is_dir() && !crate::private_fs::is_link(&m));
+    if !safe_root {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&cache_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if tree_bytes(&path).is_none() {
+            continue;
+        }
+        let Some(owner) = owner(&path.join("owner.json")) else {
+            continue;
+        };
+        let Ok(identity) = serde_json::to_vec(&owner.source) else {
+            continue;
+        };
+        if path.file_name().and_then(|name| name.to_str())
+            != Some(crate::attachment_index::raw_hash(&identity).as_str())
+        {
+            continue;
+        }
+        if namespace(&owner.source.account_id, owner.source.receive_epoch) != storage {
+            continue;
+        }
+        let key = (
+            crate::body_store::folder_hash(&owner.source.folder),
+            owner.source.uid_validity,
+            owner.source.uid,
+        );
+        if removed.contains(&key) {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
