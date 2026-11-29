@@ -10,13 +10,19 @@
   const escapeHtml = (value) => String(value || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   const textHtml = (text) => escapeHtml(normalize(text)).replace(/\n/g, "<br>");
 
+  function normalizeUrl(value) {
+    const url = String(value || "").trim();
+    if (/^\/\/[^/\\?#\s\u0000-\u0020\u007f<>"']/.test(url)) return "https:" + url;
+    return url;
+  }
+
   function safeUrl(value, image) {
     const url = String(value || "").trim();
     // Reject controls instead of letting a browser normalize an obfuscated scheme.
     if (!url || /[\u0000-\u0020\u007f<>"'\\]/.test(url)) return false;
-    if (/^(?:https?:\/\/|\/\/)/i.test(url)) return true;
+    if (/^https?:\/\/[^/?#]+/i.test(url) || /^\/\/[^/?#]+/.test(url)) return true;
     if (image) {
-      return /^cid:[^<>"']+$/i.test(url) || /^data:image\/(?:png|jpe?g|gif|webp|bmp|x-icon|vnd\.microsoft\.icon|avif);base64,[a-z0-9+/=]+$/i.test(url);
+      return /^cid:[^<>"']+$/i.test(url) || /^data:image\/(?:png|jpe?g|gif|webp|bmp|x-bmp|x-ms-bmp|ico|x-icon|vnd\.microsoft\.icon|avif)(?:;[a-z0-9._=-]+)*;base64,[a-z0-9+/=]+$/i.test(url);
     }
     return /^(?:mailto:|tel:|#)/i.test(url);
   }
@@ -59,12 +65,22 @@
     return urls.every((match) => safeUrl(match[1] ?? match[2] ?? match[3], true));
   }
 
+  function normalizeCssProtocolRelativeUrls(value) {
+    return value.replace(
+      /\burl\s*\(\s*(?:"(\/\/[^/"'\\\s][^"\r\n]*)"|'(\/\/[^/'\\\s][^'\r\n]*)'|(\/\/[^/)'"\\\s][^)'"\s]*))\s*\)/gi,
+      (_, dq, sq, bare) => (dq ? `url("https:${dq}")` : sq ? `url('https:${sq}')` : `url(https:${bare})`)
+    );
+  }
+
   function sanitizeDeclarations(source) {
     return splitTopLevel(source, ";").filter((part) => {
       const colon = part.indexOf(":");
       if (colon < 1) return false;
       const property = decodeCss(part.slice(0, colon)).trim().toLowerCase();
       return /^-?[a-z][a-z-]*$/.test(property) && !/^(?:behavior|-moz-binding)$/.test(property) && safeCssValue(part.slice(colon + 1));
+    }).map((part) => {
+      const colon = part.indexOf(":");
+      return part.slice(0, colon + 1) + normalizeCssProtocolRelativeUrls(part.slice(colon + 1));
     }).join(";");
   }
 
@@ -187,7 +203,12 @@
           if (style) element.setAttribute("style", style); else element.removeAttribute("style");
         } else if (key === "src" || key === "background") {
           if ((key === "src" && element.localName !== "img") || !safeUrl(attr.value, true)) element.removeAttribute(attr.name);
-        } else if ((key === "href" || key === "cite") && !safeUrl(attr.value, false)) element.removeAttribute(attr.name);
+          else element.setAttribute(attr.name, normalizeUrl(attr.value));
+        } else if ((key === "href" || key === "cite") && !safeUrl(attr.value, false)) {
+          element.removeAttribute(attr.name);
+        } else if (key === "href" || key === "cite") {
+          element.setAttribute(attr.name, normalizeUrl(attr.value));
+        }
       }
       if (element.localName === "a" && element.hasAttribute("href")) {
         element.setAttribute("target", "_blank");
@@ -251,7 +272,7 @@
    */
   function composeBody(reply, quote, replyHtml) {
     const body = normalize(reply);
-    const font = "font:14px/1.6 -apple-system,Arial,sans-serif";
+    const font = "font:14px/1.6 -apple-system,'PingFang SC',Arial,sans-serif";
     const doc = (inner) => `<!doctype html><html><head><meta charset="utf-8"></head><body>${inner}</body></html>`;
     const typed = replyHtml != null ? replyHtml : textHtml(body);
     if (!quote) {
@@ -269,15 +290,14 @@
     return result;
   }
 
-  function previewDocument(quote, { allowRemoteImages = false, upgradeInsecureRequests = false } = {}) {
+  function previewDocument(quote, { allowRemoteImages = false } = {}) {
     const remote = allowRemoteImages ? " https: http:" : "";
-    const upgrade = allowRemoteImages && upgradeInsecureRequests ? "; upgrade-insecure-requests" : "";
-    const csp = `default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data: cid:${remote}; font-src data:; form-action 'none'; base-uri 'none'${upgrade}`;
+    const csp = `default-src 'none'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; font-src data:; img-src data: cid:${remote}`;
     // Keep table columns wide enough for whole words, just as in the reader.
-    return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><style>html,body{margin:0;padding:0;background:white;color:#1d1d1f}body{font:14px/1.6 -apple-system,Arial,sans-serif;overflow-wrap:break-word}img{max-width:100%}img:where([data-mailbeacon-loaded]){height:auto}pre{white-space:pre-wrap}</style></head><body>${quote.html}</body></html>`;
+    return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><style>html,body{margin:0;padding:0;background:#fafafc;color:#1d1d1f}body{font:14px/1.6 -apple-system,"PingFang SC","Hiragino Sans GB","Segoe UI","Microsoft YaHei",Arial,sans-serif;overflow-wrap:break-word}img{max-width:100%}img:where([data-mailbeacon-loaded]){height:auto}pre{white-space:pre-wrap}</style></head><body>${quote.html}</body></html>`;
   }
 
-  const api = { createQuote, composeBody, previewDocument, sanitizeHtml, sanitizeCss, safeUrl, cssCids, inertSource };
+  const api = { createQuote, composeBody, previewDocument, sanitizeHtml, sanitizeCss, safeUrl, normalizeUrl, cssCids, inertSource };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else {
     root.MailBeaconQuote = api;

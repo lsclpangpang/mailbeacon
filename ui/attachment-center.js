@@ -1,6 +1,9 @@
 (function(root){
   'use strict';
   const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const ICON_CLOSE='<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+  const ICON_REFRESH='<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>';
+  const ICON_PREVIEW='<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7.5"/><path d="m20.5 20.5-4-4"/></svg>';
   const attachmentIdentity=item=>item?JSON.stringify([item.source?.accountId,item.source?.receiveEpoch,item.source?.folder,item.source?.uidValidity,item.source?.uid,item.partId,item.rawHash,item.parserVersion]):null;
   const centerFocusTargets=new WeakMap();
   /** Every preview owns a cancellable identity, including requests still downloading. */
@@ -39,7 +42,7 @@
       const identity=attachmentIdentity(items[index]),action=restoreFocus?.dataset?.centerAction==='preview'?'preview':'select';
       resolveRestoreFocus=owner?()=>owner(identity,action):null;
       layer=document.createElement('div');layer.className='attachment-preview-layer';
-      layer.innerHTML='<section class="attachment-preview-sheet" role="dialog" aria-modal="true" aria-labelledby="attachment-preview-title"><header><strong id="attachment-preview-title"></strong><button type="button" data-preview-action="close" class="icon-btn" aria-label="关闭预览">×</button></header><div class="attachment-preview-content" role="status"></div><footer><button type="button" class="secondary" data-preview-action="previous">上一份</button><button type="button" class="secondary" data-preview-action="next">下一份</button><span class="spacer"></span><button type="button" class="secondary" data-preview-action="source">返回原邮件</button><button type="button" class="secondary" data-preview-action="save">下载</button><button type="button" class="secondary" data-preview-action="open">默认应用打开</button></footer></section>';
+      layer.innerHTML=`<section class="attachment-preview-sheet" role="dialog" aria-modal="true" aria-labelledby="attachment-preview-title"><header><strong id="attachment-preview-title"></strong><button type="button" data-preview-action="close" class="icon-btn" aria-label="关闭预览">${ICON_CLOSE}</button></header><div class="attachment-preview-content" role="status"></div><footer><button type="button" class="secondary" data-preview-action="previous">上一份</button><button type="button" class="secondary" data-preview-action="next">下一份</button><span class="spacer"></span><button type="button" class="secondary" data-preview-action="source">返回原邮件</button><button type="button" class="secondary" data-preview-action="save">下载</button><button type="button" class="secondary" data-preview-action="open">默认应用打开</button></footer></section>`;
       document.body.append(layer);
       layer.addEventListener('click',async event=>{
         const action=event.target.closest('[data-preview-action]')?.dataset.previewAction;if(!action)return;
@@ -67,7 +70,7 @@
       else if(state.status==='error')content.textContent=state.error;
       else if(state.result.kind==='externalPdf')content.innerHTML='<div class="attachment-preview-fallback"><span class="attachment-type" aria-hidden="true">PDF</span><h4>用默认应用查看 PDF</h4><p>此版本暂不支持内嵌 PDF 预览。点击下方按钮，使用电脑上的 PDF 阅读器打开。</p><button type="button" class="primary" data-preview-action="open">默认应用打开</button></div>';
       else if(state.result.kind==='nativePdf')content.textContent='已在系统快速预览中打开完整 PDF。关闭系统预览可返回这里。';
-      else if(/^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(state.result.dataUrl||'')){
+      else if(/^data:image\/(png|jpe?g|gif|webp|bmp|x-bmp|x-ms-bmp|ico|x-icon|vnd\.microsoft\.icon|avif);base64,[A-Za-z0-9+/=]+$/i.test(state.result.dataUrl||'')){
         const img=document.createElement('img');img.alt=state.item.filename;img.src=state.result.dataUrl;content.replaceChildren(img);
       }else content.textContent='此类型暂不支持快速预览，请下载或用默认应用打开。';
     }});
@@ -100,7 +103,7 @@
     const popOnly=(options.accounts||[]).length>0 && accounts.length===0;
     const scopeNote='范围为当前 IMAP 账户，不含草稿、垃圾邮件和已删除。';
     const identity=attachmentIdentity;
-    container.innerHTML=`<div class="list-head"><strong>附件</strong><button type="button" class="icon-btn" data-center-action="refresh" aria-label="刷新附件">↻</button><button type="button" class="link" data-center-action="collect">补充本地附件</button></div><div class="attachment-filters"><input type="search" data-center-filter="query" aria-label="附件名称" placeholder="搜索附件名称"><select data-center-filter="kind" aria-label="附件类型"><option value="all">所有类型</option><option value="pdf">PDF</option><option value="image">图片</option><option value="spreadsheet">表格</option><option value="other">其他</option></select><select data-center-filter="account" aria-label="附件账户"><option value="">全部当前账户</option>${accounts.map(a=>`<option value="${esc(a.id)}">${esc(a.email)}</option>`).join('')}</select><details><summary>更多条件</summary><input data-center-filter="sender" placeholder="发件人" aria-label="附件发件人"><label>从 <input type="date" data-center-filter="after"></label><label>至 <input type="date" data-center-filter="before"></label></details></div><p class="attachment-coverage" role="status">正在读取已发现的附件…</p><p class="attachment-center-error" role="alert" hidden></p><div class="attachment-items" tabindex="-1"></div><button class="list-more" data-center-action="more" hidden>加载更多附件</button>`;
+    container.innerHTML=`<div class="list-head"><h1>附件</h1><button type="button" class="icon-btn" data-center-action="refresh" aria-label="刷新附件">${ICON_REFRESH}</button><button type="button" class="link" data-center-action="collect">补充本地附件</button></div><div class="attachment-filters"><input type="search" data-center-filter="query" aria-label="附件名称" placeholder="搜索附件名称"><select data-center-filter="kind" aria-label="附件类型"><option value="all">所有类型</option><option value="pdf">PDF</option><option value="image">图片</option><option value="spreadsheet">表格</option><option value="other">其他</option></select><select data-center-filter="account" aria-label="附件账户"><option value="">全部当前账户</option>${accounts.map(a=>`<option value="${esc(a.id)}">${esc(a.email)}</option>`).join('')}</select><details><summary>更多条件</summary><input data-center-filter="sender" placeholder="发件人" aria-label="附件发件人"><label>从 <input type="date" data-center-filter="after"></label><label>至 <input type="date" data-center-filter="before"></label></details></div><p class="attachment-coverage" role="status">正在读取已发现的附件…</p><p class="attachment-center-error" role="alert" hidden></p><div class="attachment-items" tabindex="-1"></div><button class="list-more" data-center-action="more" hidden>加载更多附件</button>`;
     const query=()=>{const value=name=>container.querySelector(`[data-center-filter="${name}"]`).value;const before=value('before')?new Date(value('before')+'T00:00:00'):null;if(before)before.setDate(before.getDate()+1);return {targets:rootTargets.filter(t=>!value('account')||t.accountId===value('account')),query:value('query').trim(),kind:value('kind'),sender:value('sender').trim(),after:value('after')?new Date(value('after')+'T00:00:00').getTime():null,before:before?.getTime()??null,pageSize:100,cursor:null};};
     const error=value=>{const el=container.querySelector('.attachment-center-error');el.hidden=!value;el.textContent=String(value||'');};
     centerFocusTargets.set(container.querySelector('.attachment-items'),(key,action)=>{
@@ -108,7 +111,7 @@
       const index=rows.findIndex(item=>identity(item)===key);
       return index<0?container.querySelector('.attachment-items'):container.querySelector(`[data-center-index="${index}"] [data-center-action="${action}"]`);
     });
-    function paint(empty='当前条件下还没有发现附件。这里只显示已检查邮件中的附件，不代表邮箱没有附件。'){container.querySelector('.attachment-items').innerHTML=rows.length?rows.map((item,index)=>`<article class="attachment-item${selected===index?' selected':''}" data-center-index="${index}"><button type="button" class="attachment-file" data-center-action="select" title="Space 预览，双击默认应用打开"><span class="attachment-type">${esc((item.filename.split('.').pop()||'文件').slice(0,5).toUpperCase())}</span><span><strong>${esc(item.filename)}</strong><small>${esc(item.sender)} · ${esc(options.formatDate(item.messageDate))}</small><small>${esc(options.accountName(item.source.accountId))} · ${esc(options.formatSize(item.size))}</small></span></button><button class="icon-btn" type="button" data-center-action="preview" aria-label="预览 ${esc(item.filename)}">⌕</button></article>`).join(''):`<div class="empty">${esc(empty)}</div>`;}
+    function paint(empty='当前条件下还没有发现附件。这里只显示已检查邮件中的附件，不代表邮箱没有附件。'){container.querySelector('.attachment-items').innerHTML=rows.length?rows.map((item,index)=>`<article class="attachment-item${selected===index?' selected':''}" data-center-index="${index}"><button type="button" class="attachment-file" data-center-action="select" title="Space 预览，双击默认应用打开"><span class="attachment-type">${esc((item.filename.split('.').pop()||'文件').slice(0,5).toUpperCase())}</span><span><strong>${esc(item.filename)}</strong><small>${esc(item.sender)} · ${esc(options.formatDate(item.messageDate))}</small><small>${esc(options.accountName(item.source.accountId))} · ${esc(options.formatSize(item.size))}</small></span></button><button class="icon-btn" type="button" data-center-action="preview" aria-label="预览 ${esc(item.filename)}">${ICON_PREVIEW}</button></article>`).join(''):`<div class="empty">${esc(empty)}</div>`;}
     async function load(more=false){
       if(disposed || (more && (!cursor || loading || timer!==null)))return;
       clearTimeout(timer);timer=null;
@@ -152,8 +155,34 @@
       error('');paint('正在筛选已发现的附件…');
       container.querySelector('.attachment-coverage').textContent='正在读取当前筛选条件下的附件…';
     }
-    on('input',event=>{if(!event.target.matches('[data-center-filter]'))return;resetFilters();scheduleRefresh();});
-    on('change',event=>{if(!event.target.matches('[data-center-filter]'))return;resetFilters();void load();});
+    const filterName=el=>el?.dataset?.centerFilter||'';
+    const isTextFilter=el=>{const f=filterName(el);return f==='query'||f==='sender';};
+    const isDiscreteFilter=el=>{const f=filterName(el);return f==='kind'||f==='account'||f==='after'||f==='before'||el?.tagName==='SELECT'||el?.type==='date';};
+    const textSnapshot=()=>`${container.querySelector('[data-center-filter="query"]')?.value||''}\0${container.querySelector('[data-center-filter="sender"]')?.value||''}`;
+    let lastTextSnapshot=textSnapshot();
+    on('input',event=>{
+      if(!event.target?.matches?.('[data-center-filter]'))return;
+      if(isDiscreteFilter(event.target))return;
+      if(event.isComposing||event.keyCode===229)return;
+      if(isTextFilter(event.target)){
+        const snap=textSnapshot();
+        if(snap===lastTextSnapshot)return;
+        lastTextSnapshot=snap;
+      }
+      resetFilters();scheduleRefresh();
+    });
+    on('compositionend',event=>{
+      if(!event.target?.matches?.('[data-center-filter]')||!isTextFilter(event.target))return;
+      const snap=textSnapshot();
+      if(snap===lastTextSnapshot)return;
+      lastTextSnapshot=snap;
+      resetFilters();scheduleRefresh();
+    });
+    on('change',event=>{
+      if(!event.target?.matches?.('[data-center-filter]'))return;
+      if(isTextFilter(event.target))return;
+      resetFilters();void load();
+    });
     on('click',event=>{
       const button=event.target.closest('[data-center-action]');if(!button)return;
       const action=button.dataset.centerAction,index=Number(button.closest('[data-center-index]')?.dataset.centerIndex);
@@ -165,7 +194,11 @@
       if(action==='refresh'){options.resetCollection?.();void load();return;}
       if(action==='more'){if(!loading)void load(true);return;}
       if(!rows[index])return;
-      if(action==='select'){selected=index;for(const el of container.querySelectorAll('[data-center-index]'))el.classList.toggle('selected',Number(el.dataset.centerIndex)===index);}
+      if(action==='select'){
+        selected=index;
+        for(const el of container.querySelectorAll('[data-center-index]'))el.classList.toggle('selected',Number(el.dataset.centerIndex)===index);
+        try{Promise.resolve(options.onSelectRow?.(rows[index])).catch(e=>options.onError?.(e));}catch(e){options.onError?.(e);}
+      }
       if(action==='preview')showPreview(rows,index,options,button);
     });
     on('dblclick',event=>{const index=Number(event.target.closest('[data-center-index]')?.dataset.centerIndex);if(rows[index])void options.onFileAction('open',rows[index]).catch(error);});
