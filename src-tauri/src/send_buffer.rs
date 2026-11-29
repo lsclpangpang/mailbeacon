@@ -31,6 +31,7 @@ pub struct Claimed {
 pub(super) fn init(conn: &Connection) -> Result<()> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS mail_productivity_migrations(name TEXT PRIMARY KEY, version INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS send_buffer(send_id TEXT PRIMARY KEY REFERENCES send_records(id),account_id TEXT NOT NULL,request_id TEXT NOT NULL,metadata TEXT NOT NULL,UNIQUE(account_id,request_id));
+    CREATE INDEX IF NOT EXISTS send_buffer_session ON send_buffer(json_extract(metadata,'$.composeSessionId'));
     INSERT OR IGNORE INTO mail_productivity_migrations VALUES('send_buffer',1);")?;
     Ok(())
 }
@@ -150,6 +151,10 @@ impl Store {
             version: 1,
             accepted_at: None,
             deadline: Some(meta.deadline),
+            copy_attempts: 0,
+            next_copy_at: 0,
+            draft_refs: Vec::new(),
+            drafts_cleaned: true,
         };
         tx.execute("INSERT INTO send_records(id,account_id,created_at,previous_id,record) VALUES(?1,?2,?3,NULL,?4)",params![record.id,record.account_id,record.created_at,serde_json::to_string(&record)?])?;
         let m = Metadata {
@@ -253,18 +258,59 @@ impl Store {
         Ok(Some(Claimed { record: r, raw }))
     }
     pub fn pending_buffers(&self) -> Result<Vec<Record>> {
-        Ok(self
-            .list(None)?
-            .into_iter()
-            .filter(|r| r.status == Status::Buffered)
-            .collect())
+        let c = self.conn.lock().map_err(|_| anyhow!("发送记录锁不可用"))?;
+        let mut q = c.prepare(
+            "SELECT record FROM send_records
+             WHERE json_extract(record,'$.status')='buffered'
+             ORDER BY COALESCE(json_extract(record,'$.deadline'), 0) ASC, created_at ASC, id ASC",
+        )?;
+        q.query_map([], |row| row.get::<_, String>(0))?
+            .map(|row| Ok(serde_json::from_str(&row?)?))
+            .collect()
+    }
+    pub fn reconcile_buffer_candidates(&self) -> Result<Vec<Record>> {
+        let c = self.conn.lock().map_err(|_| anyhow!("发送记录锁不可用"))?;
+        let mut q = c.prepare(
+            "SELECT r.record FROM send_records r
+             LEFT JOIN send_buffer b ON b.send_id = r.id
+             WHERE json_extract(r.record,'$.status') IN ('buffered','paused')
+                OR (json_extract(r.record,'$.status')='cancelled'
+                    AND COALESCE(json_extract(b.metadata,'$.restoreRequested'), 0) = 1)
+             ORDER BY r.created_at ASC, r.id ASC",
+        )?;
+        q.query_map([], |row| row.get::<_, String>(0))?
+            .map(|row| Ok(serde_json::from_str(&row?)?))
+            .collect()
+    }
+    pub fn clear_restore_requested(&self, id: &str) -> Result<()> {
+        let mut conn = self.conn.lock().map_err(|_| anyhow!("发送记录锁不可用"))?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(mut m) = metadata(&tx, id)? {
+            if m.restore_requested {
+                m.restore_requested = false;
+                tx.execute(
+                    "UPDATE send_buffer SET metadata=?2 WHERE send_id=?1",
+                    params![id, serde_json::to_string(&m)?],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
     /// Account removal must never turn unsubmitted raw into a future submission.
     pub fn cancel_account_buffers(&self, account: &str) -> Result<()> {
-        for r in self.list(Some(account))? {
-            if matches!(r.status, Status::Buffered | Status::Paused) {
-                self.cancel_buffered(&r.id)?;
-            }
+        let candidates: Vec<Record> = {
+            let c = self.conn.lock().map_err(|_| anyhow!("发送记录锁不可用"))?;
+            let mut q = c.prepare(
+                "SELECT record FROM send_records
+                 WHERE account_id=?1 AND json_extract(record,'$.status') IN ('buffered','paused')",
+            )?;
+            q.query_map([account], |row| row.get::<_, String>(0))?
+                .map(|row| Ok(serde_json::from_str(&row?)?))
+                .collect::<Result<Vec<_>>>()?
+        };
+        for r in candidates {
+            self.cancel_buffered(&r.id)?;
         }
         Ok(())
     }
@@ -368,6 +414,10 @@ impl Store {
             version: 1,
             accepted_at: None,
             deadline: None,
+            copy_attempts: 0,
+            next_copy_at: 0,
+            draft_refs: parent.draft_refs,
+            drafts_cleaned: parent.drafts_cleaned,
         };
         tx.execute("INSERT INTO send_records(id,account_id,created_at,previous_id,record) VALUES(?1,?2,?3,?4,?5)",params![record.id,record.account_id,record.created_at,record.previous_id,serde_json::to_string(&record)?])?;
         if let Some(m) = inherited {

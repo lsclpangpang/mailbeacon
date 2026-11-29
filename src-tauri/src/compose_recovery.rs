@@ -20,10 +20,55 @@ pub struct Summary {
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
-struct ManagedAttachment {
-    name: String,
-    content_type: String,
-    data: String,
+pub struct ManagedAttachment {
+    pub name: String,
+    pub content_type: String,
+    /// 旧版快照内嵌的 Base64 数据；新版置空并走独立二进制 sidecar，读取时保持 100% 向后兼容。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_hash: Option<String>,
+    #[serde(default)]
+    pub size: usize,
+}
+
+pub enum PreparedAttachment {
+    CachedBlob {
+        name: String,
+        content_type: String,
+        size: usize,
+        blob_hash: String,
+    },
+    Loaded {
+        name: String,
+        content_type: String,
+        blob_hash: String,
+        data: std::sync::Arc<Vec<u8>>,
+    },
+}
+
+impl PreparedAttachment {
+    fn size(&self) -> usize {
+        match self {
+            Self::CachedBlob { size, .. } => *size,
+            Self::Loaded { data, .. } => data.len(),
+        }
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn valid_blob_hash(hash: &str) -> Result<()> {
+    if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        bail!("恢复草稿附件校验标识无效");
+    }
+    Ok(())
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
@@ -48,16 +93,96 @@ impl Snapshot {
     }
 }
 
-/// One lock covers revision checks and atomic file replacement.
+type MsgAttKey = (String, u64, String, u32, Option<u32>, usize);
+type MsgAttDesc = (String, String, usize, String);
+
+/// One lock covers revision checks, sidecar blob persistence, and atomic file replacement.
 pub struct ComposeRecovery {
     dir: PathBuf,
     lock: Mutex<()>,
+    msg_att_cache: Mutex<std::collections::HashMap<MsgAttKey, MsgAttDesc>>,
 }
 impl ComposeRecovery {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             dir,
             lock: Mutex::new(()),
+            msg_att_cache: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+    fn blobs_dir(&self) -> PathBuf {
+        self.dir.join("blobs")
+    }
+    fn blob_path(&self, hash: &str) -> Result<PathBuf> {
+        valid_blob_hash(hash)?;
+        Ok(self.blobs_dir().join(format!("{hash}.bin")))
+    }
+    pub fn has_valid_blob(&self, hash: &str, expected_size: usize) -> bool {
+        let Ok(path) = self.blob_path(hash) else {
+            return false;
+        };
+        std::fs::metadata(path)
+            .is_ok_and(|m| m.is_file() && m.len() == expected_size as u64)
+    }
+    fn persist_blob_unlocked(&self, hash: &str, bytes: &[u8]) -> Result<()> {
+        let path = self.blob_path(hash)?;
+        if std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64) {
+            return Ok(());
+        }
+        let blobs = self.blobs_dir();
+        crate::private_fs::create_private_dir(&blobs)?;
+        crate::durable_fs::atomic_write(&path, bytes)
+    }
+    pub fn attachment_bytes(&self, att: &ManagedAttachment) -> Result<Vec<u8>> {
+        if let Some(ref hash) = att.blob_hash {
+            let path = self.blob_path(hash)?;
+            let raw = std::fs::read(&path).context("恢复草稿附件数据缺失")?;
+            if sha256_hex(&raw) != *hash {
+                bail!("恢复草稿附件校验失败");
+            }
+            return Ok(raw);
+        }
+        base64::engine::general_purpose::STANDARD
+            .decode(&att.data)
+            .context("恢复草稿旧版内嵌附件解码失败")
+    }
+    fn gc_unreferenced_blobs_unlocked(&self) {
+        let Ok(blob_entries) = std::fs::read_dir(self.blobs_dir()) else {
+            return;
+        };
+        let mut referenced = std::collections::HashSet::new();
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".json")) else {
+                    continue;
+                };
+                match self.read(id) {
+                    Ok(Some(record)) if !record.deleted => {
+                        for att in record.attachments {
+                            if let Some(h) = att.blob_hash {
+                                referenced.insert(h);
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    // 存在暂时不可读/损坏快照时保守中止 GC，绝不误删潜在引用。
+                    Err(_) => return,
+                }
+            }
+        }
+        for entry in blob_entries.flatten() {
+            let path = entry.path();
+            let Some(stem) = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_suffix(".bin"))
+            else {
+                continue;
+            };
+            if !referenced.contains(stem) {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
     fn path(&self, session_id: &str) -> Result<PathBuf> {
@@ -97,7 +222,8 @@ impl ComposeRecovery {
         }
         crate::durable_fs::atomic_write(&path, &encoded)
     }
-    /// Commit an entire revision. Older callbacks and ended sessions cannot overwrite it.
+    /// Commit an entire revision using binary sidecars so 350ms text edits write <10KB JSON.
+    #[allow(dead_code)]
     pub fn save(
         &self,
         session_id: &str,
@@ -106,27 +232,75 @@ impl ComposeRecovery {
         editor: Value,
         attachments: Vec<OutgoingAttachment>,
     ) -> Result<Summary> {
+        let prepared = attachments
+            .into_iter()
+            .map(|a| {
+                let blob_hash = sha256_hex(&a.data);
+                PreparedAttachment::Loaded {
+                    name: a.name,
+                    content_type: a.content_type,
+                    blob_hash,
+                    data: std::sync::Arc::new(a.data),
+                }
+            })
+            .collect();
+        match self.save_prepared(session_id, revision, draft, editor, prepared)? {
+            Some(summary) => Ok(summary),
+            None => bail!("恢复草稿附件状态需要刷新"),
+        }
+    }
+    /// Returns `Ok(None)` only when a `CachedBlob` was concurrently GC'd so caller reloads once.
+    pub fn save_prepared(
+        &self,
+        session_id: &str,
+        revision: u64,
+        draft: Value,
+        editor: Value,
+        attachments: Vec<PreparedAttachment>,
+    ) -> Result<Option<Summary>> {
         self.path(session_id)?;
         crate::drafts::safe_account(draft["accountId"].as_str().unwrap_or_default())?;
-        if attachments.iter().map(|a| a.data.len()).sum::<usize>()
+        if attachments.iter().map(PreparedAttachment::size).sum::<usize>()
             > crate::smtp::MAX_ATTACHMENT_BYTES
         {
             bail!("附件总大小超过上限");
         }
+        let managed: Vec<ManagedAttachment> = attachments
+            .iter()
+            .map(|a| match a {
+                PreparedAttachment::CachedBlob {
+                    name,
+                    content_type,
+                    size,
+                    blob_hash,
+                } => ManagedAttachment {
+                    name: name.clone(),
+                    content_type: content_type.clone(),
+                    data: String::new(),
+                    blob_hash: Some(blob_hash.clone()),
+                    size: *size,
+                },
+                PreparedAttachment::Loaded {
+                    name,
+                    content_type,
+                    blob_hash,
+                    data,
+                } => ManagedAttachment {
+                    name: name.clone(),
+                    content_type: content_type.clone(),
+                    data: String::new(),
+                    blob_hash: Some(blob_hash.clone()),
+                    size: data.len(),
+                },
+            })
+            .collect();
         let record = Snapshot {
             session_id: session_id.into(),
             revision,
             draft,
             editor,
             deleted: false,
-            attachments: attachments
-                .into_iter()
-                .map(|a| ManagedAttachment {
-                    name: a.name,
-                    content_type: a.content_type,
-                    data: base64::engine::general_purpose::STANDARD.encode(a.data),
-                })
-                .collect(),
+            attachments: managed,
         };
         let _lock = self.lock.lock().unwrap();
         if let Some(previous) = self.read(session_id)? {
@@ -137,14 +311,30 @@ impl ComposeRecovery {
                 bail!("草稿保存版本已过期");
             }
             if previous.revision == revision {
-                if previous == record {
-                    return Ok(previous.summary());
+                if snapshots_equivalent(&previous, &record) {
+                    return Ok(Some(previous.summary()));
                 }
                 bail!("相同草稿版本包含不同内容");
             }
         }
+        for att in &attachments {
+            match att {
+                PreparedAttachment::CachedBlob {
+                    size, blob_hash, ..
+                } => {
+                    if !self.has_valid_blob(blob_hash, *size) {
+                        return Ok(None);
+                    }
+                }
+                PreparedAttachment::Loaded {
+                    blob_hash, data, ..
+                } => {
+                    self.persist_blob_unlocked(blob_hash, data)?;
+                }
+            }
+        }
         self.write(&record)?;
-        Ok(record.summary())
+        Ok(Some(record.summary()))
     }
     /// List only live records. Corruption is surfaced rather than silently losing drafts.
     pub fn list(&self) -> Result<Vec<Summary>> {
@@ -221,7 +411,9 @@ impl ComposeRecovery {
             editor: Value::Null,
             attachments: vec![],
             deleted: true,
-        })
+        })?;
+        self.gc_unreferenced_blobs_unlocked();
+        Ok(())
     }
     pub fn remove_account(&self, account_id: &str) -> Result<()> {
         for record in self
@@ -302,6 +494,185 @@ fn preserve_quote_images(draft: &mut Value, editor: &mut Value, raw: &[u8]) -> R
     Ok(())
 }
 
+fn snapshots_equivalent(a: &Snapshot, b: &Snapshot) -> bool {
+    if a.session_id != b.session_id
+        || a.revision != b.revision
+        || a.deleted != b.deleted
+        || a.draft != b.draft
+        || a.editor != b.editor
+        || a.attachments.len() != b.attachments.len()
+    {
+        return false;
+    }
+    a.attachments.iter().zip(&b.attachments).all(|(la, lb)| {
+        if la.name != lb.name || la.content_type != lb.content_type {
+            return false;
+        }
+        match (&la.blob_hash, &lb.blob_hash) {
+            (Some(ha), Some(hb)) => ha == hb && la.size == lb.size,
+            (None, Some(hb)) => base64::engine::general_purpose::STANDARD
+                .decode(&la.data)
+                .is_ok_and(|bytes| bytes.len() == lb.size && sha256_hex(&bytes) == *hb),
+            (Some(ha), None) => base64::engine::general_purpose::STANDARD
+                .decode(&lb.data)
+                .is_ok_and(|bytes| bytes.len() == la.size && sha256_hex(&bytes) == *ha),
+            (None, None) => la.data == lb.data,
+        }
+    })
+}
+
+async fn prepare_recovery_attachments(
+    state: &crate::AppState,
+    refs: &[crate::smtp::AttachmentRef],
+    allow_cached_blobs: bool,
+) -> Result<Vec<PreparedAttachment>> {
+    let mut out = Vec::with_capacity(refs.len());
+    let mut sources: std::collections::HashMap<
+        (String, u64, String, u32, Option<u32>),
+        std::sync::Arc<Vec<u8>>,
+    > = std::collections::HashMap::new();
+    let mut total = 0usize;
+    for r in refs {
+        let item = match r {
+            crate::smtp::AttachmentRef::File { token } => {
+                if allow_cached_blobs {
+                    if let Some((name, content_type, size, blob_hash)) =
+                        state.attachments.cached_descriptor(token)?
+                    {
+                        if state.compose_recovery.has_valid_blob(&blob_hash, size) {
+                            total += size;
+                            if total > crate::smtp::MAX_ATTACHMENT_BYTES {
+                                bail!(
+                                    "附件总大小超过 {} MB 上限",
+                                    crate::smtp::MAX_ATTACHMENT_BYTES / 1024 / 1024
+                                );
+                            }
+                            out.push(PreparedAttachment::CachedBlob {
+                                name,
+                                content_type,
+                                size,
+                                blob_hash,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                let (shared, blob_hash) = state.attachments.read_shared_with_hash(token)?;
+                PreparedAttachment::Loaded {
+                    name: shared.name,
+                    content_type: shared.content_type,
+                    blob_hash,
+                    data: shared.data,
+                }
+            }
+            crate::smtp::AttachmentRef::Message {
+                account_id,
+                folder,
+                uid,
+                uid_validity,
+                receive_epoch,
+                index,
+            } => {
+                state.account(account_id)?;
+                let needs_validity =
+                    folder != crate::drafts::LOCAL_DRAFTS && !state.is_pop3(account_id)?;
+                if needs_validity && uid_validity.is_none_or(|v| v == 0) {
+                    bail!("无法确认附件所在邮件的身份，请重新打开原邮件");
+                }
+                let cache_key = (
+                    account_id.clone(),
+                    *receive_epoch,
+                    folder.clone(),
+                    *uid,
+                    *uid_validity,
+                    *index,
+                );
+                let immutable_source = folder != crate::drafts::LOCAL_DRAFTS;
+                if allow_cached_blobs && immutable_source {
+                    let cached = state
+                        .compose_recovery
+                        .msg_att_cache
+                        .lock()
+                        .unwrap()
+                        .get(&cache_key)
+                        .cloned();
+                    if let Some((name, content_type, size, blob_hash)) = cached {
+                        if state.compose_recovery.has_valid_blob(&blob_hash, size) {
+                            total += size;
+                            if total > crate::smtp::MAX_ATTACHMENT_BYTES {
+                                bail!(
+                                    "附件总大小超过 {} MB 上限",
+                                    crate::smtp::MAX_ATTACHMENT_BYTES / 1024 / 1024
+                                );
+                            }
+                            out.push(PreparedAttachment::CachedBlob {
+                                name,
+                                content_type,
+                                size,
+                                blob_hash,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                let msg_key = (
+                    account_id.clone(),
+                    *receive_epoch,
+                    folder.clone(),
+                    *uid,
+                    *uid_validity,
+                );
+                let raw = match sources.get(&msg_key) {
+                    Some(raw) => raw.clone(),
+                    None => {
+                        let raw = crate::raw_at_context(
+                            state,
+                            account_id,
+                            folder,
+                            *uid,
+                            *uid_validity,
+                            Some(*receive_epoch),
+                            false,
+                        )
+                        .await?;
+                        sources.insert(msg_key, raw.clone());
+                        raw
+                    }
+                };
+                let part = crate::imap::attachment_part(&raw, *index)?;
+                let blob_hash = sha256_hex(&part.data);
+                let size = part.data.len();
+                if immutable_source {
+                    state.compose_recovery.msg_att_cache.lock().unwrap().insert(
+                        cache_key,
+                        (
+                            part.name.clone(),
+                            part.content_type.clone(),
+                            size,
+                            blob_hash.clone(),
+                        ),
+                    );
+                }
+                PreparedAttachment::Loaded {
+                    name: part.name,
+                    content_type: part.content_type,
+                    blob_hash,
+                    data: std::sync::Arc::new(part.data),
+                }
+            }
+        };
+        total += item.size();
+        if total > crate::smtp::MAX_ATTACHMENT_BYTES {
+            bail!(
+                "附件总大小超过 {} MB 上限",
+                crate::smtp::MAX_ATTACHMENT_BYTES / 1024 / 1024
+            );
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
 #[tauri::command]
 pub async fn compose_recovery_save(
     state: tauri::State<'_, crate::AppState>,
@@ -313,22 +684,40 @@ pub async fn compose_recovery_save(
     state
         .configured_account(&draft.account_id)
         .map_err(crate::err)?;
-    let attachments = crate::resolve_attachments(&state, &draft.attachments)
-        .await
-        .map_err(crate::err)?;
     if let Some(raw) = crate::quote_raw(&state, &draft).await? {
         preserve_quote_images(&mut input.draft, &mut input.editor, &raw).map_err(crate::err)?;
     }
+    let attachments = prepare_recovery_attachments(&state, &draft.attachments, true)
+        .await
+        .map_err(crate::err)?;
+    if let Some(summary) = state
+        .compose_recovery
+        .save_prepared(
+            &input.session_id,
+            input.revision,
+            input.draft.clone(),
+            input.editor.clone(),
+            attachments,
+        )
+        .map_err(crate::err)?
+    {
+        return Ok(summary);
+    }
+    // 罕见并发 GC 竞争下退回全量读取重试一次。
+    let reloaded = prepare_recovery_attachments(&state, &draft.attachments, false)
+        .await
+        .map_err(crate::err)?;
     state
         .compose_recovery
-        .save(
+        .save_prepared(
             &input.session_id,
             input.revision,
             input.draft,
             input.editor,
-            attachments,
+            reloaded,
         )
-        .map_err(crate::err)
+        .map_err(crate::err)?
+        .ok_or_else(|| "恢复草稿保存未完成，请重试".to_string())
 }
 
 #[tauri::command]
@@ -359,12 +748,13 @@ pub fn compose_recovery_restore(
         .attachments
         .iter()
         .map(|a| {
-            base64::engine::general_purpose::STANDARD
-                .decode(&a.data)
+            state
+                .compose_recovery
+                .attachment_bytes(a)
                 .map(|data| (a, data))
         })
-        .collect::<std::result::Result<_, _>>()
-        .map_err(|e| crate::err(e.into()))?;
+        .collect::<Result<_>>()
+        .map_err(crate::err)?;
     let picked: Vec<_> = decoded
         .into_iter()
         .map(|(a, data)| {
@@ -416,13 +806,88 @@ mod tests {
         let record = reopened.restore("session-1").unwrap();
         assert_eq!(record.draft["bcc"], "hidden@example.com");
         assert_eq!(record.draft["requestReceipt"], true);
+        assert!(record.attachments[0].data.is_empty());
+        assert!(record.attachments[0].blob_hash.is_some());
         assert_eq!(
-            base64::engine::general_purpose::STANDARD
-                .decode(&record.attachments[0].data)
-                .unwrap(),
+            reopened.attachment_bytes(&record.attachments[0]).unwrap(),
             b"attachment"
         );
         assert_eq!(record.editor["followupSeconds"], 86400);
+    }
+    #[test]
+    fn sidecar_blobs_keep_session_json_tiny_support_legacy_base64_and_gc_on_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ComposeRecovery::new(dir.path().to_owned());
+        let big_payload = vec![0x5au8; 2 * 1024 * 1024];
+        store
+            .save(
+                "big-session",
+                1,
+                json!({"accountId":"a", "subject":"大附件编辑"}),
+                json!({"html":"<p>第一句</p>"}),
+                vec![OutgoingAttachment {
+                    name: "archive.bin".into(),
+                    content_type: "application/octet-stream".into(),
+                    data: big_payload.clone(),
+                }],
+            )
+            .unwrap();
+        let json_bytes = std::fs::metadata(dir.path().join("big-session.json"))
+            .unwrap()
+            .len();
+        assert!(
+            json_bytes < 10_000,
+            "session metadata JSON must stay <10KB even with multi-MB attachment, got {json_bytes}"
+        );
+        let snap = store.restore("big-session").unwrap();
+        let blob_hash = snap.attachments[0].blob_hash.clone().unwrap();
+        assert!(store.has_valid_blob(&blob_hash, big_payload.len()));
+        // Incremental edit reuses CachedBlob without re-reading raw payload
+        let updated = store
+            .save_prepared(
+                "big-session",
+                2,
+                json!({"accountId":"a", "subject":"大附件编辑"}),
+                json!({"html":"<p>第二句</p>"}),
+                vec![PreparedAttachment::CachedBlob {
+                    name: "archive.bin".into(),
+                    content_type: "application/octet-stream".into(),
+                    size: big_payload.len(),
+                    blob_hash: blob_hash.clone(),
+                }],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.revision, 2);
+        assert_eq!(
+            store
+                .attachment_bytes(&store.restore("big-session").unwrap().attachments[0])
+                .unwrap(),
+            big_payload
+        );
+        // Legacy inline base64 snapshot (without blobHash) remains 100% readable
+        let legacy_json = serde_json::to_vec(&json!({
+            "sessionId": "legacy-session",
+            "revision": 1,
+            "draft": {"accountId": "a", "subject": "旧版"},
+            "editor": {"html": "old"},
+            "attachments": [{
+                "name": "legacy.txt",
+                "contentType": "text/plain",
+                "data": base64::engine::general_purpose::STANDARD.encode(b"legacy-bytes")
+            }],
+            "deleted": false
+        }))
+        .unwrap();
+        std::fs::write(dir.path().join("legacy-session.json"), legacy_json).unwrap();
+        let legacy = store.restore("legacy-session").unwrap();
+        assert_eq!(
+            store.attachment_bytes(&legacy.attachments[0]).unwrap(),
+            b"legacy-bytes"
+        );
+        // Removing big-session cleans up its unreferenced sidecar blob
+        store.remove("big-session", 3).unwrap();
+        assert!(!store.has_valid_blob(&blob_hash, big_payload.len()));
     }
     #[test]
     fn stale_revisions_and_late_writes_after_discard_are_rejected() {
