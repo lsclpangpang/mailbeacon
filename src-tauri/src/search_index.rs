@@ -1952,6 +1952,7 @@ mod tests {
             imap_port: 993,
             smtp_host: String::new(),
             smtp_port: 465,
+            proxy: Default::default(),
         };
         let dir = tempfile::tempdir().unwrap();
         let index = SearchIndex::open(&dir.path().join("index.db")).unwrap();

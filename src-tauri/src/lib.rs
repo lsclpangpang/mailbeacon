@@ -49,6 +49,7 @@ mod pop3;
 mod prefs;
 mod private_fs;
 mod productivity_commands;
+mod proxy;
 mod remote_image;
 mod rules;
 mod saved_views;
@@ -291,7 +292,7 @@ pub struct AppState {
     operations: std::result::Result<operations::Journal, String>,
     store: Mutex<Store>,
     credentials: std::result::Result<credentials::Store, String>,
-    passwords: Mutex<HashMap<String, String>>,
+    secrets: Mutex<HashMap<String, credentials::AccountSecrets>>,
     account_gates: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
     watchers: Mutex<HashMap<String, JoinHandle<()>>>,
     download_workers: Mutex<HashMap<String, JoinHandle<()>>>,
@@ -758,7 +759,7 @@ impl AppState {
         {
             return;
         }
-        let (acct, pass) = match self.account(account_id) {
+        let (acct, secrets) = match self.account(account_id) {
             Ok(pair) => pair,
             Err(_) => {
                 self.list_index_jobs.lock().unwrap().remove(&key);
@@ -780,8 +781,10 @@ impl AppState {
         let (app, account_id, folder) = (app.clone(), account_id.to_string(), folder.to_string());
         tauri::async_runtime::spawn(async move {
             let connect = move || {
-                let (acct, pass) = (acct.clone(), pass.clone());
-                async move { imap::login(&acct, &pass).await }
+                let (acct, secrets) = (acct.clone(), secrets.clone());
+                async move {
+                    imap::login_with_proxy(&acct, &secrets.password, secrets.proxy_password()).await
+                }
             };
             let result =
                 search_index::index_headers_resilient(connect, &index, &storage, &folder).await;
@@ -1006,7 +1009,7 @@ impl AppState {
             }
         };
         let app = app.clone();
-        let pass = self.passwords.lock().unwrap().get(&id).cloned();
+        let secrets = self.secrets.lock().unwrap().get(&id).cloned();
         let task = {
             let (store, id) = (store.clone(), id.clone());
             async move {
@@ -1019,7 +1022,7 @@ impl AppState {
                     return;
                 }
                 // 本地凭据读取或旧版迁移失败时，不能连接服务器
-                let Some(pass) = pass else {
+                let Some(secrets) = secrets else {
                     publish(
                         cache_warm::Progress {
                             state: "error".into(),
@@ -1067,7 +1070,12 @@ impl AppState {
                 let mut reached = 0;
                 loop {
                     let result = async {
-                        let mut session = imap::login(&acct, &pass).await?;
+                        let mut session = imap::login_with_proxy(
+                            &acct,
+                            &secrets.password,
+                            secrets.proxy_password(),
+                        )
+                        .await?;
                         let done = cache_warm::warm_folder(
                             &mut session,
                             store.clone(),
@@ -1143,7 +1151,7 @@ impl AppState {
         folder: &str,
     ) -> Result<search_index::Progress> {
         let index = self.search_index()?.clone();
-        let (acct, pass) = self.account(account_id)?;
+        let (acct, secrets) = self.account(account_id)?;
         let storage = self.receive_namespace(account_id)?;
         let epoch = self.configured_account(account_id)?.receive_epoch;
         let key = format!("{storage}|{folder}");
@@ -1247,8 +1255,10 @@ impl AppState {
             };
             // 邮件多、服务器慢时会超时：自动缩小批次、重新登录接着建，不用等下次搜索
             let connect = move || {
-                let (acct, pass) = (acct.clone(), pass.clone());
-                async move { imap::login(&acct, &pass).await }
+                let (acct, secrets) = (acct.clone(), secrets.clone());
+                async move {
+                    imap::login_with_proxy(&acct, &secrets.password, secrets.proxy_password()).await
+                }
             };
             let outcome =
                 search_index::index_folder_resilient(connect, &index, &storage, &folder, report)
@@ -1398,8 +1408,15 @@ impl AppState {
     }
 
     async fn pop3_session(&self, id: &str) -> Result<pop3::Session> {
-        let (account, password) = self.account(id)?;
-        pop3::Session::open(self.pop3_mailbox(id), &account, &password, false).await
+        let (account, secrets) = self.account(id)?;
+        pop3::Session::open_with_proxy(
+            self.pop3_mailbox(id),
+            &account,
+            &secrets.password,
+            secrets.proxy_password(),
+            false,
+        )
+        .await
     }
 
     fn download_gate(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1418,23 +1435,23 @@ impl AppState {
         }
     }
 
-    fn account(&self, id: &str) -> Result<(Account, String)> {
+    fn account(&self, id: &str) -> Result<(Account, credentials::AccountSecrets)> {
         // Keep configuration stable until its credential is copied. Repair removes
-        // the old in-memory password before publishing a new configuration.
+        // the old in-memory secrets before publishing a new configuration.
         let store = self.store.lock().unwrap();
         let acct = store
             .get(id)
             .cloned()
             .ok_or_else(|| anyhow!("账号不存在"))?;
-        let pass = self
-            .passwords
+        let secrets = self
+            .secrets
             .lock()
             .unwrap()
             .get(id)
             .cloned()
             .ok_or_else(|| anyhow!("没有可用的授权码，请到设置查看该邮箱的错误详情"))?;
         drop(store);
-        Ok((acct, pass))
+        Ok((acct, secrets))
     }
 
     /// 在该账号的命令连接上执行一组操作；出错就丢弃连接，下次重新登录。
@@ -1442,8 +1459,8 @@ impl AppState {
     where
         F: for<'c> FnOnce(&'c mut Cmd, &'c Account) -> BoxFuture<'c, Result<T>>,
     {
-        let (acct, pass) = self.account(id)?;
-        let connect = || imap::login(&acct, &pass);
+        let (acct, secrets) = self.account(id)?;
+        let connect = || imap::login_with_proxy(&acct, &secrets.password, secrets.proxy_password());
         let result =
             sync::connection_scope(&acct, self.lanes.with_cmd(id, &acct, connect, f)).await;
         anyhow::ensure!(
@@ -1458,8 +1475,8 @@ impl AppState {
     where
         F: for<'c> FnOnce(&'c mut Cmd, &'c Account) -> BoxFuture<'c, Result<T>>,
     {
-        let (acct, pass) = self.account(id)?;
-        let connect = || imap::login(&acct, &pass);
+        let (acct, secrets) = self.account(id)?;
+        let connect = || imap::login_with_proxy(&acct, &secrets.password, secrets.proxy_password());
         let result = sync::connection_scope(
             &acct,
             self.lanes.with_reader(id, &acct, connect, |c, acct| {
@@ -1583,14 +1600,23 @@ impl AppState {
         }
     }
 
-    fn start_watcher(&self, app: &AppHandle, acct: Account, pass: String) {
+    fn start_watcher(
+        &self,
+        app: &AppHandle,
+        acct: Account,
+        secrets: credentials::AccountSecrets,
+    ) {
         let id = acct.id.clone();
         self.cache_arrivals.start(app, &id);
         self.start_downloader(app, id.clone());
         let checks = self.checks.register(&id);
         let (app, wake) = (app.clone(), self.wake.clone());
         let handle = tauri::async_runtime::spawn(async move {
-            sync::connection_scope(&acct, sync::watch(app, acct.clone(), pass, wake, checks)).await;
+            sync::connection_scope(
+                &acct,
+                sync::watch(app, acct.clone(), secrets, wake, checks),
+            )
+            .await;
         });
         if let Some(old) = self.watchers.lock().unwrap().insert(id, handle) {
             old.abort();
@@ -1709,7 +1735,7 @@ async fn start_bulk_download(
     {
         return Err("此账号正在下载全部邮件，请等待完成或先停止".into());
     }
-    let (account, password) = state.account(&account_id).map_err(err)?;
+    let (account, secrets) = state.account(&account_id).map_err(err)?;
     if account.receive_protocol == config::ReceiveProtocol::Pop3 {
         return Err(
             "POP3 账号当前支持收件箱、搜索、阅读和导出；自动下载与全量归档需要 IMAP".into(),
@@ -1763,7 +1789,7 @@ async fn start_bulk_download(
     tauri::async_runtime::spawn(bulk_download::watch(
         app,
         account,
-        password,
+        secrets,
         parent,
         control,
         status.clone(),
@@ -1840,8 +1866,11 @@ async fn save_auto_download(
         settings.directory = canonical.display().to_string();
         new_boundary = old.needs_new_baseline(&settings);
         if new_boundary {
-            let (_, pass) = state.account(&account_id).map_err(err)?;
-            let mut session = imap::login(&account, &pass).await.map_err(err)?;
+            let (_, secrets) = state.account(&account_id).map_err(err)?;
+            let mut session =
+                imap::login_with_proxy(&account, &secrets.password, secrets.proxy_password())
+                    .await
+                    .map_err(err)?;
             let checkpoint = auto_download::baseline(&mut session).await.map_err(err)?;
             let _ = timeout(Duration::from_secs(3), session.logout()).await;
             settings.checkpoint = Some(checkpoint);
@@ -1910,7 +1939,7 @@ async fn add_account(
     input: NewAccount,
 ) -> CmdResult<Account> {
     let id = format!("a{}", chrono::Utc::now().timestamp_millis());
-    let (acct, pass) = input.into_account(id).map_err(err)?;
+    let (acct, secrets) = input.into_account(id).map_err(err)?;
     if state
         .store
         .lock()
@@ -1924,11 +1953,17 @@ async fn add_account(
     // 先试登录，填错了当场提示。POP3 只验证收信连接；SMTP 会在首次发信时验证。
     match acct.receive_protocol {
         config::ReceiveProtocol::Imap => {
-            let mut s = imap::login(&acct, &pass).await.map_err(err)?;
+            let mut s =
+                imap::login_with_proxy(&acct, &secrets.password, secrets.proxy_password())
+                    .await
+                    .map_err(err)?;
             let _ = timeout(Duration::from_secs(5), s.logout()).await;
         }
         config::ReceiveProtocol::Pop3 => {
-            let s = pop3::Pop3::login(&acct, &pass).await.map_err(err)?;
+            let s =
+                pop3::Pop3::login_with_proxy(&acct, &secrets.password, secrets.proxy_password())
+                    .await
+                    .map_err(err)?;
             let _ = s.quit().await;
         }
     }
@@ -1936,15 +1971,15 @@ async fn add_account(
     {
         let mut store = state.store.lock().unwrap();
         store
-            .add_with_password(acct.clone(), &pass, state.credentials().map_err(err)?)
+            .add_with_secrets(acct.clone(), &secrets, state.credentials().map_err(err)?)
             .map_err(err)?;
     }
     state
-        .passwords
+        .secrets
         .lock()
         .unwrap()
-        .insert(acct.id.clone(), pass.clone());
-    state.start_watcher(&app, acct.clone(), pass);
+        .insert(acct.id.clone(), secrets.clone());
+    state.start_watcher(&app, acct.clone(), secrets);
     state.start_cache_warm(&app, &acct.id, Duration::from_secs(60), false);
     Ok(acct)
 }
@@ -2009,7 +2044,7 @@ async fn remove_account(state: State<'_, AppState>, account_id: String) -> CmdRe
     }
     state.folders.lock().unwrap().remove(&account_id);
     state.live.lock().unwrap().remove(&account_id);
-    state.passwords.lock().unwrap().remove(&account_id);
+    state.secrets.lock().unwrap().remove(&account_id);
     let disk = {
         let mut bodies = state.bodies.lock().unwrap();
         bodies.remove_receive_account(&account_id);
@@ -3985,7 +4020,7 @@ async fn send_receipt(
         uid_validity: uid_validity.unwrap_or(0),
         uid,
     };
-    let (acct, pass) = state.account(&account_id).map_err(err)?;
+    let (acct, secrets) = state.account(&account_id).map_err(err)?;
     if acct.receive_epoch != epoch {
         return Err("账户收信服务器已变化，请重新打开邮件".into());
     }
@@ -4009,9 +4044,15 @@ async fn send_receipt(
         imap::parse_message(&raw, date).map_err(err)?
     };
     let (to, raw) = smtp::receipt(&acct, &view).map_err(err)?;
-    smtp::send_raw(&acct, &pass, &[to], &raw)
-        .await
-        .map_err(err)?;
+    smtp::send_raw_with_proxy(
+        &acct,
+        &secrets.password,
+        secrets.proxy_password(),
+        &[to],
+        &raw,
+    )
+    .await
+    .map_err(err)?;
     mark_receipt_handled(&state, &source).await;
     Ok(())
 }
@@ -6276,19 +6317,21 @@ pub fn run() {
             let (download_wake, _) = broadcast::channel(64);
             sync::spawn_wake_detector(wake.clone());
 
-            let mut passwords = HashMap::new();
+            let mut account_secrets = HashMap::new();
             let mut live = HashMap::new();
             for a in &store.accounts {
-                let password =
+                let loaded =
                     credentials
                         .as_ref()
                         .map_err(|e| anyhow!("{e}"))
                         .and_then(|secrets| {
-                            secrets.load_or_migrate(&a.id, || config::load_legacy_password(&a.id))
+                            secrets.load_or_migrate_secrets(&a.id, || {
+                                config::load_legacy_password(&a.id)
+                            })
                         });
-                match password {
-                    Ok(p) => {
-                        passwords.insert(a.id.clone(), p);
+                match loaded {
+                    Ok(s) => {
+                        account_secrets.insert(a.id.clone(), s);
                     }
                     Err(e) => {
                         live.insert(
@@ -6325,7 +6368,7 @@ pub fn run() {
                 operations,
                 store: Mutex::new(store),
                 credentials,
-                passwords: Mutex::new(passwords.clone()),
+                secrets: Mutex::new(account_secrets.clone()),
                 account_gates: Mutex::default(),
                 watchers: Mutex::default(),
                 download_workers: Mutex::default(),
@@ -6418,8 +6461,8 @@ pub fn run() {
                 .map(|a| a.id.clone())
                 .collect();
             for a in accounts {
-                if let Some(p) = passwords.remove(&a.id) {
-                    state.start_watcher(app.handle(), a, p);
+                if let Some(s) = account_secrets.remove(&a.id) {
+                    state.start_watcher(app.handle(), a, s);
                 } else {
                     state.start_downloader(app.handle(), a.id);
                 }

@@ -320,7 +320,7 @@ impl Manager {
     async fn run_connected(&self, app: &AppHandle, account: &Account, wake: &Notify) -> Result<()> {
         wait_idle(app, account).await?;
         let state = app.state::<crate::AppState>();
-        let (login_account, password) = state.account(&account.id)?;
+        let (login_account, secrets) = state.account(&account.id)?;
         ensure!(
             login_account.receive_epoch == account.receive_epoch
                 && login_account.connection_revision == account.connection_revision,
@@ -329,7 +329,8 @@ impl Manager {
         let Some(store) = state.body_store() else {
             anyhow::bail!("本地缓存不可用");
         };
-        let mut session = imap::login(account, &password).await?;
+        let mut session =
+            imap::login_with_proxy(account, &secrets.password, secrets.proxy_password()).await?;
         session.get_mut().set_download_timeout(true);
         loop {
             wait_idle(app, account).await?;

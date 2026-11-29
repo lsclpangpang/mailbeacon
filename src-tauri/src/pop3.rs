@@ -129,16 +129,29 @@ impl std::fmt::Debug for Pop3 {
 }
 
 impl Pop3 {
+    #[allow(dead_code)]
     pub async fn login(account: &Account, password: &str) -> Result<Self> {
+        Self::login_with_proxy(account, password, None).await
+    }
+
+    pub async fn login_with_proxy(
+        account: &Account,
+        password: &str,
+        proxy_password: Option<&str>,
+    ) -> Result<Self> {
         let host = if account.pop3_host.trim().is_empty() {
             bail!("未配置 POP3 服务器")
         } else {
             account.pop3_host.trim()
         };
-        let tcp = timeout(OP_TIMEOUT, TcpStream::connect((host, account.pop3_port)))
-            .await
-            .context("连接 POP3 服务器超时")?
-            .with_context(|| format!("无法连接 POP3 服务器 {host}"))?;
+        let tcp = crate::proxy::connect_tcp(
+            Some(&account.proxy),
+            proxy_password,
+            host,
+            account.pop3_port,
+            OP_TIMEOUT,
+        )
+        .await?;
         tcp.set_nodelay(true)?;
         let io: BoxIo = if account.pop3_tls {
             let name = ServerName::try_from(host.to_string())?;
@@ -813,6 +826,7 @@ pub struct Session {
     guard: Option<OwnedMutexGuard<Mailbox>>,
     account: Account,
     password: String,
+    proxy_password: Option<String>,
     /// 搜索时的代次；其他操作为空
     search: Option<u64>,
 }
@@ -838,10 +852,21 @@ impl Drop for Session {
 
 impl Session {
     /// `fresh` 为 true 时总是重新登录（检查新邮件）；否则可复用最近的连接。
+    #[allow(dead_code)]
     pub async fn open(
         handle: SharedMailbox,
         account: &Account,
         password: &str,
+        fresh: bool,
+    ) -> Result<Self> {
+        Self::open_with_proxy(handle, account, password, None, fresh).await
+    }
+
+    pub async fn open_with_proxy(
+        handle: SharedMailbox,
+        account: &Account,
+        password: &str,
+        proxy_password: Option<&str>,
         fresh: bool,
     ) -> Result<Self> {
         let guard = handle.mailbox.clone().lock_owned().await;
@@ -850,6 +875,9 @@ impl Session {
             guard: Some(guard),
             account: account.clone(),
             password: password.to_string(),
+            proxy_password: proxy_password
+                .filter(|p| !p.is_empty())
+                .map(str::to_string),
             search: None,
         };
         session.connect(fresh, false).await?;
@@ -889,7 +917,9 @@ impl Session {
         if let Some(old) = self.mailbox_mut().conn.take() {
             let _ = old.pop.quit().await;
         }
-        let mut pop = Pop3::login(&self.account, &self.password).await?;
+        let mut pop =
+            Pop3::login_with_proxy(&self.account, &self.password, self.proxy_password.as_deref())
+                .await?;
         let uidls = pop.uidls().await?;
         // 服务器不支持 LIST 时没有大小信息；其他错误（超时、断线）说明连接
         // 可能停在半条响应上，必须丢弃，否则后续命令会读到错位的回复。
@@ -1489,6 +1519,7 @@ mod tests {
             imap_port: 993,
             smtp_host: String::new(),
             smtp_port: 465,
+            proxy: Default::default(),
         }
     }
 

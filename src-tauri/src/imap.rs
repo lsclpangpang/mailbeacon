@@ -53,7 +53,7 @@ impl std::fmt::Display for AuthFailed {
 
 impl std::error::Error for AuthFailed {}
 
-fn tls() -> TlsConnector {
+pub(crate) fn tls() -> TlsConnector {
     static TLS: OnceLock<TlsConnector> = OnceLock::new();
     TLS.get_or_init(|| {
         let mut roots = rustls::RootCertStore::empty();
@@ -80,15 +80,42 @@ fn tls() -> TlsConnector {
 
 /// 环境变量 MAILPULSE_EXTRA_CA 指向的 PEM 证书
 pub fn extra_ca_pem() -> Option<Vec<u8>> {
-    std::fs::read(std::env::var_os("MAILPULSE_EXTRA_CA")?).ok()
+    #[cfg(not(test))]
+    {
+        std::fs::read(std::env::var_os("MAILPULSE_EXTRA_CA")?).ok()
+    }
+    #[cfg(test)]
+    {
+        let mut combined = std::env::var_os("MAILPULSE_EXTRA_CA")
+            .and_then(|path| std::fs::read(path).ok())
+            .unwrap_or_default();
+        if !combined.is_empty() && !combined.ends_with(b"\n") {
+            combined.push(b'\n');
+        }
+        combined.extend_from_slice(crate::proxy::test_tls::CERT_PEM.as_bytes());
+        Some(combined)
+    }
 }
 
+#[allow(dead_code)]
 pub async fn login(acct: &Account, pass: &str) -> Result<Imap> {
+    login_with_proxy(acct, pass, None).await
+}
+
+pub async fn login_with_proxy(
+    acct: &Account,
+    pass: &str,
+    proxy_pass: Option<&str>,
+) -> Result<Imap> {
     let host = acct.imap_host.as_str();
-    let tcp = timeout(OP_TIMEOUT, TcpStream::connect((host, acct.imap_port)))
-        .await
-        .context("连接服务器超时")?
-        .with_context(|| format!("无法连接 {host}"))?;
+    let tcp = crate::proxy::connect_tcp(
+        Some(&acct.proxy),
+        proxy_pass,
+        host,
+        acct.imap_port,
+        OP_TIMEOUT,
+    )
+    .await?;
     tcp.set_nodelay(true)?;
     // TCP 保活：网络静默断开（切 Wi-Fi、NAT 超时）时，约 1 分钟内就能发现。
     let keepalive = socket2::TcpKeepalive::new()

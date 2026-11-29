@@ -963,7 +963,7 @@ pub async fn watch(app: AppHandle, id: String) {
             }
         }
         let account = app.state::<AppState>().account(&id);
-        let (account, pass) = match account {
+        let (account, secrets) = match account {
             Ok(value) => value,
             Err(error) => {
                 let config = app
@@ -999,7 +999,14 @@ pub async fn watch(app: AppHandle, id: String) {
         if settings.enabled && blocked_revision != Some(settings.revision) {
             let result = async {
                 if session.is_none() {
-                    session = Some(imap::login(&account, &pass).await?);
+                    session = Some(
+                        imap::login_with_proxy(
+                            &account,
+                            &secrets.password,
+                            secrets.proxy_password(),
+                        )
+                        .await?,
+                    );
                 }
                 download_batch(&app, &account, session.as_mut().unwrap()).await
             }
@@ -1017,16 +1024,17 @@ pub async fn watch(app: AppHandle, id: String) {
                         format!("自动下载已暂停：{error}"),
                     );
                 }
-                Err(error) if error.is::<imap::AuthFailed>() => {
+                Err(error)
+                    if error.is::<imap::AuthFailed>() || crate::proxy::is_auth_failed(&error) =>
+                {
                     session = None;
                     blocked_revision = Some(settings.revision);
-                    emit_status(
-                        &app,
-                        &id,
-                        settings.revision,
-                        "error",
-                        "邮箱认证失败，自动下载已暂停；请检查授权码并重新添加账号".into(),
-                    );
+                    let detail = if crate::proxy::is_auth_failed(&error) {
+                        format!("代理认证失败，自动下载已暂停：{error:#}")
+                    } else {
+                        "邮箱认证失败，自动下载已暂停；请检查授权码并重新添加账号".into()
+                    };
+                    emit_status(&app, &id, settings.revision, "error", detail);
                 }
                 Err(error) => {
                     session = None;

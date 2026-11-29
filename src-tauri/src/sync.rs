@@ -258,7 +258,7 @@ pub fn emit(app: &AppHandle, ev: Event) {
 pub async fn watch(
     app: AppHandle,
     acct: Account,
-    pass: String,
+    secrets: crate::credentials::AccountSecrets,
     wake: broadcast::Sender<()>,
     mut checks: mpsc::UnboundedReceiver<CheckReply>,
 ) {
@@ -275,12 +275,16 @@ pub async fn watch(
                 detail: String::new(),
             },
         );
-        match run(&app, &acct, &pass, &mut cursor, &mut wake_rx, &mut checks).await {
+        match run(&app, &acct, &secrets, &mut cursor, &mut wake_rx, &mut checks).await {
             Ok(()) => {
                 backoff = 1;
                 continue;
             }
-            Err(e) if e.is::<AuthFailed>() || e.is::<crate::pop3::AuthFailed>() => {
+            Err(e)
+                if e.is::<AuthFailed>()
+                    || e.is::<crate::pop3::AuthFailed>()
+                    || crate::proxy::is_auth_failed(&e) =>
+            {
                 emit(
                     &app,
                     Event::Status {
@@ -496,12 +500,19 @@ impl Cursor {
 async fn pop3_snapshot(
     app: &AppHandle,
     acct: &Account,
-    pass: &str,
+    secrets: &crate::credentials::AccountSecrets,
     known: Option<&HashSet<String>>,
 ) -> Result<(Vec<Summary>, HashSet<String>, usize)> {
     let shared = app.state::<crate::AppState>().pop3_mailbox(&acct.id);
     // 检查新邮件必须重新登录：已有的 POP3 会话看不到之后到达的邮件。
-    let mut session = crate::pop3::Session::open(shared, acct, pass, true).await?;
+    let mut session = crate::pop3::Session::open_with_proxy(
+        shared,
+        acct,
+        &secrets.password,
+        secrets.proxy_password(),
+        true,
+    )
+    .await?;
     let all = session.ids();
     let current: HashSet<String> = all
         .iter()
@@ -524,7 +535,7 @@ async fn pop3_snapshot(
 async fn run_pop3(
     app: &AppHandle,
     acct: &Account,
-    pass: &str,
+    secrets: &crate::credentials::AccountSecrets,
     cursor: &mut Cursor,
     wake_rx: &mut broadcast::Receiver<()>,
     checks: &mut mpsc::UnboundedReceiver<CheckReply>,
@@ -534,7 +545,7 @@ async fn run_pop3(
     let (first, current, unread) = pop3_snapshot(
         app,
         acct,
-        pass,
+        secrets,
         if was_initialized { Some(&known) } else { None },
     )
     .await?;
@@ -585,7 +596,7 @@ async fn run_pop3(
             Some(reply) = checks.recv() => manual = Some(reply),
         }
         let known = cursor.pop3_uidls.clone();
-        let snapshot = pop3_snapshot(app, acct, pass, Some(&known)).await;
+        let snapshot = pop3_snapshot(app, acct, secrets, Some(&known)).await;
         if let Some(reply) = manual {
             let counted = match &snapshot {
                 Ok((fresh, _, _)) => Ok(fresh.len()),
@@ -637,15 +648,15 @@ where
 async fn run(
     app: &AppHandle,
     acct: &Account,
-    pass: &str,
+    secrets: &crate::credentials::AccountSecrets,
     cursor: &mut Cursor,
     wake_rx: &mut broadcast::Receiver<()>,
     checks: &mut mpsc::UnboundedReceiver<CheckReply>,
 ) -> Result<()> {
     if acct.receive_protocol == ReceiveProtocol::Pop3 {
-        return run_pop3(app, acct, pass, cursor, wake_rx, checks).await;
+        return run_pop3(app, acct, secrets, cursor, wake_rx, checks).await;
     }
-    let mut s = imap::login(acct, pass).await?;
+    let mut s = imap::login_with_proxy(acct, &secrets.password, secrets.proxy_password()).await?;
     let use_idle = imap::has_capability(&mut s, "IDLE").await?;
     let mb = timeout(OP_TIMEOUT, s.select(INBOX))
         .await?

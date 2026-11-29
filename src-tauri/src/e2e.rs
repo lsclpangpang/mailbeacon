@@ -823,6 +823,7 @@ fn account(user: &str) -> Account {
         imap_port: it.next().unwrap().parse().unwrap(),
         smtp_host: host,
         smtp_port: it.next().unwrap().parse().unwrap(),
+        proxy: Default::default(),
     }
 }
 
@@ -1133,6 +1134,7 @@ async fn e2e_imap_previews() {
         imap_port: port.parse().unwrap(),
         smtp_host: String::new(),
         smtp_port: 465,
+        proxy: Default::default(),
     };
     let mut s = imap::login(&acct, "pass").await.unwrap();
     // 中文文件夹名走修改版 UTF-7
