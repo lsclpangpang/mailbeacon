@@ -154,7 +154,8 @@ impl Pop3 {
         .await?;
         tcp.set_nodelay(true)?;
         let io: BoxIo = if account.pop3_tls {
-            let name = ServerName::try_from(host.to_string())?;
+            let bare_host = crate::proxy::strip_ipv6_brackets(host);
+            let name = ServerName::try_from(bare_host.to_string())?;
             let stream: TlsIo = timeout(OP_TIMEOUT, tls().connect(name, tcp))
                 .await
                 .context("POP3 TLS 握手超时")??;

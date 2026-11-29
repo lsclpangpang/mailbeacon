@@ -53,7 +53,19 @@ pub fn is_auth_failed(err: &anyhow::Error) -> bool {
     })
 }
 
-fn strip_ipv6_brackets(host: &str) -> &str {
+/// 错误链中是否包含不可自动重试的认证失败或代理配置错误（邮箱认证失败、代理认证失败、代理配置非法）。
+pub fn is_non_retryable_auth_or_config(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.is::<crate::imap::AuthFailed>()
+            || matches!(
+                cause.downcast_ref::<ProxyError>(),
+                Some(ProxyError::AuthFailed(_) | ProxyError::Config(_))
+            )
+    })
+}
+
+pub(crate) fn strip_ipv6_brackets(host: &str) -> &str {
+    let host = host.trim();
     if host.starts_with('[') && host.ends_with(']') && host.len() >= 2 {
         &host[1..host.len() - 1]
     } else {
@@ -146,7 +158,18 @@ pub async fn connect_tcp(
 ) -> Result<TcpStream> {
     let target_host = target_host.trim();
     let Some(proxy) = proxy.filter(|p| p.enabled) else {
-        let tcp = timeout(op_timeout, TcpStream::connect((target_host, target_port)))
+        let dial_host = strip_ipv6_brackets(target_host);
+        if dial_host.is_empty()
+            || dial_host.chars().any(|c| {
+                c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '[' | ']')
+            })
+        {
+            anyhow::bail!("目标服务器地址无效");
+        }
+        if target_port == 0 {
+            anyhow::bail!("目标服务器端口无效");
+        }
+        let tcp = timeout(op_timeout, TcpStream::connect((dial_host, target_port)))
             .await
             .context("连接服务器超时")?
             .with_context(|| format!("无法连接 {target_host}"))?;

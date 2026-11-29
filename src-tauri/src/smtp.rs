@@ -124,6 +124,8 @@ pub fn content_type_for(name: &str) -> &'static str {
         "gif" => "image/gif",
         "webp" => "image/webp",
         "bmp" => "image/bmp",
+        "ico" | "cur" => "image/x-icon",
+        "avif" => "image/avif",
         "heic" => "image/heic",
         "svg" => "image/svg+xml",
         "txt" | "log" => "text/plain",
@@ -368,7 +370,8 @@ fn quoted_images(cids: &[String], raw: Option<&[u8]>) -> Result<Vec<SinglePart>>
     let msg = crate::mime::parse(raw.as_ref()).context("无法解析引用邮件的内嵌图片")?;
     let mut images = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for cid in cids {
+    for raw_cid in cids {
+        let cid = crate::html_mail::normalize_cid(raw_cid);
         if cid.is_empty()
             || cid
                 .chars()
@@ -376,30 +379,45 @@ fn quoted_images(cids: &[String], raw: Option<&[u8]>) -> Result<Vec<SinglePart>>
         {
             bail!("原邮件的内嵌图片标识无效");
         }
-        if !seen.insert(cid) {
+        let dedup_key = cid.to_ascii_lowercase();
+        if !seen.insert(dedup_key) {
             continue;
         }
-        let mut matches = msg
+        let exact: Vec<_> = msg
             .attachments()
-            .filter(|p| p.content_id() == Some(cid.as_str()));
-        let part = matches
-            .next()
-            .ok_or_else(|| anyhow!("原邮件中的内嵌图片已不可用，请重新打开原邮件后回复"))?;
-        if matches.next().is_some() {
+            .filter(|p| {
+                p.content_id()
+                    .is_some_and(|id| crate::html_mail::normalize_cid(id) == cid)
+            })
+            .collect();
+        let candidates = if !exact.is_empty() {
+            exact
+        } else {
+            msg.attachments()
+                .filter(|p| {
+                    p.content_id()
+                        .is_some_and(|id| crate::html_mail::cid_matches(id, &cid))
+                })
+                .collect()
+        };
+        let Some(&part) = candidates.first() else {
+            bail!("原邮件中的内嵌图片已不可用，请重新打开原邮件后回复");
+        };
+        if candidates.len() > 1 {
             bail!("原邮件的内嵌图片标识重复，无法确定正确图片");
         }
-        let mime = part
-            .content_type()
-            .filter(|ct| ct.ctype().eq_ignore_ascii_case("image"))
+        let detected_mime = crate::html_mail::sniff_inline_image_mime(part, false)
             .ok_or_else(|| anyhow!("引用包含不支持的内嵌内容，仅支持内嵌图片"))?;
-        let content_type = ContentType::parse(&format!(
-            "{}/{}",
-            mime.ctype(),
-            mime.subtype().unwrap_or("octet-stream")
-        ))
-        .context("原邮件的内嵌图片类型无效")?;
-        images
-            .push(Attachment::new_inline(cid.clone()).body(part.contents().to_vec(), content_type));
+        let content_type =
+            ContentType::parse(&detected_mime).context("原邮件的内嵌图片类型无效")?;
+        let canonical_cid = part
+            .content_id()
+            .map(crate::html_mail::normalize_cid)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(cid);
+        images.push(
+            Attachment::new_inline(canonical_cid).body(part.contents().to_vec(), content_type),
+        );
     }
     Ok(images)
 }
@@ -642,7 +660,8 @@ impl AsyncTokioStream for ProxiedTlsStream {
 }
 
 fn tls_parameters(host: &str) -> Result<TlsParameters> {
-    let mut builder = TlsParameters::builder(host.to_string());
+    let bare_host = crate::proxy::strip_ipv6_brackets(host);
+    let mut builder = TlsParameters::builder(bare_host.to_string());
     if let Some(pem) = crate::imap::extra_ca_pem() {
         builder = builder.add_root_certificate(Certificate::from_pem(&pem)?);
     }
@@ -667,7 +686,8 @@ async fn connect_proxied(
         let implicit_tls = !matches!(acct.smtp_port, 25 | 587 | 2525);
         let hello_name = ClientId::default();
         let mut conn = if implicit_tls {
-            let server_name = rustls_pki_types::ServerName::try_from(acct.smtp_host.clone())?;
+            let bare_host = crate::proxy::strip_ipv6_brackets(&acct.smtp_host);
+            let server_name = rustls_pki_types::ServerName::try_from(bare_host.to_string())?;
             let tls = crate::imap::tls().connect(server_name, tcp).await?;
             AsyncSmtpConnection::connect_with_transport(
                 Box::new(ProxiedTlsStream(tls)),

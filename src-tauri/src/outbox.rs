@@ -429,17 +429,41 @@ impl Outbox {
         };
         let mut records = vec![];
         for dir in dirs {
-            let dir = dir?;
-            if !dir.file_type()?.is_dir() {
+            let Ok(dir) = dir else {
+                continue;
+            };
+            let Ok(ft) = dir.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
                 continue;
             }
-            for file in std::fs::read_dir(dir.path())? {
-                let path = file?.path();
+            let Ok(files) = std::fs::read_dir(dir.path()) else {
+                continue;
+            };
+            for file in files {
+                let Ok(file) = file else {
+                    continue;
+                };
+                let path = file.path();
                 let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
                 if !matches!(ext, "json" | "owner") {
                     continue;
                 }
-                let item: Item = serde_json::from_slice(&std::fs::read(&path)?)?;
+                let bytes = match std::fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        eprintln!("跳过无法读取的发件箱记录 {:?}：{err}", path);
+                        continue;
+                    }
+                };
+                let item: Item = match serde_json::from_slice(&bytes) {
+                    Ok(item) => item,
+                    Err(err) => {
+                        eprintln!("跳过损坏的发件箱记录 {:?}：{err}", path);
+                        continue;
+                    }
+                };
                 if item.compose_session_id.as_deref() == Some(session) {
                     records.push((ext == "owner", item));
                 }
@@ -506,5 +530,18 @@ mod productivity_tests {
         let o = Outbox::new(d.path().into());
         assert!(o.owns_compose_session("session").unwrap());
         assert!(o.existing_compose_session("session", 3, "a").is_err());
+
+        // Corrupt unrelated .json / .owner files must not break session queries or sending
+        std::fs::write(d.path().join("a").join("corrupt.json"), b"{not-json").unwrap();
+        std::fs::write(d.path().join("a").join("corrupt.owner"), b"\xff\xfe").unwrap();
+        assert!(o.owns_compose_session("session").unwrap());
+        assert!(!o.owns_compose_session("fresh-session").unwrap());
+        let fresh = Item {
+            account_id: "a".into(),
+            compose_session_id: Some("fresh-session".into()),
+            compose_revision: Some(1),
+            ..Default::default()
+        };
+        assert!(o.add(fresh, b"send2", b"draft2").is_ok());
     }
 }

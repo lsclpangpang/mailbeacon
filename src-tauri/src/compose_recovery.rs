@@ -252,61 +252,16 @@ pub struct SaveInput {
     pub editor: Value,
 }
 
-// Match complete CID URLs, including the case-insensitive scheme and escaped
-// identifiers accepted by compose-quote.js; never rewrite a different CID prefix.
+#[cfg(test)]
 fn embed_cid(html: &str, cid: &str, data: &str) -> String {
-    let bytes = html.as_bytes();
-    let mut output = String::with_capacity(html.len());
-    let mut copied = 0;
-    let mut at = 0;
-    while at + 4 <= bytes.len() {
-        if !bytes[at..at + 4].eq_ignore_ascii_case(b"cid:") {
-            at += 1;
-            continue;
-        }
-        let start = at;
-        at += 4;
-        let value_start = at;
-        while at < bytes.len()
-            && !bytes[at].is_ascii_whitespace()
-            && !b"<>\"')".contains(&bytes[at])
-        {
-            at += 1;
-        }
-        // Browser outerHTML escapes ampersands in attribute values before the
-        // complete draft crosses IPC; decode that layer before URL escapes.
-        let encoded = html[value_start..at].replace("&amp;", "&");
-        let value = encoded.as_bytes();
-        let mut decoded = Vec::new();
-        let mut offset = 0;
-        while offset < value.len() {
-            if value[offset] == b'%' && offset + 2 < value.len() {
-                let hex = std::str::from_utf8(&value[offset + 1..offset + 3])
-                    .ok()
-                    .and_then(|s| u8::from_str_radix(s, 16).ok());
-                if let Some(byte) = hex {
-                    decoded.push(byte);
-                    offset += 3;
-                    continue;
-                }
-            }
-            decoded.push(value[offset]);
-            offset += 1;
-        }
-        if decoded == cid.as_bytes() {
-            output.push_str(&html[copied..start]);
-            output.push_str(data);
-            copied = at;
-        }
-    }
-    output.push_str(&html[copied..]);
-    output
+    crate::html_mail::embed_cid_in_html(html, cid, data).0
 }
 
 /// Make CID images self-contained before persistence; later endpoint changes
 /// cannot silently substitute a different message for the quoted original.
 fn preserve_quote_images(draft: &mut Value, editor: &mut Value, raw: &[u8]) -> Result<()> {
-    let parsed = crate::mime::parse(raw)?;
+    let fixed = crate::mime::fix_headers(raw);
+    let parsed = crate::mime::parse(&fixed)?;
     let cids = draft["quoteCids"].as_array().cloned().unwrap_or_default();
     for value in cids {
         let cid = value.as_str().context("引用图片标识无效")?;
@@ -314,16 +269,11 @@ fn preserve_quote_images(draft: &mut Value, editor: &mut Value, raw: &[u8]) -> R
             .attachments()
             .find(|p| {
                 p.content_id()
-                    .is_some_and(|id| id.trim_matches(['<', '>']) == cid)
+                    .is_some_and(|id| crate::html_mail::cid_matches(id, cid))
             })
             .context("引用图片缺失，草稿尚未完整保存")?;
-        let ct = part.content_type();
-        let mime = ct
-            .map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")))
-            .unwrap_or_else(|| "application/octet-stream".into());
-        if !mime.starts_with("image/") {
-            bail!("引用资源不是可保存的内嵌图片");
-        }
+        let mime = crate::html_mail::sniff_inline_image_mime(part, false)
+            .ok_or_else(|| anyhow::anyhow!("引用资源不是可保存的内嵌图片"))?;
         let data = format!(
             "data:{mime};base64,{}",
             base64::engine::general_purpose::STANDARD.encode(part.contents())
@@ -331,14 +281,14 @@ fn preserve_quote_images(draft: &mut Value, editor: &mut Value, raw: &[u8]) -> R
         let html = draft["htmlBody"]
             .as_str()
             .context("引用图片正文缺失，草稿尚未完整保存")?;
-        let converted = embed_cid(html, cid, &data);
-        if converted == html {
+        let (converted, matched) = crate::html_mail::embed_cid_in_html(html, cid, &data);
+        if !matched {
             bail!("引用图片无法完整保存，请检查引用内容后重试");
         }
         draft["htmlBody"] = Value::String(converted);
         for pointer in ["/quote/html", "/quotePreview/html"] {
             if let Some(text) = editor.pointer(pointer).and_then(Value::as_str) {
-                let converted = embed_cid(text, cid, &data);
+                let (converted, _) = crate::html_mail::embed_cid_in_html(text, cid, &data);
                 *editor.pointer_mut(pointer).unwrap() = Value::String(converted);
             }
         }
@@ -689,5 +639,22 @@ mod tests {
         let mut editor = json!({});
         assert!(preserve_quote_images(&mut draft, &mut editor, raw).is_err());
         assert_eq!(draft["quoteCids"], json!(["photo"]));
+
+        // Octet-stream inline PNG screenshot with uppercase/encoded CID succeeds via magic-byte sniffing
+        let raw_octet = b"MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=x\r\n\r\n--x\r\nContent-Type: text/html\r\n\r\n<img src=\"CID:Shot%40Example.com\">\r\n--x\r\nContent-Type: application/octet-stream\r\nContent-ID: <shot@example.com>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--x--\r\n";
+        let mut draft_ok = json!({
+            "htmlBody": "<p>re</p><blockquote><img src=\"CID:Shot%40Example.com\"></blockquote>",
+            "quoteCids": ["shot@example.com"]
+        });
+        let mut editor_ok = json!({
+            "quote": { "html": "<img src=\"CID:Shot%40Example.com\">" }
+        });
+        preserve_quote_images(&mut draft_ok, &mut editor_ok, raw_octet).unwrap();
+        assert!(
+            draft_ok["htmlBody"]
+                .as_str()
+                .unwrap()
+                .contains("data:image/png;base64,iVBORw0KGgo=")
+        );
     }
 }

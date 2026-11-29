@@ -13,7 +13,11 @@ impl AppState {
 fn endpoint(acct: &Account) -> String {
     format!(
         "{:?}|{}|{}|{}|{}",
-        acct.receive_protocol, acct.imap_host, acct.imap_port, acct.email, acct.receive_epoch
+        acct.receive_protocol,
+        acct.imap_host.trim().to_ascii_lowercase(),
+        acct.imap_port,
+        acct.email.trim().to_lowercase(),
+        acct.receive_epoch
     )
 }
 
@@ -330,7 +334,9 @@ async fn copy_one(app: &AppHandle, id: &str) -> Result<Record> {
             .get(&record.account_id)
             .cloned()
             .ok_or_else(|| anyhow!("原邮箱已移除；本地原文仍保留，可导出"))?;
-        if endpoint(&acct) != record.endpoint {
+        if endpoint(&acct) != record.endpoint.to_lowercase()
+            && !endpoint(&acct).eq_ignore_ascii_case(&record.endpoint)
+        {
             bail!("收信服务器或身份已改变，旧邮件副本未写入新服务器；本地原文仍保留");
         }
         if acct.receive_protocol == config::ReceiveProtocol::Pop3 {
@@ -1210,3 +1216,25 @@ pub(crate) fn retire_account(
 #[cfg(test)]
 #[path = "sending_account_removal_tests.rs"]
 mod account_removal_tests;
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_normalizes_host_and_email_casing() {
+        let a: Account = serde_json::from_value(serde_json::json!({
+            "id": "a1", "kind": "custom", "email": "Alice@Example.COM",
+            "name": "Alice", "imapHost": "IMAP.Example.COM", "imapPort": 993,
+            "smtpHost": "smtp.example.com", "smtpPort": 465
+        }))
+        .unwrap();
+        let b: Account = serde_json::from_value(serde_json::json!({
+            "id": "a1", "kind": "custom", "email": "alice@example.com",
+            "name": "Alice", "imapHost": "imap.example.com", "imapPort": 993,
+            "smtpHost": "smtp.example.com", "smtpPort": 465
+        }))
+        .unwrap();
+        assert_eq!(endpoint(&a), endpoint(&b));
+    }
+}

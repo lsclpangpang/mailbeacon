@@ -48,15 +48,7 @@ impl Update {
             (&self.smtp_host, &mut next.smtp_host),
         ] {
             if let Some(host) = input {
-                let host = host.trim();
-                if host.is_empty()
-                    || host.chars().any(|c| {
-                        c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@')
-                    })
-                {
-                    bail!("服务器地址请填写有效主机名，不含协议或路径");
-                }
-                *field = host.to_string();
+                *field = crate::config::normalize_server_host(host)?;
             }
         }
         for (input, field) in [
@@ -313,6 +305,7 @@ pub async fn test(account: &Account, secrets: &AccountSecrets) -> ConnectionTest
 impl crate::AppState {
     async fn stop_account_connections(&self, id: &str) {
         self.checks.remove(id);
+        self.cache_arrivals.stop(id);
         let handles = [
             self.watchers.lock().unwrap().remove(id),
             self.download_workers.lock().unwrap().remove(id),
