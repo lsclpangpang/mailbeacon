@@ -327,12 +327,24 @@
     cancel_buffered_send: ({sendId}) => {const entry=buffers.get(sendId);if(!entry)throw '发送记录不存在';const r=entry.record;if(r.status==='cancelled')return r;if(!['buffered','paused'].includes(r.status))throw '已开始发送，无法撤销';clearTimeout(entry.timer);delete entry.timer;r.status='cancelled';r.version++;sendChanged(r);return r;},
     send_buffered_now: ({sendId,expectedVersion}) => {const entry=buffers.get(sendId);if(!entry)throw '发送记录不存在';if(entry.record.version!==expectedVersion)throw '发送状态已更新';return startMockSubmission(entry);},
     restore_buffered_send: ({sendId}) => {
-      const entry=buffers.get(sendId);if(entry?.record.status!=='cancelled')throw '请先撤销发送';
+      const entry=buffers.get(sendId);if(!entry||!['cancelled','rejected','paused'].includes(entry.record.status))throw '请先撤销发送';
+      if(entry.record.status==='paused'){clearTimeout(entry.timer);delete entry.timer;entry.record.status='cancelled';entry.record.version++;sendChanged(entry.record);}
       const accountId=entry.record.accountId,folder='__local_drafts';
       entry.draftRef ||= {accountId,receiveEpoch:accountFor(accountId).receiveEpoch,folder,uid:nextUid++,uidValidity:null,messageId:entry.record.messageId,superseded:[]};
       saveProductivity();const message=draftMessage(entry);
       return {record:entry.record,message,attachments:message.attachments.map(a=>({token:`mock-restored-${sendId}-${a.index}`,name:a.name,size:a.size})),draftRef:entry.draftRef,requestReceipt:!!entry.draft.requestReceipt,followupSeconds:entry.followupSeconds};
     },
+    verify_unknown_send: ({id,sendId}) => {
+      const targetId = sendId || id;
+      const record = sendRecords.find(r=>r.id===targetId);
+      if(!record)throw '发送记录不存在';
+      const sentList = mailboxes[record.accountId]?.get('Sent') || [];
+      if(record.messageId && sentList.some(m=>m.messageId===record.messageId)){
+        record.status='accepted';record.copyStatus='saved';record.error=null;record.version=(record.version||0)+1;sendChanged(record);
+      }
+      return record;
+    },
+    notify_network_change: () => null,
     list_mail_reminders: ({accountId}={}) => reminders.filter(r=>!accountId||r.accountId===accountId).sort((a,b)=>a.dueAt-b.dueAt),
     set_mail_snooze: ({source,dueAt,id,expectedVersion}) => {
       const mail=exactSource(source);if(dueAt<=Date.now())throw '请选择未来时间';if(['sent','drafts','junk','trash','outbox'].includes(folders[source.accountId].find(f=>f.path===source.folder)?.role))throw '此文件夹不支持稍后处理';
@@ -430,6 +442,18 @@
       return all.filter(hit).sort((a, b) => a.date - b.date);
     },
     prefetch_message: () => false,
+    prefetch_message_view: ({ source }) => {
+      try {
+        if (!source || source.uidValidity !== 20261019 || source.receiveEpoch !== 1) return null;
+        const old = find(source.accountId, source.uid, source.folder)?.seen;
+        const message = handlers.get_message(source);
+        if (find(source.accountId, source.uid, source.folder)) find(source.accountId, source.uid, source.folder).seen = old;
+        message.receiptTo = null;
+        return message;
+      } catch {
+        return null;
+      }
+    },
     get_message: ({ accountId, folder, uid }) => {
       if(folder==='__local_drafts'){
         const entry=[...buffers.values()].find(e=>e.draftRef?.accountId===accountId&&e.draftRef.uid===uid);
