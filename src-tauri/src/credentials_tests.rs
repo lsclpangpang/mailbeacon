@@ -488,3 +488,94 @@ fn invalid_database_is_preserved_and_reported() {
     assert!(Store::open(dir.path()).is_err());
     assert_eq!(fs::read(path).unwrap(), contents);
 }
+
+#[test]
+fn v1_and_v2_secrets_roundtrip_update_clear_and_keep_v1_without_proxy_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+
+    // 无代理密码（None 或空串）保持 version = 1
+    store
+        .save_secrets("a", &AccountSecrets::new("mail-secret".into(), None))
+        .unwrap();
+    assert_eq!(encrypted_record(dir.path(), "a").0, 1);
+    assert_eq!(
+        store.load_secrets("a").unwrap(),
+        Some(AccountSecrets::password_only("mail-secret"))
+    );
+
+    store
+        .save_secrets(
+            "a",
+            &AccountSecrets::new("mail-secret".into(), Some(String::new())),
+        )
+        .unwrap();
+    assert_eq!(encrypted_record(dir.path(), "a").0, 1);
+
+    // 写入代理密码时升级为 version = 2，不落盘明文
+    let with_proxy = AccountSecrets::new(
+        "mail-secret-v2-7721".into(),
+        Some("proxy-secret-v2-9943".into()),
+    );
+    store.save_secrets("a", &with_proxy).unwrap();
+    assert_eq!(encrypted_record(dir.path(), "a").0, 2);
+    assert_eq!(store.load_secrets("a").unwrap(), Some(with_proxy.clone()));
+    assert_eq!(
+        store.load("a").unwrap().as_deref(),
+        Some("mail-secret-v2-7721")
+    );
+    assert_no_plaintext_files(dir.path(), b"proxy-secret-v2-9943");
+    assert_no_plaintext_files(dir.path(), b"mail-secret-v2-7721");
+
+    // 重新打开数据库可读回完整 v2 凭据
+    drop(store);
+    let reopened = Store::open(dir.path()).unwrap();
+    assert_eq!(reopened.load_secrets("a").unwrap(), Some(with_proxy));
+
+    // v2 密文跨版本降级为 v1 时因 AAD 绑定必须拒绝解密
+    let (_, nonce, ciphertext) = encrypted_record(dir.path(), "a");
+    database(dir.path())
+        .execute(
+            "UPDATE account_credentials SET version=1, nonce=?1, ciphertext=?2 WHERE account_id='a'",
+            params![nonce, ciphertext],
+        )
+        .unwrap();
+    assert!(reopened.load_secrets("a").is_err());
+
+    // 清除代理密码后重新回落到 version = 1
+    reopened
+        .save_secrets("a", &AccountSecrets::password_only("mail-secret-cleared"))
+        .unwrap();
+    assert_eq!(encrypted_record(dir.path(), "a").0, 1);
+    assert_eq!(
+        reopened.load_secrets("a").unwrap(),
+        Some(AccountSecrets::password_only("mail-secret-cleared"))
+    );
+}
+
+#[test]
+fn pending_account_update_atomically_stages_and_publishes_v2_proxy_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.save("a", "old-mail-pass").unwrap();
+    assert_eq!(encrypted_record(dir.path(), "a").0, 1);
+
+    let staged = AccountSecrets::new(
+        "new-mail-pass-4120".into(),
+        Some("new-proxy-pass-8821".into()),
+    );
+    store
+        .stage_account_update_secrets("a", r#"{"id":"a"}"#, &staged)
+        .unwrap();
+    assert!(
+        store.load_secrets("a").is_err(),
+        "存在 pending_account_updates 时必须阻止读取旧凭据"
+    );
+    assert_no_plaintext_files(dir.path(), b"new-proxy-pass-8821");
+    assert_no_plaintext_files(dir.path(), b"new-mail-pass-4120");
+
+    store.finish_account_update("a").unwrap();
+    assert!(store.pending_account_updates().unwrap().is_empty());
+    assert_eq!(encrypted_record(dir.path(), "a").0, 2);
+    assert_eq!(store.load_secrets("a").unwrap(), Some(staged));
+}

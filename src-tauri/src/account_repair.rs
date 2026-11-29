@@ -1,6 +1,9 @@
 //! 原账户连接修复：明确账户身份、配置版本和持久化恢复边界。
 
-use crate::config::{Account, ReceiveProtocol};
+use crate::{
+    config::{Account, ProxyInput, ReceiveProtocol},
+    credentials::AccountSecrets,
+};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
@@ -17,15 +20,17 @@ pub struct Update {
     pub pop3_tls: Option<bool>,
     pub smtp_host: Option<String>,
     pub smtp_port: Option<u16>,
+    pub proxy: Option<ProxyInput>,
 }
 
 impl Update {
-    pub fn password(&self) -> Option<&str> {
+    pub fn password_for(&self, kind: &str) -> Option<String> {
         self.password
             .as_deref()
-            .map(str::trim)
+            .map(|raw| crate::config::normalize_password(kind, raw))
             .filter(|s| !s.is_empty())
     }
+
     pub fn apply(&self, old: &Account) -> Result<Account> {
         if self
             .expected_revision
@@ -69,6 +74,7 @@ impl Update {
         if let Some(tls) = self.pop3_tls {
             next.pop3_tls = tls;
         }
+        next.proxy = crate::config::preview_proxy_update(self.proxy.as_ref(), &old.proxy)?;
         next.connection_revision = old
             .connection_revision
             .checked_add(1)
@@ -114,6 +120,28 @@ impl Update {
         }
         Ok(next)
     }
+
+    pub fn resolve_secrets(
+        &self,
+        old: &Account,
+        existing: Option<&AccountSecrets>,
+    ) -> Result<(Account, AccountSecrets)> {
+        let mut next = self.apply(old)?;
+        let password = match self.password_for(&old.kind) {
+            Some(p) => p,
+            None => existing
+                .map(|s| s.password.clone())
+                .filter(|p| !p.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("请填写新授权码"))?,
+        };
+        let (proxy, proxy_password) = crate::config::resolve_proxy(
+            self.proxy.as_ref(),
+            Some(&old.proxy),
+            existing.and_then(|s| s.proxy_password()),
+        )?;
+        next.proxy = proxy;
+        Ok((next, AccountSecrets::new(password, proxy_password)))
+    }
 }
 
 /// 恢复只提交连接字段；中断之后单独保存的签名、通知等配置不能倒退。
@@ -127,6 +155,7 @@ pub(crate) fn recover_configuration(current: &Account, pending: &Account) -> Res
             && current.pop3_tls == pending.pop3_tls
             && current.smtp_host == pending.smtp_host
             && current.smtp_port == pending.smtp_port
+            && current.proxy == pending.proxy
             && current.receive_epoch == pending.receive_epoch;
         anyhow::ensure!(matches, "账户更新恢复配置不匹配；保留原记录等待修复");
         return Ok(current.clone());
@@ -159,7 +188,12 @@ pub(crate) fn recover_configuration(current: &Account, pending: &Account) -> Res
             input.imap_port = None;
         }
     }
-    let next = input.apply(current)?;
+    let mut next = input.apply(current)?;
+    if pending.proxy.enabled {
+        crate::config::normalize_proxy_host(&pending.proxy.host, true)?;
+        anyhow::ensure!(pending.proxy.port > 0, "账户更新恢复代理端口无效");
+    }
+    next.proxy = pending.proxy.clone();
     anyhow::ensure!(
         next.receive_epoch == pending.receive_epoch,
         "账户更新恢复接收身份不匹配"
@@ -183,26 +217,41 @@ impl Probe {
                 detail: "连接及认证成功".into(),
             },
             Err(e) => {
-                let smtp = e.downcast_ref::<lettre::transport::smtp::Error>();
-                let category = if e.is::<crate::imap::AuthFailed>()
+                let proxy = e
+                    .chain()
+                    .find_map(|error| error.downcast_ref::<crate::proxy::ProxyError>());
+                let smtp = e
+                    .chain()
+                    .find_map(|error| error.downcast_ref::<lettre::transport::smtp::Error>());
+                let category = if matches!(proxy, Some(crate::proxy::ProxyError::AuthFailed(_)))
+                    || e.is::<crate::imap::AuthFailed>()
                     || e.is::<crate::pop3::AuthFailed>()
                     || smtp.and_then(|error| error.status()).is_some_and(|code| {
                         matches!(code.to_string().as_str(), "530" | "534" | "535" | "538")
                     }) {
                     "authorization"
+                } else if matches!(proxy, Some(crate::proxy::ProxyError::Config(_)))
+                    || e.chain()
+                        .any(|error| error.is::<rustls_pki_types::InvalidDnsNameError>())
+                {
+                    "configuration"
                 } else if smtp.is_some_and(|error| error.is_tls())
                     || e.chain()
                         .any(|error| error.is::<tokio_rustls::rustls::Error>())
                 {
                     "tls"
-                } else if smtp.is_some_and(|error| error.is_timeout())
+                } else if matches!(
+                    proxy,
+                    Some(
+                        crate::proxy::ProxyError::Unreachable(_)
+                            | crate::proxy::ProxyError::ConnectFailed(_)
+                    )
+                ) || smtp.is_some_and(|error| error.is_timeout())
                     || e.chain().any(|error| {
                         error.is::<std::io::Error>() || error.is::<tokio::time::error::Elapsed>()
                     })
                 {
                     "network"
-                } else if e.is::<rustls_pki_types::InvalidDnsNameError>() {
-                    "configuration"
                 } else {
                     "unknown"
                 };
@@ -222,22 +271,39 @@ pub struct ConnectionTest {
     pub send: Probe,
 }
 
-pub async fn test(account: &Account, pass: &str) -> ConnectionTest {
+pub async fn test(account: &Account, secrets: &AccountSecrets) -> ConnectionTest {
     let receive = async {
         match account.receive_protocol {
             ReceiveProtocol::Imap => {
-                let mut session = crate::imap::login(account, pass).await?;
+                let mut session = crate::imap::login_with_proxy(
+                    account,
+                    &secrets.password,
+                    secrets.proxy_password(),
+                )
+                .await?;
                 let _ =
                     tokio::time::timeout(std::time::Duration::from_secs(5), session.logout()).await;
             }
             ReceiveProtocol::Pop3 => {
-                let session = crate::pop3::Pop3::login(account, pass).await?;
+                let session = crate::pop3::Pop3::login_with_proxy(
+                    account,
+                    &secrets.password,
+                    secrets.proxy_password(),
+                )
+                .await?;
                 let _ = session.quit().await;
             }
         }
         Ok(())
     };
-    let (receive, send) = tokio::join!(receive, crate::smtp::test_connection(account, pass));
+    let (receive, send) = tokio::join!(
+        receive,
+        crate::smtp::test_connection_with_proxy(
+            account,
+            &secrets.password,
+            secrets.proxy_password(),
+        )
+    );
     ConnectionTest {
         receive: Probe::from_result(receive),
         send: Probe::from_result(send),
@@ -299,17 +365,29 @@ pub(crate) async fn test_account_connection(
         .get(&account_id)
         .cloned()
         .ok_or("账号不存在")?;
-    let candidate = input.apply(&old).map_err(crate::err)?;
-    let password = match input.password() {
-        Some(p) => p.to_string(),
-        None => state
+    let needs_existing_email_pass = input.password_for(&old.kind).is_none();
+    let needs_existing_proxy_pass = match &input.proxy {
+        None => old.proxy.has_password,
+        Some(p) => {
+            old.proxy.has_password
+                && !p.clear_password
+                && !p.username.trim().is_empty()
+                && p.password.as_deref().is_none_or(str::is_empty)
+        }
+    };
+    let existing = if needs_existing_email_pass || needs_existing_proxy_pass {
+        state
             .credentials()
             .map_err(crate::err)?
-            .load(&account_id)
+            .load_secrets(&account_id)
             .map_err(crate::err)?
-            .ok_or("请填写新授权码")?,
+    } else {
+        None
     };
-    Ok(test(&candidate, &password).await)
+    let (candidate, secrets) = input
+        .resolve_secrets(&old, existing.as_ref())
+        .map_err(crate::err)?;
+    Ok(test(&candidate, &secrets).await)
 }
 
 #[tauri::command]
@@ -332,7 +410,7 @@ pub(crate) async fn update_account_connection(
     let credentials = state.credentials().map_err(crate::err)?;
     state.stop_account_connections(&account_id).await;
     // 即使提交完成后的读取失败，也不能把新配置与旧内存凭据拼在一起。
-    state.passwords.lock().unwrap().remove(&account_id);
+    state.secrets.lock().unwrap().remove(&account_id);
     let saved = {
         let mut store = state.store.lock().unwrap();
         store
@@ -340,9 +418,11 @@ pub(crate) async fn update_account_connection(
             .and_then(|()| {
                 let current = store
                     .get(&account_id)
+                    .cloned()
                     .ok_or_else(|| anyhow::anyhow!("账号不存在"))?;
-                let next = input.apply(current)?;
-                store.update_connection(next.clone(), input.password(), credentials)?;
+                let existing = credentials.load_secrets(&account_id)?;
+                let (next, secrets) = input.resolve_secrets(&current, existing.as_ref())?;
+                store.update_connection_with_secrets(next.clone(), &secrets, credentials)?;
                 Ok(next)
             })
     };
@@ -373,13 +453,15 @@ pub(crate) async fn update_account_connection(
                 .unwrap_or(true);
             if !pending {
                 let current = state.store.lock().unwrap().get(&account_id).cloned();
-                if let (Some(current), Ok(Some(pass))) = (current, credentials.load(&account_id)) {
+                if let (Some(current), Ok(Some(secrets))) =
+                    (current, credentials.load_secrets(&account_id))
+                {
                     state
-                        .passwords
+                        .secrets
                         .lock()
                         .unwrap()
-                        .insert(account_id.clone(), pass.clone());
-                    state.start_watcher(&app, current, pass);
+                        .insert(account_id.clone(), secrets.clone());
+                    state.start_watcher(&app, current, secrets);
                     state.start_cache_warm(
                         &app,
                         &account_id,
@@ -388,21 +470,21 @@ pub(crate) async fn update_account_connection(
                     );
                 }
             } else {
-                state.passwords.lock().unwrap().remove(&account_id);
+                state.secrets.lock().unwrap().remove(&account_id);
             }
             return Err(crate::err(error));
         }
     };
-    let pass = credentials
-        .load(&account_id)
+    let secrets = credentials
+        .load_secrets(&account_id)
         .map_err(crate::err)?
         .ok_or("设置已保存，但无法读取新授权码；请重试连接")?;
     state
-        .passwords
+        .secrets
         .lock()
         .unwrap()
-        .insert(account_id.clone(), pass.clone());
-    state.start_watcher(&app, account.clone(), pass);
+        .insert(account_id.clone(), secrets.clone());
+    state.start_watcher(&app, account.clone(), secrets);
     state.start_cache_warm(&app, &account_id, std::time::Duration::from_secs(10), false);
     Ok(account)
 }
@@ -529,7 +611,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({"name":"Changed", "password":""})).unwrap();
         let next = input.apply(store.get("a").unwrap()).unwrap();
         store
-            .update_connection(next, input.password(), &secrets)
+            .update_connection(next, input.password_for("custom").as_deref(), &secrets)
             .unwrap();
         assert_eq!(secrets.load("a").unwrap().as_deref(), Some("old-secret"));
         assert_eq!(
@@ -558,7 +640,7 @@ mod tests {
             store
                 .update_connection(
                     input.apply(store.get("a").unwrap()).unwrap(),
-                    input.password(),
+                    input.password_for("custom").as_deref(),
                     &secrets
                 )
                 .is_err()
@@ -585,7 +667,7 @@ mod tests {
             store
                 .update_connection(
                     input.apply(store.get("a").unwrap()).unwrap(),
-                    input.password(),
+                    input.password_for("custom").as_deref(),
                     &secrets
                 )
                 .is_err()
@@ -621,7 +703,7 @@ mod tests {
             .stage_account_update(
                 "b",
                 &serde_json::to_string(&b_update.apply(&other).unwrap()).unwrap(),
-                b_update.password(),
+                b_update.password_for("custom").as_deref(),
             )
             .unwrap();
         let next = Update::default().apply(store.get("a").unwrap()).unwrap();
@@ -650,7 +732,7 @@ mod tests {
                 db.execute_batch("CREATE TRIGGER reject_publish BEFORE UPDATE ON account_credentials BEGIN SELECT RAISE(ABORT, 'simulated publish failure'); END;").unwrap();
                 assert!(
                     store
-                        .update_connection(next, input.password(), &secrets)
+                        .update_connection(next, input.password_for("custom").as_deref(), &secrets)
                         .is_err()
                 );
                 db.execute_batch("DROP TRIGGER reject_publish").unwrap();
@@ -659,7 +741,7 @@ mod tests {
                     .stage_account_update(
                         "a",
                         &serde_json::to_string(&next).unwrap(),
-                        input.password(),
+                        input.password_for("custom").as_deref(),
                     )
                     .unwrap();
             }
@@ -690,7 +772,7 @@ mod tests {
             store
                 .update_connection(
                     input.apply(store.get("a").unwrap()).unwrap(),
-                    input.password(),
+                    input.password_for("custom").as_deref(),
                     &secrets
                 )
                 .is_err()
@@ -722,7 +804,7 @@ mod tests {
             .stage_account_update(
                 "a",
                 &serde_json::to_string(&next).unwrap(),
-                input.password(),
+                input.password_for("custom").as_deref(),
             )
             .unwrap();
         assert!(secrets.load("a").is_err(), "提交未完成时不加载旧密码");
@@ -800,5 +882,196 @@ mod tests {
         assert_eq!(store.get("b").unwrap().smtp_port, 587);
         assert_eq!(secrets.load("b").unwrap().as_deref(), Some("new-secret"));
         assert_eq!(secrets.pending_account_updates().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn probe_classifies_proxy_errors_accurately() {
+        use crate::proxy::ProxyError;
+        assert_eq!(
+            Probe::from_result(Err(ProxyError::AuthFailed("bad auth".into()).into())).category,
+            "authorization"
+        );
+        assert_eq!(
+            Probe::from_result(Err(ProxyError::Unreachable("timeout".into()).into())).category,
+            "network"
+        );
+        assert_eq!(
+            Probe::from_result(Err(ProxyError::ConnectFailed("refused".into()).into())).category,
+            "network"
+        );
+        assert_eq!(
+            Probe::from_result(Err(ProxyError::Config("bad port".into()).into())).category,
+            "configuration"
+        );
+    }
+
+    #[test]
+    fn repair_normalizes_gmail_password_and_preserves_non_gmail_internal_spaces() {
+        let mut gmail = original();
+        gmail.kind = "gmail".into();
+        let existing = AccountSecrets::password_only("old");
+        let input: Update = serde_json::from_value(serde_json::json!({
+            "password": " abcd efgh\tijkl\u{3000}mnop "
+        }))
+        .unwrap();
+        let (_, resolved) = input.resolve_secrets(&gmail, Some(&existing)).unwrap();
+        assert_eq!(resolved.password, "abcdefghijklmnop");
+
+        let custom = original();
+        let input: Update = serde_json::from_value(serde_json::json!({
+            "password": " keep inner space "
+        }))
+        .unwrap();
+        let (_, resolved) = input.resolve_secrets(&custom, Some(&existing)).unwrap();
+        assert_eq!(resolved.password, "keep inner space");
+    }
+
+    #[test]
+    fn proxy_update_keeps_receive_epoch_and_honors_password_retention_and_clear_semantics() {
+        let old = original();
+        let base_secrets = AccountSecrets::password_only("mail-pw");
+
+        // 1. 启用带密码的 SOCKS5 代理：递增 connection_revision，不递增 receive_epoch
+        let enable: Update = serde_json::from_value(serde_json::json!({
+            "proxy": {
+                "enabled": true,
+                "kind": "socks5",
+                "host": "127.0.0.1",
+                "port": 7897,
+                "username": "alice",
+                "password": "proxy-pw-1"
+            }
+        }))
+        .unwrap();
+        let (acct1, sec1) = enable.resolve_secrets(&old, Some(&base_secrets)).unwrap();
+        assert_eq!(acct1.connection_revision, 2);
+        assert_eq!(acct1.receive_epoch, 1);
+        assert_eq!(acct1.archive_dirs, old.archive_dirs);
+        assert_eq!(acct1.signature, old.signature);
+        assert!(acct1.proxy.enabled);
+        assert!(acct1.proxy.has_password);
+        assert_eq!(sec1.proxy_password.as_deref(), Some("proxy-pw-1"));
+
+        // 2. 省略 proxy 字段（如 reconnect_account）：保持原代理配置与密码不变
+        let omit = Update::default();
+        let (acct2, sec2) = omit.resolve_secrets(&acct1, Some(&sec1)).unwrap();
+        assert_eq!(acct2.proxy, acct1.proxy);
+        assert_eq!(sec2, sec1);
+
+        // 3. proxy.password 为空且 clearPassword=false：保留原代理密码
+        let keep_pw: Update = serde_json::from_value(serde_json::json!({
+            "proxy": {
+                "enabled": true,
+                "kind": "http",
+                "host": "127.0.0.1",
+                "port": 7890,
+                "username": "alice",
+                "password": "",
+                "clearPassword": false
+            }
+        }))
+        .unwrap();
+        let (acct3, sec3) = keep_pw.resolve_secrets(&acct2, Some(&sec2)).unwrap();
+        assert_eq!(acct3.proxy.kind, config::ProxyKind::Http);
+        assert_eq!(acct3.proxy.port, 7890);
+        assert!(acct3.proxy.has_password);
+        assert_eq!(sec3.proxy_password.as_deref(), Some("proxy-pw-1"));
+
+        // 4. clearPassword=true：清除代理密码
+        let clear_pw: Update = serde_json::from_value(serde_json::json!({
+            "proxy": {
+                "enabled": true,
+                "kind": "http",
+                "host": "127.0.0.1",
+                "port": 7890,
+                "username": "alice",
+                "password": "",
+                "clearPassword": true
+            }
+        }))
+        .unwrap();
+        let (acct4, sec4) = clear_pw.resolve_secrets(&acct3, Some(&sec3)).unwrap();
+        assert!(!acct4.proxy.has_password);
+        assert_eq!(sec4.proxy_password, None);
+
+        // 5. 清空 username：同步清除已保存代理密码
+        let clear_user: Update = serde_json::from_value(serde_json::json!({
+            "proxy": {
+                "enabled": true,
+                "kind": "socks5",
+                "host": "127.0.0.1",
+                "port": 7897,
+                "username": "",
+                "password": ""
+            }
+        }))
+        .unwrap();
+        let (acct5, sec5) = clear_user.resolve_secrets(&acct1, Some(&sec1)).unwrap();
+        assert!(!acct5.proxy.has_password);
+        assert_eq!(sec5.proxy_password, None);
+    }
+
+    #[test]
+    fn interrupted_proxy_update_recovers_proxy_config_and_secret_atomically() {
+        for config_was_published in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let cred_store = credentials::Store::open(dir.path()).unwrap();
+            let mut store = config::Store::load(dir.path().into()).unwrap();
+            store
+                .add_with_password(original(), "old-secret", &cred_store)
+                .unwrap();
+
+            let input: Update = serde_json::from_value(serde_json::json!({
+                "proxy": {
+                    "enabled": true,
+                    "kind": "socks5",
+                    "host": "127.0.0.1",
+                    "port": 7897,
+                    "username": "proxy-u",
+                    "password": "proxy-p-recovery"
+                }
+            }))
+            .unwrap();
+            let existing = cred_store.load_secrets("a").unwrap();
+            let (next, next_secrets) = input
+                .resolve_secrets(store.get("a").unwrap(), existing.as_ref())
+                .unwrap();
+
+            if config_was_published {
+                let db = rusqlite::Connection::open(dir.path().join("local.db")).unwrap();
+                db.execute_batch("CREATE TRIGGER reject_publish BEFORE UPDATE ON account_credentials BEGIN SELECT RAISE(ABORT, 'simulated publish failure'); END;").unwrap();
+                assert!(
+                    store
+                        .update_connection_with_secrets(next, &next_secrets, &cred_store)
+                        .is_err()
+                );
+                db.execute_batch("DROP TRIGGER reject_publish").unwrap();
+            } else {
+                cred_store
+                    .stage_account_update_secrets(
+                        "a",
+                        &serde_json::to_string(&next).unwrap(),
+                        &next_secrets,
+                    )
+                    .unwrap();
+            }
+
+            // 中断后单独修改签名，恢复时不能覆盖签名，且必须完整恢复 proxy 与代理密码
+            store
+                .set_signature("a", "Separate signature".into())
+                .unwrap();
+            store.recover_account_updates(&cred_store).unwrap();
+            let recovered = store.get("a").unwrap();
+            assert_eq!(recovered.signature, "Separate signature");
+            assert_eq!(recovered.receive_epoch, 1);
+            assert!(recovered.proxy.enabled);
+            assert_eq!(recovered.proxy.kind, config::ProxyKind::Socks5);
+            assert_eq!(recovered.proxy.host, "127.0.0.1");
+            assert_eq!(recovered.proxy.port, 7897);
+            assert_eq!(recovered.proxy.username, "proxy-u");
+            assert!(recovered.proxy.has_password);
+            assert_eq!(cred_store.load_secrets("a").unwrap(), Some(next_secrets));
+            assert!(cred_store.pending_account_updates().unwrap().is_empty());
+        }
     }
 }

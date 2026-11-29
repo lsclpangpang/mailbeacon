@@ -688,7 +688,7 @@ fn publish(app: &AppHandle, account_id: &str, control: &Arc<Control>, mut status
 pub async fn watch(
     app: AppHandle,
     account: Account,
-    password: String,
+    secrets: crate::credentials::AccountSecrets,
     parent: PathBuf,
     control: Arc<Control>,
     mut status: Status,
@@ -696,7 +696,7 @@ pub async fn watch(
     let login = tokio::select! {
         biased;
         _ = control.cancelled() => None,
-        result = imap::login(&account, &password) => Some(result),
+        result = imap::login_with_proxy(&account, &secrets.password, secrets.proxy_password()) => Some(result),
     };
     match login {
         Some(Ok(mut session)) => {

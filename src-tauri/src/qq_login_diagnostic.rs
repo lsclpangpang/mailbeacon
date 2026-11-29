@@ -49,8 +49,9 @@ async fn qq_login_diagnostic() {
         imap_port: None,
         smtp_host: None,
         smtp_port: None,
+        proxy: None,
     };
-    let (account, password) = input
+    let (account, secrets) = input
         .into_account("diagnostic-not-persisted".into())
         .unwrap_or_else(|_| panic!("private diagnostic input is invalid"));
 
@@ -61,7 +62,9 @@ async fn qq_login_diagnostic() {
     let result = AssertUnwindSafe(async {
         eprintln!("before_login");
         // Production login already performs CAPABILITY and, when offered, ID.
-        let mut session = crate::imap::login(&account, &password).await?;
+        let mut session =
+            crate::imap::login_with_proxy(&account, &secrets.password, secrets.proxy_password())
+                .await?;
         eprintln!("after_login");
         tokio::time::timeout(Duration::from_secs(5), session.logout()).await??;
         eprintln!("after_logout");

@@ -41,22 +41,28 @@ async fn submit(
     app: &AppHandle,
     state: &AppState,
     acct: &Account,
-    pass: &str,
+    secrets: &crate::credentials::AccountSecrets,
     id: &str,
 ) -> Result<Record> {
     let store = state.sending()?;
     let existing = store.get(id)?.ok_or_else(|| anyhow!("发送记录不存在"))?;
     let recipients = existing.recipients.clone();
     let result = send_records::execute(store, id, |raw| async move {
-        smtp::send_raw(acct, pass, &recipients, &raw)
-            .await
-            .map_err(|e| {
-                if smtp::not_accepted(&e) {
-                    SendError::Rejected(format!("{e:#}"))
-                } else {
-                    SendError::Unknown(format!("{e:#}"))
-                }
-            })
+        smtp::send_raw_with_proxy(
+            acct,
+            &secrets.password,
+            secrets.proxy_password(),
+            &recipients,
+            &raw,
+        )
+        .await
+        .map_err(|e| {
+            if smtp::not_accepted(&e) {
+                SendError::Rejected(format!("{e:#}"))
+            } else {
+                SendError::Unknown(format!("{e:#}"))
+            }
+        })
     })
     .await;
     match &result {
@@ -102,7 +108,7 @@ pub(crate) async fn send_mail(
         }
         return Ok(existing);
     }
-    let (acct, pass) = state.account(&draft.account_id).map_err(err)?;
+    let (acct, secrets) = state.account(&draft.account_id).map_err(err)?;
     let quote = quote_raw(&state, &draft).await?;
     let attachments = resolve_attachments(&state, &draft.attachments)
         .await
@@ -139,7 +145,9 @@ pub(crate) async fn send_mail(
             &msg.formatted(),
         )
         .map_err(err)?;
-    let record = submit(&app, &state, &acct, &pass, &id).await.map_err(err)?;
+    let record = submit(&app, &state, &acct, &secrets, &id)
+        .await
+        .map_err(err)?;
     // 提交结果已持久化；清理草稿按各自账户重新加锁并核验收信身份。
     drop(_account_access);
     if record.status == Status::Accepted {
@@ -245,7 +253,7 @@ pub(crate) async fn send_scheduled(
     }
     let store = state.sending()?;
     let key = scheduled_key(account_id, id);
-    let (acct, pass) = state.account(account_id)?;
+    let (acct, secrets) = state.account(account_id)?;
     if store.get(&key)?.is_none() {
         // 旧版遗留的未知任务禁止因“立即发送”绕过保护。
         if legacy_uncertain(&item) {
@@ -268,7 +276,7 @@ pub(crate) async fn send_scheduled(
         )?;
     }
     state.outbox.modify(account_id, id, |i| i.sending = true)?;
-    let result = submit(app, &state, &acct, &pass, &key).await;
+    let result = submit(app, &state, &acct, &secrets, &key).await;
     match result {
         Ok(record) if record.status == Status::Accepted => {
             // 发送记录已持久确认，再删除待发入口；删除失败也绝不会再走 SMTP。
@@ -452,7 +460,7 @@ pub(crate) async fn resend_record(
     {
         return Ok(existing);
     }
-    let (acct, pass) = state.account(&previous.account_id).map_err(err)?;
+    let (acct, secrets) = state.account(&previous.account_id).map_err(err)?;
     if acct.email != previous.from {
         return Err("发件身份已改变，请导出后重新编辑".into());
     }
@@ -481,7 +489,9 @@ pub(crate) async fn resend_record(
             acct.receive_epoch,
         )
         .map_err(err)?;
-    let record = submit(&app, &state, &acct, &pass, &id).await.map_err(err)?;
+    let record = submit(&app, &state, &acct, &secrets, &id)
+        .await
+        .map_err(err)?;
     if record.status == Status::Accepted {
         if let Some(scheduled_id) = previous.scheduled_id {
             let _ = state.outbox.remove(&record.account_id, scheduled_id);
@@ -736,7 +746,7 @@ async fn submit_buffer(
     let store = state.sending()?;
     let before = store.get(id)?.ok_or_else(|| anyhow!("发送记录不存在"))?;
     let _gate = state.account_gate(&before.account_id).read_owned().await;
-    let (acct, pass) = match state.account(&before.account_id) {
+    let (acct, secrets) = match state.account(&before.account_id) {
         Ok(v) => v,
         Err(e) => {
             if before.status == Status::Buffered {
@@ -766,15 +776,21 @@ async fn submit_buffer(
     changed(app, &claim.record);
     let recipients = claim.record.recipients.clone();
     let result = buffer::execute_claimed(store, claim, now_ms, |raw| async move {
-        smtp::send_raw(&acct, &pass, &recipients, &raw)
-            .await
-            .map_err(|e| {
-                if smtp::not_accepted(&e) {
-                    SendError::Rejected(format!("{e:#}"))
-                } else {
-                    SendError::Unknown(format!("{e:#}"))
-                }
-            })
+        smtp::send_raw_with_proxy(
+            &acct,
+            &secrets.password,
+            secrets.proxy_password(),
+            &recipients,
+            &raw,
+        )
+        .await
+        .map_err(|e| {
+            if smtp::not_accepted(&e) {
+                SendError::Rejected(format!("{e:#}"))
+            } else {
+                SendError::Unknown(format!("{e:#}"))
+            }
+        })
     })
     .await;
     if let Ok(Some(record)) = store.get(id) {
@@ -958,7 +974,7 @@ async fn check_reminder_account(app: &AppHandle, account_id: &str) -> Result<()>
         if tasks.is_empty() {
             return Ok(());
         }
-        let (account, pass) = state.account(account_id)?;
+        let (account, secrets) = state.account(account_id)?;
         if account.receive_protocol != config::ReceiveProtocol::Imap {
             bail!("POP3暂不支持持久回复核对");
         }
@@ -973,7 +989,8 @@ async fn check_reminder_account(app: &AppHandle, account_id: &str) -> Result<()>
         let started = now_ms();
         let _ = app.emit("mail-reminder-scan", serde_json::json!({"accountId":account_id,"state":"checking","processedHeaders":0}));
         let mut processed = 0u64;
-        let mut session = imap::login(&account, &pass).await?;
+        let mut session =
+            imap::login_with_proxy(&account, &secrets.password, secrets.proxy_password()).await?;
         let round = reminders::scan_reply_round(
             &mut session,
             account_id,

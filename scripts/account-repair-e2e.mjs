@@ -148,12 +148,105 @@ try {
   check('adopting the new snapshot replays its already-arrived connection event', await run(`return S.live.a1.detail==='new callback before command reply' && !S.accountRepairEvents.has('a1');`));
   await run(`document.querySelector('[data-account-repair="a1"] [name="name"]').dispatchEvent(new Event('input',{bubbles:true}));`);
   check('editing invalidates the previous connection-test conclusion', await run(`return document.querySelector('[data-account-repair="a1"] .connection-status').textContent.includes('尚未保存');`));
-  await run(`closeOverlay(); openSettings(true); formKind='custom'; formReceiveProtocol='pop3'; document.querySelector('#acct-form-wrap').innerHTML=accountForm(); const f=document.querySelector('#acct-form'); Object.assign(f.elements.email,{value:'demo@example.test'}); f.elements.password.value='mock-new'; f.elements.pop3Host.value='pop.example.test'; f.elements.pop3Port.value='110'; f.elements.pop3Tls.checked=false; f.elements.smtpHost.value='smtp.example.test'; f.elements.smtpPort.value='587';`);
+  check('Gmail repair form renders clickable app-password link while non-Gmail omits it', await run(`
+    const gLink = document.querySelector('[data-account-repair="a1"] a.hint-link[data-link="https://myaccount.google.com/apppasswords"]');
+    const otherLink = document.querySelector('[data-account-repair="a2"] a.hint-link[data-link="https://myaccount.google.com/apppasswords"]');
+    return !!gLink && gLink.textContent.trim() === 'myaccount.google.com/apppasswords' && !otherLink;
+  `));
+  await run(`window.__lastOpenedLink = null; window.__beforeLinkHref = location.href;`);
+  await click('[data-account-repair="a1"] a.hint-link');
+  await waitFor(`window.__lastOpenedLink === 'https://myaccount.google.com/apppasswords'`, 'repair Gmail link invoked open_link');
+  check('clicking Gmail repair link opens via open_link without navigating the WebView', await run(`return window.__lastOpenedLink === 'https://myaccount.google.com/apppasswords' && location.href === window.__beforeLinkHref;`));
+  await click('[data-account-repair="a1"] [name="proxyEnabled"]');
+  check('enabling repair proxy reveals proxy fields and marks unsaved', await run(`
+    const f = document.querySelector('[data-account-repair="a1"]');
+    return !f.querySelector('.proxy-fields').hidden && f.elements.proxyHost.required && f.elements.proxyPort.required && f.querySelector('.connection-status').textContent.includes('尚未保存');
+  `));
+  await run(`
+    const f = document.querySelector('[data-account-repair="a1"]');
+    f.elements.proxyKind.value = 'http';
+    f.elements.proxyKind.dispatchEvent(new Event('change', { bubbles: true }));
+    f.elements.proxyHost.value = '127.0.0.1';
+    f.elements.proxyPort.value = '8080';
+    f.elements.proxyUsername.value = 'proxyuser';
+    f.elements.proxyPassword.value = 'proxysecret';
+  `);
+  await click('[data-account-repair="a1"] [data-action="toggle-proxy-password"]');
+  check('proxy password toggle reveals and hides typed proxy password', await run(`return document.querySelector('[data-account-repair="a1"] [name="proxyPassword"]').type === 'text';`));
+  await click('[data-account-repair="a1"] [type="submit"]');
+  await waitFor(`document.querySelector('[data-account-repair="a1"]').dataset.busy === 'false' && account('a1').proxy?.enabled === true`, 'proxy saved');
+  check('saving proxy updates summary, reveals clear control, and clears proxy password without leaking secret', await run(`
+    const f = document.querySelector('[data-account-repair="a1"]');
+    const a = account('a1');
+    const summary = document.querySelector('[data-settings-account="a1"] .account-proxy-summary');
+    return f.elements.proxyPassword.value === ''
+      && f.elements.proxyPassword.type === 'password'
+      && !f.querySelector('.proxy-clear').hidden
+      && !f.querySelector('.proxy-password-hint').hidden
+      && a.proxy.hasPassword === true
+      && !('password' in a.proxy)
+      && !summary.hidden && summary.textContent.includes('HTTP 127.0.0.1:8080');
+  `));
+  await click('[data-account-repair="a1"] [name="proxyClearPassword"]');
+  await click('[data-account-repair="a1"] [type="submit"]');
+  await waitFor(`document.querySelector('[data-account-repair="a1"]').dataset.busy === 'false' && account('a1').proxy?.hasPassword === false`, 'proxy password cleared');
+  check('clearing proxy password hides clear control and updates hasPassword', await run(`
+    const f = document.querySelector('[data-account-repair="a1"]');
+    return account('a1').proxy.hasPassword === false && f.querySelector('.proxy-clear').hidden && f.querySelector('.proxy-password-hint').hidden;
+  `));
+  await click('[data-account-repair="a1"] [name="proxyEnabled"]');
+  await click('[data-account-repair="a1"] [type="submit"]');
+  await waitFor(`document.querySelector('[data-account-repair="a1"]').dataset.busy === 'false' && account('a1').proxy?.enabled === false`, 'proxy disabled');
+  check('disabling proxy hides summary badge while retaining host and port draft', await run(`
+    const f = document.querySelector('[data-account-repair="a1"]');
+    const summary = document.querySelector('[data-settings-account="a1"] .account-proxy-summary');
+    return summary.hidden && f.querySelector('.proxy-fields').hidden && f.elements.proxyHost.value === '127.0.0.1' && f.elements.proxyPort.value === '8080';
+  `));
+  await run(`closeOverlay(); openSettings(true);`);
+  await click('#acct-form-wrap [data-kind="gmail"]');
+  await run(`window.__lastOpenedLink = null; window.__beforeLinkHref = location.href;`);
+  await click('#acct-form a.hint-link');
+  await waitFor(`window.__lastOpenedLink === 'https://myaccount.google.com/apppasswords'`, 'add-account Gmail link invoked open_link');
+  check('add-account Gmail form opens app-password guide link via open_link without navigating', await run(`return window.__lastOpenedLink === 'https://myaccount.google.com/apppasswords' && location.href === window.__beforeLinkHref;`));
+  await run(`window.__acctFormRef = document.querySelector('#acct-form'); document.querySelector('#acct-form [name="proxyEnabled"]').focus();`);
+  await click('#acct-form [name="proxyEnabled"]');
+  check('toggling add-account proxyEnabled shows fields without rebuilding form or losing focus', await run(`
+    const f = document.querySelector('#acct-form');
+    return f === window.__acctFormRef && !f.querySelector('.proxy-fields').hidden && f.elements.proxyHost.required && f.elements.proxyPort.required && document.activeElement === f.elements.proxyEnabled;
+  `));
+  await run(`
+    const f = document.querySelector('#acct-form');
+    f.elements.email.value = 'demo@example.test';
+    f.elements.proxyKind.value = 'http';
+    f.elements.proxyKind.dispatchEvent(new Event('change', { bubbles: true }));
+    f.elements.proxyHost.value = '127.0.0.1';
+    f.elements.proxyPort.value = '7897';
+    f.elements.proxyUsername.value = 'adduser';
+    f.elements.proxyPassword.value = 'addpass';
+  `);
+  await click('#acct-form-wrap [data-kind="custom"]');
+  check('switching mailbox kind retains filled proxy settings and dropdown state', await run(`
+    const f = document.querySelector('#acct-form');
+    return f.elements.proxyEnabled.checked && !f.querySelector('.proxy-fields').hidden && f.elements.proxyKind.value === 'http' && f.elements.proxyKind.nextElementSibling?.textContent.includes('HTTP') && f.elements.proxyHost.value === '127.0.0.1' && f.elements.proxyPort.value === '7897' && f.elements.proxyUsername.value === 'adduser' && f.elements.proxyPassword.value === 'addpass';
+  `));
+  await run(`
+    const f = document.querySelector('#acct-form');
+    f.elements.receiveProtocol.value = 'pop3';
+    f.elements.receiveProtocol.dispatchEvent(new Event('change', { bubbles: true }));
+    const nf = document.querySelector('#acct-form');
+    Object.assign(nf.elements.email, { value: 'demo@example.test' });
+    nf.elements.password.value = 'mock-new';
+    nf.elements.pop3Host.value = 'pop.example.test';
+    nf.elements.pop3Port.value = '110';
+    nf.elements.pop3Tls.checked = false;
+    nf.elements.smtpHost.value = 'smtp.example.test';
+    nf.elements.smtpPort.value = '587';
+  `);
   await click('#acct-form [type="submit"]');
   await waitFor(`!!document.querySelector('#acct-form .form-err')`, 'mock new-account login rejected');
-  check('new-account failure preserves host, port, TLS and temporary new secret', await run(`const f=document.querySelector('#acct-form'); return f.elements.pop3Host.value==='pop.example.test' && f.elements.pop3Port.value==='110' && !f.elements.pop3Tls.checked && f.elements.smtpPort.value==='587' && f.elements.password.value==='mock-new';`));
+  check('new-account failure preserves host, port, TLS, proxy settings and temporary new secret', await run(`const f=document.querySelector('#acct-form'); return f.elements.pop3Host.value==='pop.example.test' && f.elements.pop3Port.value==='110' && !f.elements.pop3Tls.checked && f.elements.smtpPort.value==='587' && f.elements.password.value==='mock-new' && f.elements.proxyEnabled.checked && !f.querySelector('.proxy-fields').hidden && f.elements.proxyKind.value==='http' && f.elements.proxyHost.value==='127.0.0.1' && f.elements.proxyPort.value==='7897' && f.elements.proxyUsername.value==='adduser' && f.elements.proxyPassword.value==='addpass';`));
   await run(`closeOverlay();`);
-  check('closing the sheet removes its password fields', await run(`return !document.querySelector('input[name="password"]');`));
+  check('closing the sheet removes its password fields', await run(`return !document.querySelector('input[name="password"]') && !document.querySelector('input[name="proxyPassword"]');`));
 } catch (error) {
   check('browser test completes without an unexpected exception', false, error.stack || String(error));
 } finally {

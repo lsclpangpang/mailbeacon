@@ -1,7 +1,12 @@
 //! 发信：SMTP 发出后，确认「已发送」里有这封邮件，没有就补存一份。
 //! QQ/163 等是否自动保存取决于网页版设置，Gmail 一定会自动保存，所以按实际结果判断，避免重复。
 
-use std::time::Duration;
+use std::{
+    net::SocketAddr,
+    pin::Pin,
+    task::{Context as TaskContext, Poll},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow, bail};
 use lettre::{
@@ -9,8 +14,9 @@ use lettre::{
     address::Envelope,
     message::{Attachment, Mailbox, MultiPart, SinglePart, header::ContentType},
     transport::smtp::{
-        authentication::Credentials,
-        client::{Certificate, Tls, TlsParameters},
+        authentication::{Credentials, DEFAULT_MECHANISMS},
+        client::{AsyncSmtpConnection, AsyncTokioStream, Certificate, Tls, TlsParameters},
+        extension::ClientId,
     },
 };
 #[cfg(test)]
@@ -593,8 +599,135 @@ pub fn rejected(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.is::<Rejected>())
 }
 
+const SMTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
+struct ProxiedTlsStream(tokio_rustls::client::TlsStream<tokio::net::TcpStream>);
+
+impl tokio::io::AsyncRead for ProxiedTlsStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for ProxiedTlsStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+impl AsyncTokioStream for ProxiedTlsStream {
+    fn peer_addr(&self) -> std::io::Result<SocketAddr> {
+        self.0.get_ref().0.peer_addr()
+    }
+}
+
+fn tls_parameters(host: &str) -> Result<TlsParameters> {
+    let mut builder = TlsParameters::builder(host.to_string());
+    if let Some(pem) = crate::imap::extra_ca_pem() {
+        builder = builder.add_root_certificate(Certificate::from_pem(&pem)?);
+    }
+    Ok(builder.build_rustls()?)
+}
+
+async fn connect_proxied(
+    acct: &Account,
+    pass: &str,
+    proxy_pass: Option<&str>,
+) -> Result<AsyncSmtpConnection> {
+    tokio::time::timeout(SMTP_TIMEOUT, async {
+        let tcp = crate::proxy::connect_tcp(
+            Some(&acct.proxy),
+            proxy_pass,
+            &acct.smtp_host,
+            acct.smtp_port,
+            SMTP_TIMEOUT,
+        )
+        .await?;
+        let _ = tcp.set_nodelay(true);
+        let implicit_tls = !matches!(acct.smtp_port, 25 | 587 | 2525);
+        let hello_name = ClientId::default();
+        let mut conn = if implicit_tls {
+            let server_name = rustls_pki_types::ServerName::try_from(acct.smtp_host.clone())?;
+            let tls = crate::imap::tls().connect(server_name, tcp).await?;
+            AsyncSmtpConnection::connect_with_transport(
+                Box::new(ProxiedTlsStream(tls)),
+                &hello_name,
+            )
+            .await?
+        } else {
+            let mut conn =
+                AsyncSmtpConnection::connect_with_transport(Box::new(tcp), &hello_name).await?;
+            let params = tls_parameters(&acct.smtp_host)?;
+            conn.starttls(params, &hello_name).await?;
+            conn
+        };
+        conn.auth(
+            DEFAULT_MECHANISMS,
+            &Credentials::new(acct.email.clone(), pass.to_string()),
+        )
+        .await?;
+        Ok::<AsyncSmtpConnection, anyhow::Error>(conn)
+    })
+    .await
+    .context("连接 SMTP 服务器超时")?
+}
+
+fn pre_send_error(e: anyhow::Error) -> anyhow::Error {
+    if let Some(smtp_err) = e
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<lettre::transport::smtp::Error>())
+    {
+        if smtp_err.is_permanent() {
+            if smtp_err.to_string().to_ascii_lowercase().contains("auth")
+                || smtp_err.status().is_some_and(|c| {
+                    matches!(c.to_string().as_str(), "530" | "534" | "535" | "538")
+                })
+            {
+                return Rejected(format!(
+                    "发信登录失败，请确认授权码正确并已开启 SMTP：{smtp_err}"
+                ))
+                .into();
+            }
+            return Rejected(format!("发送失败：{smtp_err}")).into();
+        }
+    }
+    NotAccepted(format!("{e:#}")).into()
+}
+
 /// 直接发出一封已经组好的原文（已读回执、定时发送）。
+#[allow(dead_code)]
 pub async fn send_raw(acct: &Account, pass: &str, to: &[String], raw: &[u8]) -> Result<()> {
+    send_raw_with_proxy(acct, pass, None, to, raw).await
+}
+
+/// 直接发出一封已经组好的原文；启用代理时通过代理隧道发信。
+pub async fn send_raw_with_proxy(
+    acct: &Account,
+    pass: &str,
+    proxy_pass: Option<&str>,
+    to: &[String],
+    raw: &[u8],
+) -> Result<()> {
     let from: Address = acct
         .email
         .parse()
@@ -607,11 +740,32 @@ pub async fn send_raw(acct: &Account, pass: &str, to: &[String], raw: &[u8]) -> 
         })
         .collect::<Result<_>>()?;
     let envelope = Envelope::new(Some(from), to)?;
-    transport(acct, pass)?
-        .send_raw(&envelope, raw)
+    if !acct.proxy.enabled {
+        transport(acct, pass)?
+            .send_raw(&envelope, raw)
+            .await
+            .map_err(send_error)?;
+        return Ok(());
+    }
+    // 发生在 conn.send 之前的代理/TLS/握手/认证失败，邮件明确未被接受。
+    let mut conn = connect_proxied(acct, pass, proxy_pass)
         .await
-        .map_err(send_error)?;
-    Ok(())
+        .map_err(pre_send_error)?;
+    let sent = tokio::time::timeout(SMTP_TIMEOUT, conn.send(&envelope, raw)).await;
+    match sent {
+        Ok(Ok(_)) => {
+            let _ = tokio::time::timeout(Duration::from_secs(5), conn.quit()).await;
+            Ok(())
+        }
+        Ok(Err(e)) => {
+            conn.abort().await;
+            Err(send_error(e))
+        }
+        Err(_) => {
+            conn.abort().await;
+            Err(anyhow!("发送结果尚未确认：等待 SMTP 响应超时"))
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -646,11 +800,30 @@ pub async fn send(acct: &Account, pass: &str, msg: Message) -> Result<()> {
 }
 
 /// 仅连通性、TLS、认证和 NOOP；不会提交邮件。
+#[allow(dead_code)]
 pub async fn test_connection(acct: &Account, pass: &str) -> Result<()> {
-    let ok = transport(acct, pass)?
-        .test_connection()
+    test_connection_with_proxy(acct, pass, None).await
+}
+
+/// 仅连通性、TLS、认证和 NOOP；启用代理时通过代理隧道检测。
+pub async fn test_connection_with_proxy(
+    acct: &Account,
+    pass: &str,
+    proxy_pass: Option<&str>,
+) -> Result<()> {
+    if !acct.proxy.enabled {
+        let ok = transport(acct, pass)?
+            .test_connection()
+            .await
+            .map_err(anyhow::Error::from)?;
+        anyhow::ensure!(ok, "SMTP 连接检测未得到成功响应");
+        return Ok(());
+    }
+    let mut conn = connect_proxied(acct, pass, proxy_pass).await?;
+    let ok = tokio::time::timeout(SMTP_TIMEOUT, conn.test_connected())
         .await
-        .map_err(anyhow::Error::from)?;
+        .context("SMTP 连接检测超时")?;
+    let _ = tokio::time::timeout(Duration::from_secs(5), conn.quit()).await;
     anyhow::ensure!(ok, "SMTP 连接检测未得到成功响应");
     Ok(())
 }
@@ -726,6 +899,7 @@ mod tests {
             imap_port: 993,
             smtp_host: String::new(),
             smtp_port: 465,
+            proxy: Default::default(),
         }
     }
 

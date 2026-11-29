@@ -257,13 +257,14 @@ pub async fn refresh_sidebar_counts(
     }
     let outcome = async {
         let _permit = COUNT_NETWORK.acquire().await?;
-        let (current, password) = state.account(&account_id)?;
+        let (current, secrets) = state.account(&account_id)?;
         anyhow::ensure!(
             current.receive_epoch == account.receive_epoch,
             "收信服务器已更改，请重新读取数量"
         );
         let index = state.search_index()?.clone();
-        let mut session = imap::login(&current, &password).await?;
+        let mut session =
+            imap::login_with_proxy(&current, &secrets.password, secrets.proxy_password()).await?;
         let folders = imap::list_folders(&mut session).await?;
         {
             let _gate = state.account_gate(&account_id).read_owned().await;

@@ -56,6 +56,18 @@ test('switching mailbox type requires the new form hint and removal of the old h
   assert.equal(assessSnapshot(snapshot('gmail'), expected, 'qq').ready, false, 'must restore QQ');
   const duplicate = snapshot('gmail'); duplicate.elements.push(snapshot().elements.at(-1));
   assert.equal(assessSnapshot(duplicate, expected, 'gmail').ready, false, 'stale QQ form still exists');
+  const linkedGmail = snapshot('gmail');
+  linkedGmail.elements.splice(-1, 1,
+    item('先开启两步验证，再前往 ', 'Text'),
+    item('myaccount.google.com/apppasswords', 'Hyperlink', { invoke: true }),
+    item(' 生成 16 位应用专用密码（可直接粘贴带空格的密码，会自动去空格）。', 'Text'));
+  assert.equal(assessSnapshot(linkedGmail, expected, 'gmail').ready, true, 'clickable Gmail hint hyperlink satisfies readiness');
+  const hiddenLink = structuredClone(linkedGmail);
+  hiddenLink.elements.find(e => e.controlType === 'Hyperlink').offscreen = true;
+  assert.equal(assessSnapshot(hiddenLink, expected, 'gmail').ready, false, 'offscreen Gmail hint hyperlink must fail');
+  const staleLinkOnQq = snapshot('qq');
+  staleLinkOnQq.elements.push(item('myaccount.google.com/apppasswords', 'Hyperlink', { invoke: true }));
+  assert.equal(assessSnapshot(staleLinkOnQq, expected, 'qq').ready, false, 'stale Gmail hint hyperlink must fail QQ stage');
 });
 
 test('mailbox button must be enabled, visible, unique and support the real InvokePattern', async () => {

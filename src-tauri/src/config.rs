@@ -15,6 +15,185 @@ pub enum ReceiveProtocol {
     Pop3,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyKind {
+    #[default]
+    Socks5,
+    Http,
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// 持久化在 accounts.json 并暴露给前端的代理设置；绝不包含明文代理密码。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProxyConfig {
+    pub enabled: bool,
+    pub kind: ProxyKind,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub has_password: bool,
+}
+
+/// 前端提交的代理配置输入（添加账号与连接修复共用）。
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProxyInput {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub enabled: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub kind: ProxyKind,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub host: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub port: u16,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub username: String,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub clear_password: bool,
+}
+
+/// 规范化账号授权码/应用专用密码：
+/// 仅 Gmail 去除所有空白字符（便于直接粘贴带空格的 16 位应用专用密码），其他邮箱仅去首尾空白。
+pub(crate) fn normalize_password(kind: &str, raw: &str) -> String {
+    if kind.eq_ignore_ascii_case("gmail") {
+        raw.chars().filter(|c| !c.is_whitespace()).collect()
+    } else {
+        raw.trim().to_string()
+    }
+}
+
+pub(crate) fn normalize_proxy_host(raw: &str, strict: bool) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        if strict {
+            bail!("请填写代理服务器地址");
+        }
+        return Ok(String::new());
+    }
+    let normalized = if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+            inner
+        } else if strict {
+            bail!("代理服务器地址请填写有效主机名或 IP，不含协议或路径");
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    if strict
+        && (normalized.is_empty()
+            || normalized.chars().any(|c| {
+                c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '[' | ']')
+            })
+            || (normalized.contains(':') && normalized.parse::<std::net::Ipv6Addr>().is_err()))
+    {
+        bail!("代理服务器地址请填写有效主机名或 IP，不含协议或路径");
+    }
+    Ok(normalized.to_string())
+}
+
+/// 校验并归并代理配置与代理密码（支持保留、覆盖与清除语义）。
+pub(crate) fn resolve_proxy(
+    input: Option<&ProxyInput>,
+    existing: Option<&ProxyConfig>,
+    existing_proxy_password: Option<&str>,
+) -> Result<(ProxyConfig, Option<String>)> {
+    let Some(input) = input else {
+        return Ok((
+            existing.cloned().unwrap_or_default(),
+            existing_proxy_password
+                .filter(|p| !p.is_empty())
+                .map(str::to_string),
+        ));
+    };
+    let host = normalize_proxy_host(&input.host, input.enabled)?;
+    if input.enabled && input.port == 0 {
+        bail!("代理端口请填写 1～65535");
+    }
+    let username = input.username.trim().to_string();
+    if username
+        .chars()
+        .any(|c| c == '\r' || c == '\n' || c.is_control())
+    {
+        bail!("代理用户名不能包含换行或控制字符");
+    }
+    let raw_new_password = input.password.as_deref().filter(|p| !p.is_empty());
+    if let Some(password) = raw_new_password {
+        if password
+            .chars()
+            .any(|c| c == '\r' || c == '\n' || c.is_control())
+        {
+            bail!("代理密码不能包含换行或控制字符");
+        }
+        if !input.clear_password && username.is_empty() {
+            bail!("填写代理密码时请同时填写代理用户名");
+        }
+    }
+    let final_password = if input.clear_password {
+        None
+    } else if let Some(password) = raw_new_password {
+        Some(password.to_string())
+    } else if username.is_empty() {
+        None
+    } else {
+        existing_proxy_password
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(password) = &final_password {
+        if password
+            .chars()
+            .any(|c| c == '\r' || c == '\n' || c.is_control())
+        {
+            bail!("代理密码不能包含换行或控制字符");
+        }
+    }
+    if input.kind == ProxyKind::Socks5 {
+        if username.len() > 255 {
+            bail!("SOCKS5 代理用户名不能超过 255 字节");
+        }
+        if final_password.as_ref().is_some_and(|p| p.len() > 255) {
+            bail!("SOCKS5 代理密码不能超过 255 字节");
+        }
+    }
+    let config = ProxyConfig {
+        enabled: input.enabled,
+        kind: input.kind,
+        host,
+        port: input.port,
+        username,
+        has_password: final_password.is_some(),
+    };
+    Ok((config, final_password))
+}
+
+/// 在仅持有旧配置的纯配置校验/应用阶段计算新的 `ProxyConfig`。
+pub(crate) fn preview_proxy_update(
+    input: Option<&ProxyInput>,
+    existing: &ProxyConfig,
+) -> Result<ProxyConfig> {
+    let sentinel = if existing.has_password {
+        Some("x")
+    } else {
+        None
+    };
+    let (config, _) = resolve_proxy(input, Some(existing), sentinel)?;
+    Ok(config)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
@@ -56,6 +235,9 @@ pub struct Account {
     pub imap_port: u16,
     pub smtp_host: String,
     pub smtp_port: u16,
+    /// 网络代理设置；旧配置缺省为不启用代理。
+    #[serde(default)]
+    pub proxy: ProxyConfig,
 }
 
 pub(crate) fn initial_revision() -> u64 {
@@ -143,6 +325,8 @@ pub struct NewAccount {
     pub imap_port: Option<u16>,
     pub smtp_host: Option<String>,
     pub smtp_port: Option<u16>,
+    #[serde(default)]
+    pub proxy: Option<ProxyInput>,
 }
 
 fn default_pop3_port() -> u16 {
@@ -176,15 +360,16 @@ fn pop3_preset(kind: &str) -> Option<&'static str> {
 }
 
 impl NewAccount {
-    pub fn into_account(self, id: String) -> Result<(Account, String)> {
+    pub fn into_account(self, id: String) -> Result<(Account, crate::credentials::AccountSecrets)> {
         let email = self.email.trim().to_string();
         if !email.contains('@') {
             bail!("邮箱地址格式不对");
         }
-        let password = self.password.trim().to_string();
+        let password = normalize_password(&self.kind, &self.password);
         if password.is_empty() {
             bail!("请填写授权码");
         }
+        let (proxy, proxy_password) = resolve_proxy(self.proxy.as_ref(), None, None)?;
         let receive_protocol = self.receive_protocol.unwrap_or_default();
         let (imap_host, smtp_host) = match preset(&self.kind) {
             Some((i, s)) => (i.to_string(), s.to_string()),
@@ -233,8 +418,12 @@ impl NewAccount {
             imap_port: self.imap_port.unwrap_or(993),
             smtp_host: smtp_host.trim().to_string(),
             smtp_port: self.smtp_port.unwrap_or(465),
+            proxy,
         };
-        Ok((acct, password))
+        Ok((
+            acct,
+            crate::credentials::AccountSecrets::new(password, proxy_password),
+        ))
     }
 }
 
@@ -290,10 +479,25 @@ impl Store {
 
     /// 保存新账号及本地授权码；失败时恢复内存并尽力清理本次新增的凭据。
     /// JSON 和 SQLite 分别持久化，不承诺两者在断电时构成同一个原子事务。
+    #[allow(dead_code)]
     pub fn add_with_password(
         &mut self,
         account: Account,
         password: &str,
+        credentials: &crate::credentials::Store,
+    ) -> Result<()> {
+        self.add_with_secrets(
+            account,
+            &crate::credentials::AccountSecrets::password_only(password),
+            credentials,
+        )
+    }
+
+    /// 保存新账号及完整本地凭据（含可选代理密码）；失败时恢复内存并尽力清理本次新增的凭据。
+    pub fn add_with_secrets(
+        &mut self,
+        account: Account,
+        secrets: &crate::credentials::AccountSecrets,
         credentials: &crate::credentials::Store,
     ) -> Result<()> {
         if self.accounts.iter().any(|a| a.id == account.id) {
@@ -307,14 +511,18 @@ impl Store {
             bail!("这个邮箱已经添加过了");
         }
         // 即使 JSON 中没有账号，也不能覆盖之前保存但尚未关联的授权码。
-        if credentials.load(&account.id)?.is_some() {
+        if credentials.load_secrets(&account.id)?.is_some() {
             bail!("账号标识已有本地授权码，请重试添加");
         }
         let id = account.id.clone();
         let previous_len = self.accounts.len();
+        let normalized = crate::credentials::AccountSecrets::new(
+            secrets.password.clone(),
+            secrets.proxy_password.clone(),
+        );
         let result = (|| {
-            credentials.save(&id, password)?;
-            if credentials.load(&id)?.as_deref() != Some(password) {
+            credentials.save_secrets(&id, &normalized)?;
+            if credentials.load_secrets(&id)?.as_ref() != Some(&normalized) {
                 bail!("本地授权码保存后校验失败");
             }
             self.accounts.push(account);
@@ -361,10 +569,30 @@ impl Store {
     }
 
     /// 更新同一账户；恢复记录只含配置和独立加密密文，从不存明文授权码。
+    #[allow(dead_code)]
     pub fn update_connection(
         &mut self,
         next: Account,
         password: Option<&str>,
+        credentials: &crate::credentials::Store,
+    ) -> Result<()> {
+        self.recover_account_update(&next.id, credentials)?;
+        let existing = credentials.load_secrets(&next.id)?;
+        let secrets = match password {
+            Some(p) => crate::credentials::AccountSecrets::new(
+                p.to_string(),
+                existing.and_then(|s| s.proxy_password),
+            ),
+            None => existing.ok_or_else(|| anyhow!("没有已保存的授权码，请填写新授权码"))?,
+        };
+        self.update_connection_with_secrets(next, &secrets, credentials)
+    }
+
+    /// 更新同一账户及其完整凭据（含可选代理密码）；通过 pending_account_updates 保障崩溃可原子恢复。
+    pub fn update_connection_with_secrets(
+        &mut self,
+        next: Account,
+        secrets: &crate::credentials::AccountSecrets,
         credentials: &crate::credentials::Store,
     ) -> Result<()> {
         self.recover_account_update(&next.id, credentials)?;
@@ -385,7 +613,11 @@ impl Store {
         {
             bail!("账户设置已更新，请重新打开后重试");
         }
-        credentials.stage_account_update(&next.id, &serde_json::to_string(&next)?, password)?;
+        credentials.stage_account_update_secrets(
+            &next.id,
+            &serde_json::to_string(&next)?,
+            secrets,
+        )?;
         self.accounts[index] = next.clone();
         if let Err(error) = self.save() {
             self.accounts[index] = old;
@@ -1043,5 +1275,148 @@ mod tests {
         assert_eq!(normalize_dir("/"), "/");
         assert_eq!(normalize_dir("C:\\"), "C:\\");
         assert_eq!(normalize_dir("C:\\Mail\\"), "C:\\Mail");
+    }
+
+    #[test]
+    fn normalize_password_strips_all_whitespace_only_for_gmail() {
+        assert_eq!(
+            normalize_password("gmail", "  abcd efgh\tijkl\u{3000}mnop\r\n "),
+            "abcdefghijklmnop"
+        );
+        assert_eq!(normalize_password("GMAIL", "ab cd\u{00a0}ef"), "abcdef");
+        for kind in ["qq", "163", "126", "exmail", "custom"] {
+            assert_eq!(
+                normalize_password(kind, "  keep inner\tspace  "),
+                "keep inner\tspace",
+                "non-Gmail kind={kind} must keep internal whitespace"
+            );
+        }
+
+        let gmail_input: NewAccount = serde_json::from_value(serde_json::json!({
+            "kind": "gmail",
+            "email": "user@gmail.com",
+            "password": " abcd efgh\tijkl\u{3000}mnop "
+        }))
+        .unwrap();
+        let (acct, secrets) = gmail_input.into_account("g1".into()).unwrap();
+        assert_eq!(acct.kind, "gmail");
+        assert_eq!(secrets.password, "abcdefghijklmnop");
+        assert_eq!(secrets.proxy_password, None);
+
+        let custom_input: NewAccount = serde_json::from_value(serde_json::json!({
+            "kind": "custom",
+            "email": "user@example.test",
+            "password": " pass with space ",
+            "imapHost": "imap.example.test",
+            "smtpHost": "smtp.example.test"
+        }))
+        .unwrap();
+        let (_, secrets) = custom_input.into_account("c1".into()).unwrap();
+        assert_eq!(secrets.password, "pass with space");
+    }
+
+    #[test]
+    fn legacy_accounts_json_without_proxy_defaults_disabled() {
+        let acct: Account = serde_json::from_str(OLD_ACCOUNT).unwrap();
+        assert_eq!(
+            acct.proxy,
+            ProxyConfig {
+                enabled: false,
+                kind: ProxyKind::Socks5,
+                host: String::new(),
+                port: 0,
+                username: String::new(),
+                has_password: false,
+            }
+        );
+    }
+
+    #[test]
+    fn proxy_validation_and_storage_never_write_plaintext_proxy_password() {
+        // IPv6 括号归一化 + 明文代理密码不落盘到 accounts.json
+        let input: NewAccount = serde_json::from_value(serde_json::json!({
+            "kind": "gmail",
+            "email": "proxy@gmail.com",
+            "password": "aaaa bbbb cccc dddd",
+            "proxy": {
+                "enabled": true,
+                "kind": "socks5",
+                "host": " [::1] ",
+                "port": 7897,
+                "username": " proxy-user ",
+                "password": "proxy-secret-value"
+            }
+        }))
+        .unwrap();
+        let (acct, secrets) = input.into_account("p1".into()).unwrap();
+        assert!(acct.proxy.enabled);
+        assert_eq!(acct.proxy.kind, ProxyKind::Socks5);
+        assert_eq!(acct.proxy.host, "::1");
+        assert_eq!(acct.proxy.port, 7897);
+        assert_eq!(acct.proxy.username, "proxy-user");
+        assert!(acct.proxy.has_password);
+        assert_eq!(secrets.password, "aaaabbbbccccdddd");
+        assert_eq!(
+            secrets.proxy_password.as_deref(),
+            Some("proxy-secret-value")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cred_store = crate::credentials::Store::open(dir.path()).unwrap();
+        let mut store = Store::load(dir.path().to_path_buf()).unwrap();
+        store.add_with_secrets(acct, &secrets, &cred_store).unwrap();
+        let raw_json = fs::read_to_string(dir.path().join("accounts.json")).unwrap();
+        assert!(!raw_json.contains("proxy-secret-value"));
+        assert!(!raw_json.contains("aaaabbbbccccdddd"));
+        assert!(raw_json.contains("\"hasPassword\": true"));
+        assert_eq!(cred_store.load_secrets("p1").unwrap(), Some(secrets));
+
+        // 停用代理时保留用户填写的字段且不强制 host/port 非空，支持 port: null
+        let disabled: ProxyInput = serde_json::from_value(serde_json::json!({
+            "enabled": false,
+            "kind": "http",
+            "host": "",
+            "port": null,
+            "username": "kept-user"
+        }))
+        .unwrap();
+        let (cfg, pw) = resolve_proxy(Some(&disabled), None, None).unwrap();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.kind, ProxyKind::Http);
+        assert_eq!(cfg.port, 0);
+        assert_eq!(cfg.username, "kept-user");
+        assert!(!cfg.has_password);
+        assert_eq!(pw, None);
+
+        // 校验非法参数
+        for bad in [
+            serde_json::json!({"enabled": true, "kind": "socks5", "host": "", "port": 7897}),
+            serde_json::json!({"enabled": true, "kind": "socks5", "host": "127.0.0.1", "port": 0}),
+            serde_json::json!({"enabled": true, "kind": "socks5", "host": "http://127.0.0.1", "port": 7897}),
+            serde_json::json!({"enabled": true, "kind": "socks5", "host": "127.0.0.1:7897", "port": 7897}),
+            serde_json::json!({"enabled": true, "kind": "socks5", "host": "bad host", "port": 7897}),
+            serde_json::json!({"enabled": true, "kind": "socks5", "host": "127.0.0.1", "port": 7897, "username": "", "password": "pw"}),
+            serde_json::json!({"enabled": true, "kind": "http", "host": "127.0.0.1", "port": 7890, "username": "u\r\nbad", "password": "pw"}),
+            serde_json::json!({"enabled": true, "kind": "http", "host": "127.0.0.1", "port": 7890, "username": "u", "password": "p\nw"}),
+            serde_json::json!({"enabled": true, "kind": "socks5", "host": "127.0.0.1", "port": 7897, "username": "u".repeat(256)}),
+            serde_json::json!({"enabled": true, "kind": "socks5", "host": "127.0.0.1", "port": 7897, "username": "u", "password": "p".repeat(256)}),
+        ] {
+            let input: ProxyInput = serde_json::from_value(bad.clone()).unwrap();
+            assert!(
+                resolve_proxy(Some(&input), None, None).is_err(),
+                "expected proxy validation error for {bad}"
+            );
+        }
+
+        // 拒绝未知字段
+        assert!(
+            serde_json::from_value::<ProxyInput>(serde_json::json!({
+                "enabled": true,
+                "host": "127.0.0.1",
+                "port": 7897,
+                "unknownField": true
+            }))
+            .is_err()
+        );
     }
 }
