@@ -277,4 +277,29 @@ fn send_buffer_active_sends_include_old_paused_and_submitting_beyond_history_pag
     assert_eq!(s.active_sends().unwrap()[0].status, Status::Submitting);
     s.finish_submission("old", Ok(()), 3001).unwrap();
     assert!(s.active_sends().unwrap().is_empty());
+    assert!(
+        !d.path().join("send-records/old.draft").exists(),
+        "SMTP 确认接受后立即删除冗余 .draft 原文释放磁盘空间"
+    );
+    assert!(d.path().join("send-records/old.eml").exists());
+}
+
+#[test]
+fn reconcile_candidates_and_restore_flag_clear_prevent_repeated_scans() {
+    let d = tempfile::tempdir().unwrap();
+    let s = Store::open(d.path()).unwrap();
+    s.enqueue_buffer(input("b-cancel"), RAW, DRAFT, meta("r-cancel"))
+        .unwrap();
+    assert_eq!(s.reconcile_buffer_candidates().unwrap().len(), 1);
+    s.cancel_buffered("b-cancel").unwrap();
+    assert_eq!(
+        s.reconcile_buffer_candidates().unwrap().len(),
+        1,
+        "restoreRequested=true 时纳入后台恢复候选"
+    );
+    s.clear_restore_requested("b-cancel").unwrap();
+    assert!(
+        s.reconcile_buffer_candidates().unwrap().is_empty(),
+        "本地草稿恢复完成后不再每 30 秒重复扫描解析"
+    );
 }

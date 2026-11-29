@@ -10,12 +10,12 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use lettre::{
-    Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
+    Address, Message,
     address::Envelope,
     message::{Attachment, Mailbox, MultiPart, SinglePart, header::ContentType},
     transport::smtp::{
         authentication::{Credentials, DEFAULT_MECHANISMS},
-        client::{AsyncSmtpConnection, AsyncTokioStream, Certificate, Tls, TlsParameters},
+        client::{AsyncSmtpConnection, AsyncTokioStream, Certificate, TlsParameters},
         extension::ClientId,
     },
 };
@@ -99,6 +99,49 @@ pub struct OutgoingAttachment {
     pub name: String,
     pub content_type: String,
     pub data: Vec<u8>,
+}
+
+/// 引用计数共享的附件字节：用于草稿恢复与发信组装之间零深拷贝传递。
+#[derive(Clone, Debug)]
+pub struct SharedAttachment {
+    pub name: String,
+    pub content_type: String,
+    pub data: std::sync::Arc<Vec<u8>>,
+}
+
+impl From<OutgoingAttachment> for SharedAttachment {
+    fn from(value: OutgoingAttachment) -> Self {
+        Self {
+            name: value.name,
+            content_type: value.content_type,
+            data: std::sync::Arc::new(value.data),
+        }
+    }
+}
+
+impl SharedAttachment {
+    pub fn into_outgoing(self) -> OutgoingAttachment {
+        let data = std::sync::Arc::try_unwrap(self.data).unwrap_or_else(|arc| (*arc).clone());
+        OutgoingAttachment {
+            name: self.name,
+            content_type: self.content_type,
+            data,
+        }
+    }
+}
+
+/// 单次 MIME 组装同时产出实际发信原文与（保留 Bcc 的）草稿原文，避免双倍 Base64 编码与内存翻倍。
+pub struct ComposedSendAndDraft {
+    pub send_raw: Vec<u8>,
+    draft_raw: Option<Vec<u8>>,
+    pub recipients: Vec<String>,
+    pub message_id: String,
+}
+
+impl ComposedSendAndDraft {
+    pub fn draft_raw(&self) -> &[u8] {
+        self.draft_raw.as_deref().unwrap_or(&self.send_raw)
+    }
 }
 
 /// 附件总大小上限。QQ、163 等普通附件上限约 50 MB，再大服务器会拒收。
@@ -356,6 +399,96 @@ pub fn compose(
     Ok((msg, message_id))
 }
 
+/// 组装一次发送原文，并在存在密送（Bcc）时仅改写轻量头部生成草稿原文（零二次 Base64 附件编码）。
+#[allow(dead_code)]
+pub fn compose_send_and_draft_raw(
+    acct: &Account,
+    d: &Draft,
+    quote_raw: Option<&[u8]>,
+    attachments: Vec<OutgoingAttachment>,
+) -> Result<ComposedSendAndDraft> {
+    let bcc = parse_list(&d.bcc)?;
+    let (msg, message_id) = compose(acct, d, quote_raw, attachments, Purpose::Send)?;
+    let recipients: Vec<String> = msg.envelope().to().iter().map(ToString::to_string).collect();
+    let send_raw = msg.formatted();
+    drop(msg);
+    let draft_raw = if bcc.is_empty() {
+        None
+    } else {
+        let bcc_header = format_bcc_header_block(acct, bcc)?;
+        Some(inject_header_block(&send_raw, &bcc_header))
+    };
+    Ok(ComposedSendAndDraft {
+        send_raw,
+        draft_raw,
+        recipients,
+        message_id,
+    })
+}
+
+pub fn compose_send_and_draft_shared(
+    acct: &Account,
+    d: &Draft,
+    quote_raw: Option<&[u8]>,
+    attachments: Vec<SharedAttachment>,
+) -> Result<ComposedSendAndDraft> {
+    let outgoing = attachments
+        .into_iter()
+        .map(SharedAttachment::into_outgoing)
+        .collect();
+    compose_send_and_draft_raw(acct, d, quote_raw, outgoing)
+}
+
+fn format_bcc_header_block(acct: &Account, bcc: Vec<Mailbox>) -> Result<String> {
+    let me: Address = acct.email.parse().context("发件地址格式不对")?;
+    let from = Mailbox::new(Some(acct.name.clone()), me.clone());
+    let mut probe = Message::builder()
+        .from(from)
+        .keep_bcc()
+        .envelope(Envelope::new(Some(me.clone()), vec![me])?);
+    for m in bcc {
+        probe = probe.bcc(m);
+    }
+    let formatted = probe.body(String::new())?.formatted();
+    let end = formatted
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map_or(formatted.len(), |p| p + 2);
+    let head = String::from_utf8_lossy(&formatted[..end]);
+    let mut out = String::new();
+    let mut capturing = false;
+    for line in head.split_inclusive("\r\n") {
+        let folded = line.starts_with(' ') || line.starts_with('\t');
+        if folded {
+            if capturing {
+                out += line;
+            }
+            continue;
+        }
+        capturing = line.len() >= 4 && line.as_bytes()[..4].eq_ignore_ascii_case(b"Bcc:");
+        if capturing {
+            out += line;
+        }
+    }
+    if out.is_empty() {
+        bail!("无法生成密送邮件头");
+    }
+    Ok(out)
+}
+
+fn inject_header_block(raw: &[u8], header_block: &str) -> Vec<u8> {
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map_or(raw.len(), |p| p + 2);
+    let (head, body) = raw.split_at(end);
+    let mut out = Vec::with_capacity(raw.len() + header_block.len());
+    out.extend_from_slice(head);
+    out.extend_from_slice(header_block.as_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
 enum Body {
     Plain(String),
     Multi(MultiPart),
@@ -601,7 +734,7 @@ fn replace_header(raw: &[u8], name: &str, value: &str) -> Vec<u8> {
     bytes
 }
 
-/// 服务器明确拒收（5xx：收件人不存在、内容被拒等），重试也没用。
+/// 服务器明确拒收（5xx：收件人不存在、内容被拒、鉴权失败等），重试也没用。
 #[derive(Debug)]
 pub struct Rejected(pub String);
 
@@ -613,11 +746,38 @@ impl std::fmt::Display for Rejected {
 
 impl std::error::Error for Rejected {}
 
+/// 邮件明确尚未被服务器接收，且属于网络闪断、代理未就绪、握手超时或 SMTP 4xx 临时错误，可安全退避重试。
+#[derive(Debug)]
+pub struct Transient(pub String);
+
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Transient {}
+
 pub fn rejected(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.is::<Rejected>())
 }
 
+pub fn transient(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<Transient>())
+}
+
 const SMTP_TIMEOUT: Duration = Duration::from_secs(30);
+const TRANSFER_BYTES_PER_SEC: u64 = 128 * 1024;
+const MAX_TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
+const PRE_DATA_RETRY_DELAYS_MS: [u64; 2] = [600, 1800];
+
+/// 按邮件原文大小动态计算传输超时：`30s + raw_len / 128KB/s`，上限 `300s`。
+pub fn transfer_timeout(raw_len: usize) -> Duration {
+    let extra_secs = (raw_len as u64) / TRANSFER_BYTES_PER_SEC;
+    SMTP_TIMEOUT
+        .saturating_add(Duration::from_secs(extra_secs))
+        .min(MAX_TRANSFER_TIMEOUT)
+}
 
 #[derive(Debug)]
 struct ProxiedTlsStream(tokio_rustls::client::TlsStream<tokio::net::TcpStream>);
@@ -668,7 +828,7 @@ fn tls_parameters(host: &str) -> Result<TlsParameters> {
     Ok(builder.build_rustls()?)
 }
 
-async fn connect_proxied(
+async fn connect_smtp(
     acct: &Account,
     pass: &str,
     proxy_pass: Option<&str>,
@@ -701,28 +861,42 @@ async fn connect_proxied(
             conn.starttls(params, &hello_name).await?;
             conn
         };
-        conn.auth(
-            DEFAULT_MECHANISMS,
-            &Credentials::new(acct.email.clone(), pass.to_string()),
-        )
-        .await?;
+        let supports_auth = DEFAULT_MECHANISMS
+            .iter()
+            .any(|m| conn.server_info().supports_auth_mechanism(*m));
+        if !pass.is_empty() || supports_auth {
+            conn.auth(
+                DEFAULT_MECHANISMS,
+                &Credentials::new(acct.email.clone(), pass.to_string()),
+            )
+            .await?;
+        }
         Ok::<AsyncSmtpConnection, anyhow::Error>(conn)
     })
     .await
     .context("连接 SMTP 服务器超时")?
 }
 
+fn is_smtp_auth_rejection(smtp_err: &lettre::transport::smtp::Error) -> bool {
+    smtp_err.to_string().to_ascii_lowercase().contains("auth")
+        || smtp_err
+            .status()
+            .is_some_and(|c| matches!(c.to_string().as_str(), "530" | "534" | "535" | "538"))
+}
+
 fn pre_send_error(e: anyhow::Error) -> anyhow::Error {
+    if crate::proxy::is_non_retryable_auth_or_config(&e)
+        || e.chain()
+            .any(|cause| cause.is::<rustls_pki_types::InvalidDnsNameError>())
+    {
+        return Rejected(format!("{e:#}")).into();
+    }
     if let Some(smtp_err) = e
         .chain()
         .find_map(|cause| cause.downcast_ref::<lettre::transport::smtp::Error>())
     {
         if smtp_err.is_permanent() {
-            if smtp_err.to_string().to_ascii_lowercase().contains("auth")
-                || smtp_err.status().is_some_and(|c| {
-                    matches!(c.to_string().as_str(), "530" | "534" | "535" | "538")
-                })
-            {
+            if is_smtp_auth_rejection(smtp_err) {
                 return Rejected(format!(
                     "发信登录失败，请确认授权码正确并已开启 SMTP：{smtp_err}"
                 ))
@@ -731,7 +905,7 @@ fn pre_send_error(e: anyhow::Error) -> anyhow::Error {
             return Rejected(format!("发送失败：{smtp_err}")).into();
         }
     }
-    NotAccepted(format!("{e:#}")).into()
+    Transient(format!("{e:#}")).into()
 }
 
 /// 直接发出一封已经组好的原文（已读回执、定时发送）。
@@ -740,7 +914,36 @@ pub async fn send_raw(acct: &Account, pass: &str, to: &[String], raw: &[u8]) -> 
     send_raw_with_proxy(acct, pass, None, to, raw).await
 }
 
-/// 直接发出一封已经组好的原文；启用代理时通过代理隧道发信。
+async fn send_raw_once(
+    acct: &Account,
+    pass: &str,
+    proxy_pass: Option<&str>,
+    envelope: &Envelope,
+    raw: &[u8],
+) -> Result<()> {
+    // 阶段 1：发生在 conn.send 之前的直连/代理/TLS/握手/认证失败，邮件 100% 未被服务器接受。
+    let mut conn = connect_smtp(acct, pass, proxy_pass)
+        .await
+        .map_err(pre_send_error)?;
+    // 阶段 2：按邮件字节体积动态计算 DATA 传输超时，仅 IO 中断/超时归为结果待确认（Unknown）。
+    let sent = tokio::time::timeout(transfer_timeout(raw.len()), conn.send(envelope, raw)).await;
+    match sent {
+        Ok(Ok(_)) => {
+            let _ = tokio::time::timeout(Duration::from_secs(5), conn.quit()).await;
+            Ok(())
+        }
+        Ok(Err(e)) => {
+            conn.abort().await;
+            Err(send_error(e))
+        }
+        Err(_) => {
+            conn.abort().await;
+            Err(anyhow!("发送结果尚未确认：等待 SMTP 响应超时"))
+        }
+    }
+}
+
+/// 直接发出一封已经组好的原文；统一走两阶段连接并对明确未接收的瞬态错误做快速退避重试。
 pub async fn send_raw_with_proxy(
     acct: &Account,
     pass: &str,
@@ -760,63 +963,43 @@ pub async fn send_raw_with_proxy(
         })
         .collect::<Result<_>>()?;
     let envelope = Envelope::new(Some(from), to)?;
-    if !acct.proxy.enabled {
-        transport(acct, pass)?
-            .send_raw(&envelope, raw)
-            .await
-            .map_err(send_error)?;
-        return Ok(());
-    }
-    // 发生在 conn.send 之前的代理/TLS/握手/认证失败，邮件明确未被接受。
-    let mut conn = connect_proxied(acct, pass, proxy_pass)
-        .await
-        .map_err(pre_send_error)?;
-    let sent = tokio::time::timeout(SMTP_TIMEOUT, conn.send(&envelope, raw)).await;
-    match sent {
-        Ok(Ok(_)) => {
-            let _ = tokio::time::timeout(Duration::from_secs(5), conn.quit()).await;
-            Ok(())
-        }
-        Ok(Err(e)) => {
-            conn.abort().await;
-            Err(send_error(e))
-        }
-        Err(_) => {
-            conn.abort().await;
-            Err(anyhow!("发送结果尚未确认：等待 SMTP 响应超时"))
+    let mut attempt = 0usize;
+    loop {
+        match send_raw_once(acct, pass, proxy_pass, &envelope, raw).await {
+            Ok(()) => return Ok(()),
+            Err(err) if transient(&err) && attempt < PRE_DATA_RETRY_DELAYS_MS.len() => {
+                let base_ms = PRE_DATA_RETRY_DELAYS_MS[attempt];
+                let jitter_ms = ((raw.len() as u64).wrapping_mul(31).wrapping_add(attempt as u64 * 53)) % 90;
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(base_ms + jitter_ms)).await;
+            }
+            Err(err) => return Err(err),
         }
     }
 }
 
-#[derive(Debug)]
-struct NotAccepted(String);
-impl std::fmt::Display for NotAccepted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl std::error::Error for NotAccepted {}
-
-/// 仅明确的 SMTP 拒绝可以作为未提交处理；传输断线保守待确认。
+/// 明确的 SMTP 拒绝（5xx/鉴权失败）或未进入 DATA 完成态的瞬态错误（网络未连上/4xx），邮件均未被服务器接受。
 pub fn not_accepted(e: &anyhow::Error) -> bool {
-    rejected(e) || e.chain().any(|c| c.is::<NotAccepted>())
+    rejected(e) || transient(e)
 }
 
 fn send_error(e: lettre::transport::smtp::Error) -> anyhow::Error {
-    if e.is_permanent() && e.to_string().contains("auth") {
+    if e.is_permanent() && is_smtp_auth_rejection(&e) {
         Rejected(format!("发信登录失败，请确认授权码正确并已开启 SMTP：{e}")).into()
     } else if e.is_permanent() {
         Rejected(format!("发送失败：{e}")).into()
     } else if e.is_transient() {
-        NotAccepted(format!("服务器暂未接受邮件：{e}")).into()
+        Transient(format!("服务器暂未接受邮件：{e}")).into()
     } else {
         anyhow!("发送结果尚未确认：{e}")
     }
 }
 
+#[allow(dead_code)]
 pub async fn send(acct: &Account, pass: &str, msg: Message) -> Result<()> {
-    transport(acct, pass)?.send(msg).await.map_err(send_error)?;
-    Ok(())
+    let to: Vec<String> = msg.envelope().to().iter().map(ToString::to_string).collect();
+    let raw = msg.formatted();
+    send_raw_with_proxy(acct, pass, None, &to, &raw).await
 }
 
 /// 仅连通性、TLS、认证和 NOOP；不会提交邮件。
@@ -825,52 +1008,19 @@ pub async fn test_connection(acct: &Account, pass: &str) -> Result<()> {
     test_connection_with_proxy(acct, pass, None).await
 }
 
-/// 仅连通性、TLS、认证和 NOOP；启用代理时通过代理隧道检测。
+/// 仅连通性、TLS、认证和 NOOP；直连与代理统一走两阶段连接并保留原始错误链供诊断下转型。
 pub async fn test_connection_with_proxy(
     acct: &Account,
     pass: &str,
     proxy_pass: Option<&str>,
 ) -> Result<()> {
-    if !acct.proxy.enabled {
-        let ok = transport(acct, pass)?
-            .test_connection()
-            .await
-            .map_err(anyhow::Error::from)?;
-        anyhow::ensure!(ok, "SMTP 连接检测未得到成功响应");
-        return Ok(());
-    }
-    let mut conn = connect_proxied(acct, pass, proxy_pass).await?;
+    let mut conn = connect_smtp(acct, pass, proxy_pass).await?;
     let ok = tokio::time::timeout(SMTP_TIMEOUT, conn.test_connected())
         .await
         .context("SMTP 连接检测超时")?;
     let _ = tokio::time::timeout(Duration::from_secs(5), conn.quit()).await;
     anyhow::ensure!(ok, "SMTP 连接检测未得到成功响应");
     Ok(())
-}
-
-fn transport(acct: &Account, pass: &str) -> Result<AsyncSmtpTransport<Tokio1Executor>> {
-    // 25/587/2525 是 STARTTLS 的惯用端口，其余（465 等）一律直接 TLS
-    let implicit_tls = !matches!(acct.smtp_port, 25 | 587 | 2525);
-    let mut builder = if implicit_tls {
-        AsyncSmtpTransport::<Tokio1Executor>::relay(&acct.smtp_host)?
-    } else {
-        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&acct.smtp_host)?
-    };
-    if let Some(pem) = crate::imap::extra_ca_pem() {
-        let params = TlsParameters::builder(acct.smtp_host.clone())
-            .add_root_certificate(Certificate::from_pem(&pem)?)
-            .build_rustls()?;
-        builder = builder.tls(if implicit_tls {
-            Tls::Wrapper(params)
-        } else {
-            Tls::Required(params)
-        });
-    }
-    Ok(builder
-        .port(acct.smtp_port)
-        .credentials(Credentials::new(acct.email.clone(), pass.to_string()))
-        .timeout(Some(Duration::from_secs(30)))
-        .build())
 }
 
 #[cfg(test)]
@@ -1366,5 +1516,232 @@ mod tests {
         assert!(build_with_quote(&acct(), &d, Some(RICH_REPLY_SOURCE.as_bytes())).is_err());
         d.quote_cids = vec!["bad\r\nContent-ID: injected".into()];
         assert!(build_with_quote(&acct(), &d, Some(RICH_REPLY_SOURCE.as_bytes())).is_err());
+    }
+
+    #[test]
+    fn transfer_timeout_scales_by_size_and_caps_at_five_minutes() {
+        assert_eq!(transfer_timeout(0), Duration::from_secs(30));
+        assert_eq!(transfer_timeout(128 * 1024), Duration::from_secs(31));
+        assert_eq!(
+            transfer_timeout(20 * 1024 * 1024),
+            Duration::from_secs(30 + 160)
+        );
+        assert_eq!(
+            transfer_timeout(50 * 1024 * 1024),
+            Duration::from_secs(300),
+            "50 MB 附件传输超时封顶 300s"
+        );
+    }
+
+    #[test]
+    fn compose_send_and_draft_raw_reuses_buffer_without_bcc_and_splices_bcc_once() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aB9sAAAAASUVORK5CYII=";
+        let mut d: Draft = serde_json::from_value(serde_json::json!({
+            "accountId": "a",
+            "to": "reader@example.com",
+            "bcc": "",
+            "subject": "单遍组装",
+            "body": "正文",
+            "htmlBody": format!("<p>正文</p><img src=\"data:image/png;base64,{png}\">"),
+            "requestReceipt": true
+        }))
+        .unwrap();
+        let no_bcc = compose_send_and_draft_raw(
+            &acct(),
+            &d,
+            None,
+            vec![file("合同.pdf", b"%PDF-1.7-payload")],
+        )
+        .unwrap();
+        assert!(
+            std::ptr::eq(no_bcc.draft_raw(), no_bcc.send_raw.as_slice()),
+            "无密送时直接零拷贝复用同一份 MIME 缓冲区"
+        );
+
+        d.bcc = "密送主管 <audit@example.com>, archive@example.com".into();
+        let with_bcc = compose_send_and_draft_raw(
+            &acct(),
+            &d,
+            None,
+            vec![file("合同.pdf", b"%PDF-1.7-payload")],
+        )
+        .unwrap();
+        assert_eq!(
+            with_bcc.recipients,
+            vec!["reader@example.com", "audit@example.com", "archive@example.com"]
+        );
+        let parsed_send = MessageParser::default().parse(&with_bcc.send_raw).unwrap();
+        assert!(parsed_send.bcc().is_none(), "外发原文不得泄露 Bcc");
+        let parsed_draft = MessageParser::default()
+            .parse(with_bcc.draft_raw())
+            .unwrap();
+        let bcc_addrs: Vec<_> = parsed_draft
+            .bcc()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a.address())
+            .collect();
+        assert_eq!(bcc_addrs, vec!["audit@example.com", "archive@example.com"]);
+        let draft_pdf = parsed_draft
+            .attachments()
+            .find(|p| p.attachment_name() == Some("合同.pdf"))
+            .unwrap();
+        assert_eq!(draft_pdf.contents(), b"%PDF-1.7-payload");
+        assert!(
+            String::from_utf8_lossy(with_bcc.draft_raw()).contains("Disposition-Notification-To")
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_smtp_pre_data_4xx_retries_twice_while_5xx_stops_immediately_without_unknown() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn run_direct_tls_drop_server() -> (u16, Arc<AtomicUsize>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_bg = hits.clone();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let hits_conn = hits_bg.clone();
+                    tokio::spawn(async move {
+                        let mut client_hello = [0u8; 64];
+                        let _ = sock.read(&mut client_hello).await;
+                        hits_conn.fetch_add(1, Ordering::SeqCst);
+                        let _ = sock.shutdown().await;
+                    });
+                }
+            });
+            (port, hits)
+        }
+
+        async fn run_http_connect_smtp_greeting_server(
+            smtp_greeting: &'static [u8],
+        ) -> (u16, Arc<AtomicUsize>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_bg = hits.clone();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let hits_conn = hits_bg.clone();
+                    tokio::spawn(async move {
+                        let mut req = Vec::with_capacity(256);
+                        let mut buf = [0u8; 256];
+                        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let Ok(n) = sock.read(&mut buf).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            req.extend_from_slice(&buf[..n]);
+                        }
+                        hits_conn.fetch_add(1, Ordering::SeqCst);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .await;
+                        let _ = sock.write_all(smtp_greeting).await;
+                        let _ = sock.flush().await;
+                        // 等对端读完 SMTP 响应后再关闭，确保客户端解析到明确的 421/554 状态码
+                        let _ = sock.read(&mut buf).await;
+                    });
+                }
+            });
+            (port, hits)
+        }
+
+        let (direct_port, direct_hits) = run_direct_tls_drop_server().await;
+        let (port_421, hits_421) = run_http_connect_smtp_greeting_server(
+            b"421 4.7.0 Service temporarily unavailable\r\n",
+        )
+        .await;
+        let (port_554, hits_554) = run_http_connect_smtp_greeting_server(
+            b"554 5.7.1 Service permanently unavailable\r\n",
+        )
+        .await;
+
+        // 1) 直连非代理路径（含方括号剥离）TLS 握手中断 + 2) SMTP 421 临时响应：
+        //    均重试 2 次（共 3 次建连），归为 Transient / not_accepted，绝不误标 Unknown
+        let mut a_direct = acct();
+        a_direct.smtp_host = "[127.0.0.1]".into();
+        a_direct.smtp_port = direct_port;
+
+        let mut a_421 = acct();
+        a_421.smtp_host = "smtp.example.com".into();
+        a_421.smtp_port = 2525;
+        a_421.proxy = crate::config::ProxyConfig {
+            enabled: true,
+            kind: crate::config::ProxyKind::Http,
+            host: "127.0.0.1".into(),
+            port: port_421,
+            username: String::new(),
+            has_password: false,
+        };
+
+        let rcpts = ["bob@example.com".to_string()];
+        let (res_direct, res_421) = tokio::join!(
+            send_raw_with_proxy(&a_direct, "pw", None, &rcpts, b"Subject: t\r\n\r\nhi"),
+            send_raw_with_proxy(&a_421, "pw", None, &rcpts, b"Subject: t\r\n\r\nhi")
+        );
+
+        let err_direct = res_direct.unwrap_err();
+        assert!(transient(&err_direct), "expected transient, got: {err_direct:#}");
+        assert!(not_accepted(&err_direct));
+        assert!(!rejected(&err_direct));
+        assert_eq!(
+            direct_hits.load(Ordering::SeqCst),
+            3,
+            "直连 pre-DATA 瞬态故障应执行初始 + 2 次快速重试"
+        );
+
+        let err_421 = res_421.unwrap_err();
+        assert!(transient(&err_421), "expected 421 transient, got: {err_421:#}");
+        assert!(not_accepted(&err_421));
+        assert!(!rejected(&err_421));
+        assert_eq!(
+            hits_421.load(Ordering::SeqCst),
+            3,
+            "SMTP 421 瞬态响应应执行初始 + 2 次快速重试"
+        );
+
+        // 3) SMTP 554 永久拒绝：0 次重试（仅 1 次建连），直接返回 Rejected
+        let mut a_554 = a_421.clone();
+        a_554.proxy.port = port_554;
+        let err_554 = send_raw_with_proxy(
+            &a_554,
+            "pw",
+            None,
+            &["bob@example.com".into()],
+            b"Subject: t\r\n\r\nhi",
+        )
+        .await
+        .unwrap_err();
+        assert!(rejected(&err_554), "expected 554 rejected, got: {err_554:#}");
+        assert!(not_accepted(&err_554));
+        assert!(!transient(&err_554));
+        assert_eq!(
+            hits_554.load(Ordering::SeqCst),
+            1,
+            "SMTP 5xx 永久拒绝不得自动重试"
+        );
+
+        // 4) 信封收件地址非法（永久错误）：0 次网络连接立即返回 Rejected
+        let bad_rcpt = send_raw_with_proxy(
+            &a_554,
+            "pw",
+            None,
+            &["not-an-email".into()],
+            b"Subject: t\r\n\r\nhi",
+        )
+        .await
+        .unwrap_err();
+        assert!(rejected(&bad_rcpt));
+        assert!(!transient(&bad_rcpt));
+        assert_eq!(hits_554.load(Ordering::SeqCst), 1);
     }
 }

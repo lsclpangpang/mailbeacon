@@ -47,6 +47,7 @@ impl Item {
 
     /// 记下一次失败；下次重试的间隔逐渐拉长（1、5、15、60 分钟，之后每小时）。
     /// `rejected` 表示服务器明确拒收：这种才计入放弃的次数，断网、超时一直按小时重试。
+    #[allow(dead_code)]
     pub fn failed(&mut self, error: &str, now: i64, rejected: bool) {
         self.sending = false;
         self.tries += 1;
@@ -56,6 +57,23 @@ impl Item {
         self.last_error = Some(error.to_string());
         let minutes = [1, 5, 15, 60][(self.tries as usize - 1).min(3)];
         self.next_try = now + minutes * 60 * 1000;
+    }
+
+    /// 瞬态网络故障或休眠刚唤醒网卡未就绪时：首档 5 秒快速重试，随后进入 1/5/15/60 分钟指数退避。
+    pub fn failed_transient_with_wake_grace(&mut self, error: &str, now: i64) {
+        if self.tries == 0 {
+            self.sending = false;
+            self.tries = 1;
+            self.last_error = Some(error.to_string());
+            self.next_try = now + 5_000;
+        } else {
+            let prior_tries = self.tries;
+            self.sending = false;
+            self.tries = prior_tries + 1;
+            self.last_error = Some(error.to_string());
+            let minutes = [1, 5, 15, 60][((prior_tries as usize) - 1).min(3)];
+            self.next_try = now + minutes * 60 * 1000;
+        }
     }
 
     /// 在列表里显示成一封邮件；日期是计划发送的时间。
@@ -258,6 +276,22 @@ impl Outbox {
             .into_iter()
             .filter(|i| i.due(now))
             .collect())
+    }
+
+    /// 计算距离最近一封可执行定时邮件（含退避重试时刻）的等待时长；空队列或全部已停止自动重试时返回 `None`。
+    #[allow(dead_code)]
+    pub fn next_wake_duration(&self, now_ms: i64) -> Option<std::time::Duration> {
+        let items = self.list(None).ok()?;
+        let earliest = items
+            .into_iter()
+            .filter(|i| !i.sending && i.attempts < MAX_ATTEMPTS)
+            .map(|i| i.send_at.max(i.next_try))
+            .min()?;
+        if earliest <= now_ms {
+            Some(std::time::Duration::ZERO)
+        } else {
+            Some(std::time::Duration::from_millis((earliest - now_ms) as u64))
+        }
     }
 
     pub fn remove_account(&self, account_id: &str) {
@@ -543,5 +577,66 @@ mod productivity_tests {
             ..Default::default()
         };
         assert!(o.add(fresh, b"send2", b"draft2").is_ok());
+    }
+
+    #[test]
+    fn wake_grace_retries_fast_after_sleep_and_next_wake_duration_avoids_idle_polling() {
+        let d = tempfile::tempdir().unwrap();
+        let o = Outbox::new(d.path().into());
+        assert_eq!(o.next_wake_duration(1_000), None, "空队列不触发轮询");
+
+        let added = o
+            .add(
+                Item {
+                    account_id: "a".into(),
+                    send_at: 10_000,
+                    recipients: vec!["r@x.com".into()],
+                    ..Default::default()
+                },
+                b"send",
+                b"draft",
+            )
+            .unwrap();
+        assert_eq!(
+            o.next_wake_duration(4_000),
+            Some(std::time::Duration::from_millis(6_000))
+        );
+        assert_eq!(
+            o.next_wake_duration(10_000),
+            Some(std::time::Duration::ZERO)
+        );
+
+        // 首次瞬态失败（如休眠唤醒 Wi-Fi 尚未就绪）：5 秒快速重试，且不计入永久拒绝次数
+        let t1 = o
+            .modify("a", added.id, |i| {
+                i.failed_transient_with_wake_grace("DNS temporary failure", 10_000)
+            })
+            .unwrap();
+        assert_eq!(t1.attempts, 0);
+        assert_eq!(t1.tries, 1);
+        assert_eq!(t1.next_try, 15_000);
+        assert_eq!(
+            o.next_wake_duration(12_000),
+            Some(std::time::Duration::from_millis(3_000))
+        );
+
+        // 连续瞬态失败进入 1m -> 5m -> 15m -> 60m 退避，且始终可自动恢复
+        let expected_mins = [1, 5, 15, 60, 60];
+        let mut clock = 15_000i64;
+        for mins in expected_mins {
+            let next = o
+                .modify("a", added.id, |i| {
+                    i.failed_transient_with_wake_grace("offline", clock)
+                })
+                .unwrap();
+            assert_eq!(next.attempts, 0);
+            assert_eq!(next.next_try, clock + mins * 60_000);
+            clock = next.next_try;
+        }
+
+        // 达到 MAX_ATTEMPTS 后停止自动唤醒
+        o.modify("a", added.id, |i| i.attempts = MAX_ATTEMPTS)
+            .unwrap();
+        assert_eq!(o.next_wake_duration(clock + 1), None);
     }
 }

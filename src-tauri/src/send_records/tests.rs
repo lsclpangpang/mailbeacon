@@ -301,3 +301,156 @@ fn changing_schedule_cannot_erase_an_uncertain_submission_even_if_import_failed(
     let interrupted = outbox.get("a", item.id).unwrap();
     assert!(crate::sending::ensure_reschedulable(&store, &interrupted).is_err());
 }
+
+#[test]
+fn copy_backoff_not_applicable_deferred_drafts_and_unknown_reconciliation_work_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+
+    // 1) CopyStatus 指数退避（15s -> 1m -> 5m -> 15m -> 60m）与 NotApplicable 终态停止轮询
+    store.prepare(input("imap-copy"), RAW).unwrap();
+    assert!(store.begin("imap-copy").unwrap());
+    store.finish_submission("imap-copy", Ok(()), 1_000).unwrap();
+    assert_eq!(store.due_copies(1_000).unwrap().len(), 1);
+
+    let expected_ms = [15_000i64, 60_000, 300_000, 900_000, 3_600_000, 3_600_000];
+    let mut now_at = 1_000i64;
+    for wait in expected_ms {
+        let failed = store
+            .copy_result_at("imap-copy", Err("IMAP append timeout".into()), now_at)
+            .unwrap();
+        assert_eq!(failed.copy_status, CopyStatus::Failed);
+        assert_eq!(failed.next_copy_at, now_at + wait);
+        assert!(store.due_copies(now_at + wait - 1).unwrap().is_empty());
+        assert_eq!(
+            store.next_copy_wake_duration(now_at).unwrap(),
+            Some(Duration::from_millis(wait as u64))
+        );
+        assert_eq!(store.due_copies(now_at + wait).unwrap().len(), 1);
+        now_at += wait;
+    }
+
+    // POP3 / 已换端点标记为 NotApplicable 后永久移出 pending_copies 与 due_copies
+    let na = store.copy_not_applicable("imap-copy", None).unwrap();
+    assert_eq!(na.copy_status, CopyStatus::NotApplicable);
+    assert!(store.pending_copies().unwrap().is_empty());
+    assert!(store.due_copies(i64::MAX / 2).unwrap().is_empty());
+    assert_eq!(store.next_copy_wake_duration(now_at).unwrap(), None);
+
+    // 2) 延迟草稿清理：即使副本已保存，未完成草稿清理前仍留在恢复队列，清理后退出队列
+    store.prepare(input("with-drafts"), RAW).unwrap();
+    store
+        .attach_draft_refs(
+            "with-drafts",
+            vec![crate::drafts::DraftRef {
+                account_id: "a".into(),
+                receive_epoch: 1,
+                folder: "Drafts".into(),
+                uid: Some(42),
+                uid_validity: Some(7),
+                message_id: "<d42@example.com>".into(),
+                superseded: vec![],
+            }],
+        )
+        .unwrap();
+    assert!(store.begin("with-drafts").unwrap());
+    store
+        .finish_submission("with-drafts", Ok(()), 2_000)
+        .unwrap();
+    store.copy_result_at("with-drafts", Ok(()), 2_000).unwrap();
+    assert_eq!(
+        store.due_copies(2_000).unwrap().len(),
+        1,
+        "关联草稿尚未清理时继续由后台工作者处理"
+    );
+    store.mark_drafts_cleaned("with-drafts").unwrap();
+    assert!(store.pending_copies().unwrap().is_empty());
+
+    // 3) Unknown 记录在 IMAP Sent 按 Message-ID 核对命中后原子晋升为 Accepted + Saved
+    store.prepare(input("ambiguous"), RAW).unwrap();
+    assert!(store.begin("ambiguous").unwrap());
+    store
+        .finish_submission(
+            "ambiguous",
+            Err(SendError::Unknown("等待 SMTP 响应超时".into())),
+            3_000,
+        )
+        .unwrap();
+    let confirmed = store.confirm_unknown_as_accepted("ambiguous", 5_000).unwrap();
+    assert_eq!(confirmed.status, Status::Accepted);
+    assert_eq!(confirmed.copy_status, CopyStatus::Saved);
+    assert_eq!(confirmed.accepted_at, Some(5_000));
+    assert!(confirmed.error.is_none());
+}
+
+#[test]
+fn scheduled_per_attempt_transient_failures_allow_reschedule_and_retry_until_accepted_or_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let outbox = crate::outbox::Outbox::new(dir.path().join("outbox"));
+    let item = outbox
+        .add(
+            crate::outbox::Item {
+                account_id: "a".into(),
+                send_at: 1_000,
+                recipients: vec!["you@example.com".into()],
+                message_id: "<sched@example.com>".into(),
+                ..Default::default()
+            },
+            RAW,
+            RAW,
+        )
+        .unwrap();
+    let account: crate::config::Account = serde_json::from_value(serde_json::json!({
+        "id":"a","kind":"custom","email":"me@example.com","name":"Me",
+        "imapHost":"imap.example.com","imapPort":993,"smtpHost":"smtp.example.com","smtpPort":465
+    }))
+    .unwrap();
+
+    // 第一次尝试因瞬态断网失败（记录为 -t1 Rejected），既不锁死改时间，重启 recover_outbox 也不抹杀重试
+    let mut t1 = input("scheduled-attempt-t1");
+    t1.scheduled_id = Some(item.id);
+    store.prepare(t1, RAW).unwrap();
+    assert!(store.begin("scheduled-attempt-t1").unwrap());
+    store
+        .finish_submission(
+            "scheduled-attempt-t1",
+            Err(SendError::Transient("network unreachable".into())),
+            1_100,
+        )
+        .unwrap();
+    outbox
+        .modify("a", item.id, |i| {
+            i.failed_transient_with_wake_grace("network unreachable", 1_100)
+        })
+        .unwrap();
+
+    let after_t1 = outbox.get("a", item.id).unwrap();
+    assert!(
+        crate::sending::ensure_reschedulable(&store, &after_t1).is_ok(),
+        "明确未投递的瞬态失败允许用户修改发送时间"
+    );
+    crate::sending::recover_outbox(&store, &outbox, &[account.clone()]).unwrap();
+    assert!(
+        outbox.get("a", item.id).unwrap().attempts < crate::outbox::MAX_ATTEMPTS,
+        "重启恢复不得把待退避重试的定时邮件永久熔断"
+    );
+
+    // 第二次尝试（如立即发送或退避到期 -t2）一旦进入 Unknown，则立即锁死改时间
+    let mut t2 = input("scheduled-attempt-t2");
+    t2.scheduled_id = Some(item.id);
+    store.prepare(t2, RAW).unwrap();
+    assert!(store.begin("scheduled-attempt-t2").unwrap());
+    store
+        .finish_submission(
+            "scheduled-attempt-t2",
+            Err(SendError::Unknown("DATA connection reset".into())),
+            6_200,
+        )
+        .unwrap();
+    let after_t2 = outbox.get("a", item.id).unwrap();
+    assert!(
+        crate::sending::ensure_reschedulable(&store, &after_t2).is_err(),
+        "存在 Unknown 尝试时必须禁止改时间重发"
+    );
+}
