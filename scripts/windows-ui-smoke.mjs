@@ -119,8 +119,9 @@ export function assessSnapshot(snapshot, expected, stage, { fixture, server } = 
     }
   } else {
     const wanted = stage === 'qq' ? qqHint : gmailHint, previous = stage === 'qq' ? gmailHint : qqHint;
-    if (!shown.some(e => e.controlType === 'Text' && e.name.includes(wanted))) missing.push(`${stage} form hint`);
-    if (all.some(e => e.controlType === 'Text' && e.name.includes(previous))) missing.push('previous form hint still present');
+    const isHintNode = (e, text) => ['Text', 'Hyperlink'].includes(e.controlType) && e.name.includes(text);
+    if (!shown.some(e => isHintNode(e, wanted))) missing.push(`${stage} form hint`);
+    if (all.some(e => isHintNode(e, previous))) missing.push('previous form hint still present');
   }
   return { ready: missing.length === 0, nextButton, missing };
 }
