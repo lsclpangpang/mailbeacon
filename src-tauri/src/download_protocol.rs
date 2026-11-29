@@ -141,6 +141,13 @@ pub(crate) fn connection_problem(e: &anyhow::Error) -> bool {
         c.is::<std::io::Error>()
             || c.is::<tokio::time::error::Elapsed>()
             || matches!(
+                c.downcast_ref::<crate::proxy::ProxyError>(),
+                Some(
+                    crate::proxy::ProxyError::Unreachable(_)
+                        | crate::proxy::ProxyError::ConnectFailed(_)
+                )
+            )
+            || matches!(
                 c.downcast_ref::<async_imap::error::Error>(),
                 Some(async_imap::error::Error::Io(_) | async_imap::error::Error::ConnectionLost)
             )
@@ -365,5 +372,16 @@ mod tests {
             }
             _ => panic!("expected message response"),
         }
+    }
+
+    #[test]
+    fn connection_problem_recognizes_proxy_transport_failures() {
+        let unreachable = anyhow::Error::from(crate::proxy::ProxyError::Unreachable("down".into()));
+        let connect_failed =
+            anyhow::Error::from(crate::proxy::ProxyError::ConnectFailed("502".into()));
+        let auth_failed = anyhow::Error::from(crate::proxy::ProxyError::AuthFailed("407".into()));
+        assert!(connection_problem(&unreachable));
+        assert!(connection_problem(&connect_failed));
+        assert!(!connection_problem(&auth_failed));
     }
 }

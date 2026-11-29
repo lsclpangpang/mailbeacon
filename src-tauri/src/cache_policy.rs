@@ -163,6 +163,9 @@ async fn clear(
                     failed.insert(key);
                 }
             }
+            let inline_imgs = crate::cache_cleanup::cleanup_inline_images(&root, before);
+            extra.bytes += inline_imgs.bytes;
+            extra.freed_bytes += inline_imgs.freed_bytes;
             Ok(extra)
         })?;
         for entry in disk.cache_entries(&storage)? {
@@ -231,6 +234,12 @@ pub(crate) async fn worker(app: AppHandle) {
         let Some(state) = app.try_state::<AppState>() else {
             return;
         };
+        let store_root = state.store.lock().unwrap().dir().to_path_buf();
+        let stale_inline_cutoff = chrono::Utc::now().timestamp_millis() - 7 * 86_400_000;
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::cache_cleanup::cleanup_inline_images(&store_root, Some(stale_inline_cutoff))
+        })
+        .await;
         let accounts = state.store.lock().unwrap().accounts.clone();
         for acct in accounts {
             if acct.receive_protocol != config::ReceiveProtocol::Imap

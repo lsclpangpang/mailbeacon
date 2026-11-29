@@ -1280,7 +1280,7 @@ impl AppState {
                 Err(e) => {
                     let error = format!("{e:#}");
                     // 每个文件夹同时只排一次重试，多次搜索失败不会叠出好几条重试
-                    let scheduled = search_index::worth_retrying(&error).then(|| {
+                    let scheduled = search_index::worth_retrying(&e).then(|| {
                         let mut map = failures.lock().unwrap();
                         let (n, pending) = map.entry(key.clone()).or_default();
                         *n += 1;
@@ -5176,15 +5176,82 @@ async fn save_attachment(
     Ok(path.display().to_string())
 }
 
-/// 双击正文图片：写到系统临时目录 `mailbeacon-images/`，再用默认程序打开（与附件双击同链路）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchedMailImage {
+    pub data_url: String,
+    pub mime: String,
+}
+
+const INLINE_IMAGE_MAX_BYTES: usize = 20 * 1024 * 1024;
+
+fn resolve_account_proxy(
+    state: &AppState,
+    account_id: Option<&str>,
+) -> Result<Option<(config::ProxyConfig, Option<String>)>, String> {
+    let Some(id) = account_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let acct = {
+        let store = state.store.lock().unwrap();
+        store.get(id).cloned()
+    };
+    let Some(acct) = acct else {
+        return Ok(None);
+    };
+    if !acct.proxy.enabled {
+        return Ok(None);
+    }
+    let proxy_pass = state
+        .secrets
+        .lock()
+        .unwrap()
+        .get(id)
+        .and_then(|s| s.proxy_password().map(str::to_string));
+    if acct.proxy.has_password && proxy_pass.is_none() {
+        return Err("无法读取该邮箱的代理密码，请在设置中重新保存代理配置".into());
+    }
+    Ok(Some((acct.proxy, proxy_pass)))
+}
+
+/// 经后端按账号独立代理与 SSRF 校验拉取远程邮件图片，返回 dataUrl 与真实 MIME。
+#[tauri::command]
+async fn fetch_mail_image(
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+    url: String,
+) -> CmdResult<FetchedMailImage> {
+    use base64::Engine;
+    let proxy_pair = resolve_account_proxy(&state, account_id.as_deref())?;
+    let proxy_ref = proxy_pair
+        .as_ref()
+        .map(|(cfg, pass)| (cfg, pass.as_deref()));
+    let fetched = remote_image::fetch_image(&url, INLINE_IMAGE_MAX_BYTES, proxy_ref).await?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&fetched.bytes);
+    Ok(FetchedMailImage {
+        data_url: format!("data:{};base64,{encoded}", fetched.mime),
+        mime: fetched.mime,
+    })
+}
+
+/// 打开正文图片：通过 `private_fs` 落到应用私有缓存目录 `inline-images/`（0700/0600、按 SHA-256 去重），再用系统默认程序打开。
 #[tauri::command]
 async fn open_inline_image(
     #[allow(unused_variables)] app: AppHandle,
+    state: State<'_, AppState>,
     src: String,
-) -> CmdResult<String> {
-    let path = tokio::task::spawn_blocking(move || materialize_inline_image(&src))
-        .await
-        .map_err(|e| format!("打开图片失败：{e}"))??;
+    account_id: Option<String>,
+) -> CmdResult<()> {
+    let proxy_pair = resolve_account_proxy(&state, account_id.as_deref())?;
+    let proxy_ref = proxy_pair
+        .as_ref()
+        .map(|(cfg, pass)| (cfg, pass.as_deref()));
+    let (bytes, _mime, ext) = resolve_inline_image_payload(&src, proxy_ref).await?;
+    let store_root = state.store.lock().unwrap().dir().to_path_buf();
+    let path =
+        tokio::task::spawn_blocking(move || materialize_inline_image(&store_root, &ext, &bytes))
+            .await
+            .map_err(|e| format!("打开图片失败：{e}"))??;
     #[cfg(target_os = "macos")]
     {
         let open_path = path.clone();
@@ -5196,99 +5263,173 @@ async fn open_inline_image(
     app.opener()
         .open_path(path.display().to_string(), None::<&str>)
         .map_err(|e| format!("打开图片失败：{e}"))?;
-    Ok(path.display().to_string())
+    Ok(())
 }
 
-const INLINE_IMAGE_TEMP_DIR: &str = "mailbeacon-images";
-const INLINE_IMAGE_MAX_BYTES: usize = 20 * 1024 * 1024;
+/// 将阅读器中的 `data:image/...` 或 `http(s)://...` 图片保存到系统「下载」目录（自动处理同名冲突如 `image (1).png`）。
+#[tauri::command]
+async fn save_inline_image(
+    state: State<'_, AppState>,
+    src: String,
+    account_id: Option<String>,
+    suggested_name: Option<String>,
+) -> CmdResult<String> {
+    let proxy_pair = resolve_account_proxy(&state, account_id.as_deref())?;
+    let proxy_ref = proxy_pair
+        .as_ref()
+        .map(|(cfg, pass)| (cfg, pass.as_deref()));
+    let (bytes, mime, ext) = resolve_inline_image_payload(&src, proxy_ref).await?;
+    let dir = dirs::download_dir()
+        .or_else(dirs::home_dir)
+        .ok_or_else(|| "找不到系统下载文件夹".to_string())?;
+    let src_owned = src.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        save_inline_image_to_dir(
+            &dir,
+            suggested_name.as_deref(),
+            &src_owned,
+            &mime,
+            &ext,
+            &bytes,
+        )
+    })
+    .await
+    .map_err(|e| format!("保存图片失败：{e}"))??;
+    Ok(saved.display().to_string())
+}
 
-/// 把 data: / http(s) 图片落到 `temp_dir()/mailbeacon-images/`。
-fn materialize_inline_image(src: &str) -> Result<PathBuf, String> {
-    let (bytes, ext) = inline_image_bytes(src.trim())?;
+fn materialize_inline_image(
+    store_root: &std::path::Path,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    if bytes.is_empty() {
+        return Err("图片内容为空".into());
+    }
     if bytes.len() > INLINE_IMAGE_MAX_BYTES {
         return Err("图片太大，无法打开".into());
     }
-    let dir = std::env::temp_dir().join(INLINE_IMAGE_TEMP_DIR);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败：{e}"))?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path = dir.join(format!("img-{}-{stamp}.{ext}", std::process::id()));
-    std::fs::write(&path, &bytes).map_err(|e| format!("写入临时图片失败：{e}"))?;
-    Ok(path)
+    cache_cleanup::materialize_private_inline_image(store_root, ext, bytes)
+        .map_err(|e| format!("{e:#}"))
 }
 
-fn inline_image_bytes(src: &str) -> Result<(Vec<u8>, String), String> {
-    if src.len() >= 5 && src[..5].eq_ignore_ascii_case("data:") {
+async fn resolve_inline_image_payload(
+    src: &str,
+    proxy: Option<(&config::ProxyConfig, Option<&str>)>,
+) -> Result<(Vec<u8>, String, String), String> {
+    let trimmed = src.trim();
+    if trimmed.is_empty() {
+        return Err("不支持打开这种图片地址".into());
+    }
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
         let (content_type, data) =
-            html_mail::decode_data_url(src).ok_or_else(|| "无法解析内嵌图片".to_string())?;
-        return Ok((data, image_ext_for(&content_type, src, &[])));
+            html_mail::decode_any_image_data_url(trimmed, INLINE_IMAGE_MAX_BYTES)
+                .ok_or_else(|| "无法解析内嵌图片".to_string())?;
+        let ext = image_ext_for(&content_type, trimmed, &data);
+        return Ok((data, content_type, ext));
     }
-    let Ok(url) = tauri::Url::parse(src) else {
-        return Err("不支持打开这种图片地址".into());
-    };
-    match url.scheme() {
-        "http" | "https" => {}
-        _ => return Err("不支持打开这种图片地址".into()),
-    }
-    if url
-        .host_str()
-        .is_some_and(|h| h.trim_end_matches('.') == "tauri.localhost")
-    {
-        return Err("不支持打开这种图片地址".into());
-    }
-    let bytes = fetch_remote_image(src)?;
-    Ok((bytes.clone(), image_ext_for("", src, &bytes)))
+    let fetched = remote_image::fetch_image(trimmed, INLINE_IMAGE_MAX_BYTES, proxy).await?;
+    let ext = image_ext_for(&fetched.mime, trimmed, &fetched.bytes);
+    Ok((fetched.bytes, fetched.mime, ext))
 }
 
 fn image_ext_for(content_type: &str, src: &str, bytes: &[u8]) -> String {
-    let ct = content_type.to_ascii_lowercase();
-    if ct == "image/jpeg" || ct == "image/jpg" {
-        return "jpg".into();
-    }
-    if ct == "image/png" {
-        return "png".into();
-    }
-    if ct == "image/gif" {
-        return "gif".into();
-    }
-    if ct == "image/webp" {
-        return "webp".into();
-    }
-    if let Some(sub) = ct.strip_prefix("image/") {
-        if !sub.is_empty() && !sub.contains("svg") {
-            return sub.split('+').next().unwrap_or("bin").into();
-        }
-    }
-    let path = src.split('?').next().unwrap_or(src);
-    let lower = path.to_ascii_lowercase();
-    for ext in ["png", "jpg", "jpeg", "gif", "webp"] {
-        if lower.ends_with(&format!(".{ext}")) {
-            return if ext == "jpeg" {
-                "jpg".into()
-            } else {
-                ext.into()
-            };
-        }
-    }
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n']) {
-        return "png".into();
-    }
-    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        return "jpg".into();
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return "gif".into();
-    }
-    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return "webp".into();
-    }
-    "bin".into()
+    let ct_opt = (!content_type.trim().is_empty()).then_some(content_type);
+    remote_image::image_ext_for_mime_or_url(ct_opt, Some(src), bytes).to_string()
 }
 
-fn fetch_remote_image(url: &str) -> Result<Vec<u8>, String> {
-    remote_image::fetch(url, INLINE_IMAGE_MAX_BYTES)
+fn known_image_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "avif" | "svg"
+    )
+}
+
+fn derive_image_base_name(suggested_name: Option<&str>, src: &str, ext: &str) -> String {
+    let candidate = suggested_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            if src.len() >= 5 && src[..5].eq_ignore_ascii_case("data:") {
+                return None;
+            }
+            let normalized = remote_image::normalize_remote_url_input(src)?;
+            let parsed = reqwest::Url::parse(&normalized).ok()?;
+            let seg = parsed
+                .path_segments()?
+                .rev()
+                .find(|s| !s.trim().is_empty())?;
+            let cleaned = safe_file_name(seg);
+            (cleaned != "附件" && !cleaned.is_empty()).then_some(cleaned)
+        })
+        .unwrap_or_else(|| "image".into());
+
+    let mut clean = safe_file_name(&candidate);
+    if clean.is_empty() || clean == "附件" {
+        clean = "image".into();
+    }
+    let has_valid_ext = clean
+        .rsplit_once('.')
+        .is_some_and(|(stem, e)| !stem.is_empty() && known_image_ext(e));
+    if has_valid_ext {
+        clean
+    } else {
+        format!("{clean}.{ext}")
+    }
+}
+
+fn save_inline_image_to_dir(
+    dir: &std::path::Path,
+    suggested_name: Option<&str>,
+    src: &str,
+    mime: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    use std::io::Write;
+    if bytes.is_empty() {
+        return Err("图片内容为空".into());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建下载目录失败：{e}"))?;
+    let final_ext = if ext.trim().is_empty() {
+        image_ext_for(mime, src, bytes)
+    } else {
+        ext.to_string()
+    };
+    let file_name = derive_image_base_name(suggested_name, src, &final_ext);
+    let (stem, dot_ext) = match file_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (file_name.clone(), String::new()),
+    };
+
+    for attempt in 0..10_000u32 {
+        let candidate_name = if attempt == 0 {
+            file_name.clone()
+        } else {
+            format!("{stem} ({attempt}){dot_ext}")
+        };
+        let candidate_path = dir.join(&candidate_name);
+        if std::fs::symlink_metadata(&candidate_path).is_ok() {
+            continue;
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate_path)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes) {
+                    let _ = std::fs::remove_file(&candidate_path);
+                    return Err(format!("写入图片文件失败：{err}"));
+                }
+                return Ok(candidate_path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("保存图片失败：{err}")),
+        }
+    }
+    Err("下载目录同名图片过多，无法保存".into())
 }
 
 #[tauri::command]
@@ -6539,7 +6680,9 @@ pub fn run() {
             notification_ready,
             reveal_attachment,
             open_link,
+            fetch_mail_image,
             open_inline_image,
+            save_inline_image,
             sending::enqueue_send,
             sending::cancel_buffered_send,
             sending::send_buffered_now,
@@ -7727,20 +7870,115 @@ mod command_tests {
     }
 
     #[test]
-    fn inline_data_image_lands_under_mailbeacon_images_temp() {
-        let tiny = "data:image/png;base64,iVBORw0KGgo=";
-        let path = materialize_inline_image(tiny).expect("write temp image");
-        assert!(path.starts_with(std::env::temp_dir().join("mailbeacon-images")));
-        assert!(path.extension().is_some_and(|e| e == "png"));
-        assert!(std::fs::metadata(&path).unwrap().len() > 0);
-        let _ = std::fs::remove_file(&path);
+    fn inline_data_image_lands_in_private_deduped_store_and_cleans_up() {
+        let root = tempfile::tempdir().unwrap();
+        let bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let path1 =
+            materialize_inline_image(root.path(), "png", bytes).expect("write private image");
+        let path2 =
+            materialize_inline_image(root.path(), "png", bytes).expect("dedup private image");
+        assert_eq!(path1, path2, "SHA-256 content-addressed deduplication");
+        assert!(path1.starts_with(root.path().join("inline-images")));
+        assert!(path1.extension().is_some_and(|e| e == "png"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(root.path().join("inline-images"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = std::fs::metadata(&path1).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+        let report = cache_cleanup::cleanup_inline_images(root.path(), None);
+        assert_eq!(report.removed_count, 1);
+        assert!(!path1.exists());
     }
 
-    #[test]
-    fn inline_image_rejects_unsupported_schemes() {
-        assert!(inline_image_bytes("javascript:alert(1)").is_err());
-        assert!(inline_image_bytes("file:///etc/passwd").is_err());
-        assert!(inline_image_bytes("").is_err());
+    #[tokio::test]
+    async fn inline_image_payload_and_save_handle_collisions_extensions_and_bad_schemes() {
+        for bad in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "",
+            "http://127.0.0.1/a.png",
+        ] {
+            assert!(
+                resolve_inline_image_payload(bad, None).await.is_err(),
+                "must reject {bad}"
+            );
+        }
+        assert_eq!(
+            image_ext_for(
+                "image/jpeg; charset=utf-8",
+                "https://example.com/img",
+                b"raw"
+            ),
+            "jpg"
+        );
+        assert_eq!(
+            image_ext_for(
+                "application/octet-stream",
+                "https://mmbiz.qpic.cn/mmbiz/x/640?wx_fmt=webp",
+                b"raw"
+            ),
+            "webp"
+        );
+        assert_eq!(
+            image_ext_for("image/avif", "https://example.com/a", b"raw"),
+            "avif"
+        );
+        assert_eq!(
+            image_ext_for(
+                "image/svg+xml; charset=utf-8",
+                "https://example.com/a",
+                b"<svg></svg>"
+            ),
+            "svg"
+        );
+
+        let dl = tempfile::tempdir().unwrap();
+        let png = b"\x89PNG\r\n\x1a\n";
+        let first = save_inline_image_to_dir(
+            dl.path(),
+            None,
+            "data:image/png;base64,iVBORw0KGgo=",
+            "image/png",
+            "png",
+            png,
+        )
+        .unwrap();
+        let second = save_inline_image_to_dir(
+            dl.path(),
+            None,
+            "data:image/png;base64,iVBORw0KGgo=",
+            "image/png",
+            "png",
+            png,
+        )
+        .unwrap();
+        let third = save_inline_image_to_dir(
+            dl.path(),
+            Some("发票二维码"),
+            "https://example.com/qr",
+            "image/png",
+            "png",
+            png,
+        )
+        .unwrap();
+        assert_eq!(first.file_name().unwrap().to_str(), Some("image.png"));
+        assert_eq!(second.file_name().unwrap().to_str(), Some("image (1).png"));
+        assert_eq!(third.file_name().unwrap().to_str(), Some("发票二维码.png"));
+
+        let dto = FetchedMailImage {
+            data_url: "data:image/png;base64,iVBORw0KGgo=".into(),
+            mime: "image/png".into(),
+        };
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["dataUrl"], "data:image/png;base64,iVBORw0KGgo=");
+        assert_eq!(json["mime"], "image/png");
     }
 
     /// 下载目录里存着 UID 1、2 的缓存（内存和磁盘缓存都是空的）

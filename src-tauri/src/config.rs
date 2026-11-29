@@ -105,6 +105,29 @@ pub(crate) fn normalize_proxy_host(raw: &str, strict: bool) -> Result<String> {
     Ok(normalized.to_string())
 }
 
+pub(crate) fn normalize_server_host(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let normalized = if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+            inner
+        } else {
+            bail!("服务器地址请填写有效主机名，不含协议或路径");
+        }
+    } else {
+        trimmed
+    };
+    if normalized.is_empty()
+        || normalized.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '[' | ']')
+        })
+        || (normalized.contains(':') && normalized.parse::<std::net::Ipv6Addr>().is_err())
+    {
+        bail!("服务器地址请填写有效主机名，不含协议或路径");
+    }
+    Ok(normalized.to_string())
+}
+
 /// 校验并归并代理配置与代理密码（支持保留、覆盖与清除语义）。
 pub(crate) fn resolve_proxy(
     input: Option<&ProxyInput>,
@@ -375,7 +398,7 @@ impl NewAccount {
             Some((i, s)) => (i.to_string(), s.to_string()),
             None => {
                 let imap_host = match self.imap_host.filter(|h| !h.trim().is_empty()) {
-                    Some(host) => host,
+                    Some(host) => normalize_server_host(&host)?,
                     None if receive_protocol == ReceiveProtocol::Pop3 => String::new(),
                     None => return Err(anyhow!("请填写 IMAP 服务器")),
                 };
@@ -383,16 +406,25 @@ impl NewAccount {
                     .smtp_host
                     .filter(|h| !h.trim().is_empty())
                     .ok_or_else(|| anyhow!("请填写 SMTP 服务器"))?;
-                (imap_host, smtp_host)
+                (imap_host, normalize_server_host(&smtp_host)?)
             }
         };
-        let pop3_host = self
+        let pop3_host = match self
             .pop3_host
             .filter(|h| !h.trim().is_empty())
             .or_else(|| pop3_preset(&self.kind).map(str::to_string))
-            .unwrap_or_default();
+        {
+            Some(host) => normalize_server_host(&host)?,
+            None => String::new(),
+        };
         if receive_protocol == ReceiveProtocol::Pop3 && pop3_host.is_empty() {
             bail!("请填写 POP3 服务器");
+        }
+        let pop3_port = self.pop3_port.unwrap_or(995);
+        let imap_port = self.imap_port.unwrap_or(993);
+        let smtp_port = self.smtp_port.unwrap_or(465);
+        if pop3_port == 0 || imap_port == 0 || smtp_port == 0 {
+            bail!("端口请填写 1～65535");
         }
         let name = match self.name.trim() {
             "" => email.split('@').next().unwrap_or(&email).to_string(),
@@ -411,13 +443,13 @@ impl NewAccount {
             body_cache: Default::default(),
             archive_dirs: Vec::new(),
             receive_protocol,
-            pop3_host: pop3_host.trim().to_string(),
-            pop3_port: self.pop3_port.unwrap_or(995),
+            pop3_host,
+            pop3_port,
             pop3_tls: self.pop3_tls.unwrap_or(true),
-            imap_host: imap_host.trim().to_string(),
-            imap_port: self.imap_port.unwrap_or(993),
-            smtp_host: smtp_host.trim().to_string(),
-            smtp_port: self.smtp_port.unwrap_or(465),
+            imap_host,
+            imap_port,
+            smtp_host,
+            smtp_port,
             proxy,
         };
         Ok((
@@ -1418,5 +1450,50 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn new_account_validates_hosts_ports_and_strips_ipv6_brackets() {
+        let ipv6_input: NewAccount = serde_json::from_value(serde_json::json!({
+            "kind": "custom",
+            "email": "user@example.com",
+            "password": "secret",
+            "imapHost": "[::1]",
+            "imapPort": 1993,
+            "smtpHost": "[::1]",
+            "smtpPort": 1465,
+            "pop3Host": "[::1]",
+            "pop3Port": 1995
+        }))
+        .unwrap();
+        let (acct, _) = ipv6_input.into_account("v6".into()).unwrap();
+        assert_eq!(acct.imap_host, "::1");
+        assert_eq!(acct.smtp_host, "::1");
+        assert_eq!(acct.pop3_host, "::1");
+
+        for bad in [
+            serde_json::json!({
+                "kind": "custom", "email": "u@example.com", "password": "pw",
+                "imapHost": "https://imap.example.com", "smtpHost": "smtp.example.com"
+            }),
+            serde_json::json!({
+                "kind": "custom", "email": "u@example.com", "password": "pw",
+                "imapHost": "imap.example.com:993", "smtpHost": "smtp.example.com"
+            }),
+            serde_json::json!({
+                "kind": "custom", "email": "u@example.com", "password": "pw",
+                "imapHost": "imap.example.com", "smtpHost": "smtp.example.com", "imapPort": 0
+            }),
+            serde_json::json!({
+                "kind": "custom", "email": "u@example.com", "password": "pw",
+                "imapHost": "imap.example.com", "smtpHost": "smtp.example.com", "smtpPort": 0
+            }),
+        ] {
+            let input: NewAccount = serde_json::from_value(bad.clone()).unwrap();
+            assert!(
+                input.into_account("bad".into()).is_err(),
+                "expected NewAccount validation failure for {bad}"
+            );
+        }
     }
 }

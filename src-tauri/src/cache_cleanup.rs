@@ -199,6 +199,134 @@ pub(crate) fn remove_entry(entry: &CacheEntry) -> CleanupReport {
     result
 }
 
+pub const INLINE_IMAGES_DIR: &str = "inline-images";
+const LEGACY_TEMP_INLINE_DIR: &str = "mailbeacon-images";
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Best-effort cleanup of legacy world-accessible `/tmp/mailbeacon-images` directory from older builds.
+pub(crate) fn sweep_legacy_temp_inline_images() {
+    let legacy = std::env::temp_dir().join(LEGACY_TEMP_INLINE_DIR);
+    let Ok(meta) = fs::symlink_metadata(&legacy) else {
+        return;
+    };
+    if crate::private_fs::is_link(&meta) || !meta.is_dir() {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(&legacy) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(fm) = fs::symlink_metadata(&p) {
+                if fm.is_file() && !crate::private_fs::is_link(&fm) {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir(&legacy);
+}
+
+/// Write an inline/remote image into app-private `<root>/inline-images/<sha256>.<ext>` (`0700` dir / `0600` file),
+/// deduplicating identical byte payloads by SHA-256.
+pub(crate) fn materialize_private_inline_image(
+    root: &Path,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<PathBuf> {
+    sweep_legacy_temp_inline_images();
+    let dir = root.join(INLINE_IMAGES_DIR);
+    crate::private_fs::create_private_dir(&dir)?;
+    let safe_ext: String = ext
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let final_ext = if safe_ext.is_empty() {
+        "png"
+    } else {
+        &safe_ext
+    };
+    let filename = format!("{}.{final_ext}", sha256_hex(bytes));
+    let path = dir.join(filename);
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        ensure!(
+            !crate::private_fs::is_link(&meta) && meta.is_file(),
+            "内嵌图片缓存路径异常"
+        );
+        if meta.len() == bytes.len() as u64 {
+            crate::private_fs::protect_file(&path)?;
+            return Ok(path);
+        }
+    }
+    crate::durable_fs::atomic_write(&path, bytes).context("写入私有图片缓存失败")?;
+    crate::private_fs::protect_file(&path)?;
+    Ok(path)
+}
+
+fn file_mtime_ms(meta: &fs::Metadata) -> Option<i64> {
+    let modified = meta.modified().ok()?;
+    let dur = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(dur.as_millis()).ok()
+}
+
+/// Clean materialized inline images under `<root>/inline-images`:
+/// - `cutoff: None` removes all regular files in `inline-images`;
+/// - `cutoff: Some(ms)` removes regular files whose mtime is older than `ms`.
+pub(crate) fn cleanup_inline_images(root: &Path, cutoff: Option<i64>) -> CleanupReport {
+    sweep_legacy_temp_inline_images();
+    let mut report = CleanupReport::default();
+    let dir = root.join(INLINE_IMAGES_DIR);
+    let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
+        return report;
+    };
+    if crate::private_fs::is_link(&dir_meta) || !dir_meta.is_dir() {
+        return report;
+    }
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return report;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if crate::private_fs::is_link(&meta) || !meta.is_file() {
+            continue;
+        }
+        let eligible = match cutoff {
+            None => true,
+            Some(cutoff_ms) => file_mtime_ms(&meta).is_some_and(|m| m > 0 && m < cutoff_ms),
+        };
+        if !eligible {
+            continue;
+        }
+        report.count += 1;
+        report.bytes += meta.len();
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                report.removed_count += 1;
+                report.freed_bytes += meta.len();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                report.failed_count += 1;
+            }
+        }
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

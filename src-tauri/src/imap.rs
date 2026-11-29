@@ -124,7 +124,8 @@ pub async fn login_with_proxy(
         .with_retries(3);
     socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive)?;
 
-    let name = rustls_pki_types::ServerName::try_from(host.to_string())?;
+    let bare_host = crate::proxy::strip_ipv6_brackets(host);
+    let name = rustls_pki_types::ServerName::try_from(bare_host.to_string())?;
     let stream = timeout(OP_TIMEOUT, tls().connect(name, tcp))
         .await
         .context("TLS 握手超时")??;
@@ -1192,31 +1193,18 @@ fn people(a: Option<&Address>) -> Vec<Person> {
 }
 
 pub fn parse_message(raw: &[u8], fallback_date: i64) -> Result<MessageView> {
-    use base64::Engine;
     let raw = crate::mime::fix_headers(raw);
     let msg = crate::mime::parse(&raw)?;
-    let real_html = msg.html_part(0).is_some_and(|p| p.is_text_html());
-    let mut html = if real_html {
-        msg.body_html(0).map(|h| h.into_owned())
-    } else {
-        None
-    };
+    let mut html = crate::html_mail::extract_merged_html_body(&msg);
     let text = msg.body_text(0).map(|t| t.into_owned()).unwrap_or_default();
     let reply_html = html.clone();
 
     let mut attachments = Vec::new();
     for (index, part) in msg.attachments().enumerate() {
-        // 正文里引用的内嵌图片（cid:）直接换成 data URI，不作为附件列出
-        if let (Some(cid), Some(h)) = (part.content_id(), html.as_mut()) {
-            let cid = cid.trim_matches(|c| c == '<' || c == '>');
-            let needle = format!("cid:{cid}");
-            if h.contains(&needle) {
-                let mime = part
-                    .content_type()
-                    .map(|ct| format!("{}/{}", ct.ctype(), ct.subtype().unwrap_or("octet-stream")))
-                    .unwrap_or_else(|| "application/octet-stream".into());
-                let data = base64::engine::general_purpose::STANDARD.encode(part.contents());
-                *h = h.replace(&needle, &format!("data:{mime};base64,{data}"));
+        // 正文里引用的内嵌图片（cid: 或 Content-Location）直接换成经过魔数校验的 data URI，
+        // 非图片部件（如带 Content-ID 的 PDF）保留在附件列表中。
+        if let Some(h) = html.as_mut() {
+            if crate::html_mail::try_embed_inline_part(h, part) {
                 continue;
             }
         }
@@ -1236,13 +1224,12 @@ pub fn parse_message(raw: &[u8], fallback_date: i64) -> Result<MessageView> {
         });
     }
 
-    let has_remote = html.as_deref().is_some_and(|h| {
-        let l = h.to_ascii_lowercase();
-        l.contains("src=\"http")
-            || l.contains("src='http")
-            || l.contains("url(http")
-            || l.contains("background=\"http")
-    });
+    if let Some(h) = html.as_mut() {
+        *h = crate::html_mail::sanitize_reader_html(h);
+    }
+    let has_remote = html
+        .as_deref()
+        .is_some_and(crate::html_mail::detect_has_remote_resources);
     let references = match msg.references().as_text_list() {
         Some(list) => list.iter().map(|s| s.to_string()).collect(),
         None => msg
@@ -1850,5 +1837,79 @@ mod tests {
             .unwrap();
         assert_eq!(uids, [2, 3], "继续往前翻页");
         assert!(more);
+    }
+
+    #[test]
+    fn parse_message_handles_multipart_html_content_location_octet_stream_magic_and_xss() {
+        let raw = concat!(
+            "From: sender@example.com\r\n",
+            "Subject: rich inline\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"mix\"\r\n\r\n",
+            "--mix\r\n",
+            "Content-Type: multipart/related; boundary=\"rel\"\r\n\r\n",
+            "--rel\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<p>段一<script>evil()</script><img src=\"CID:shot%401\" onerror=\"bad()\"><img src=\"cid:shot@10\"><img src=\"banner.png\"><img src=\"//cdn.example.com/r.webp\"></p>\r\n",
+            "--rel\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "Content-ID: <shot@1>\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "iVBORw0KGgo=\r\n",
+            "--rel\r\n",
+            "Content-Type: image/gif\r\n",
+            "Content-Location: banner.png\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "R0lGODlhAQABAA==\r\n",
+            "--rel\r\n",
+            "Content-Type: application/pdf\r\n",
+            "Content-ID: <shot@10>\r\n",
+            "Content-Disposition: attachment; filename=\"spec.pdf\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "JVBERi0xLjQ=\r\n",
+            "--rel--\r\n",
+            "--mix\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<p>段二补充</p>\r\n",
+            "--mix--\r\n",
+        );
+
+        let view = parse_message(raw.as_bytes(), 0).unwrap();
+        let html = view.html.as_deref().unwrap();
+        assert!(
+            html.contains("段一") && html.contains("段二补充"),
+            "multi-part HTML must merge: {html}"
+        );
+        assert!(
+            !html.contains("<script") && !html.contains("onerror"),
+            "reader HTML must be sanitized: {html}"
+        );
+        assert!(
+            html.contains("data:image/png;base64,iVBORw0KGgo="),
+            "octet-stream PNG sniffed by magic: {html}"
+        );
+        assert!(
+            html.contains("data:image/gif;base64,R0lGODlhAQABAA=="),
+            "Content-Location image embedded: {html}"
+        );
+        assert!(
+            html.contains("cid:shot@10"),
+            "PDF with Content-ID not replaced as image: {html}"
+        );
+        assert!(
+            html.contains("https://cdn.example.com/r.webp"),
+            "protocol-relative normalized: {html}"
+        );
+        assert!(view.has_remote);
+        assert_eq!(
+            view.attachments.len(),
+            1,
+            "non-image PDF stays in attachments"
+        );
+        assert_eq!(view.attachments[0].name, "spec.pdf");
+
+        let pop_view = crate::pop3::parse_message(raw.as_bytes(), 0).unwrap();
+        assert_eq!(pop_view.html, view.html);
+        assert_eq!(pop_view.has_remote, view.has_remote);
     }
 }

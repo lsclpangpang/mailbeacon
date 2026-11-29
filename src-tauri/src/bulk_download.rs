@@ -32,6 +32,15 @@ fn connection_reusable(error: &anyhow::Error) -> bool {
     !error.chain().any(|cause| {
         cause.is::<std::io::Error>()
             || cause.is::<tokio::time::error::Elapsed>()
+            || matches!(
+                cause.downcast_ref::<crate::proxy::ProxyError>(),
+                Some(
+                    crate::proxy::ProxyError::Unreachable(_)
+                        | crate::proxy::ProxyError::ConnectFailed(_)
+                        | crate::proxy::ProxyError::AuthFailed(_)
+                        | crate::proxy::ProxyError::Config(_)
+                )
+            )
             || cause
                 .downcast_ref::<async_imap::error::Error>()
                 .is_some_and(|error| {
@@ -945,6 +954,14 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!connection_reusable(&elapsed.into()));
+        for proxy_err in [
+            crate::proxy::ProxyError::Unreachable("down".into()),
+            crate::proxy::ProxyError::ConnectFailed("502".into()),
+            crate::proxy::ProxyError::AuthFailed("407".into()),
+            crate::proxy::ProxyError::Config("bad".into()),
+        ] {
+            assert!(!connection_reusable(&anyhow::Error::from(proxy_err)));
+        }
         assert!(connection_reusable(
             &async_imap::error::Error::No("no access".into()).into()
         ));

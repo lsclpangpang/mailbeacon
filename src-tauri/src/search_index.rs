@@ -991,9 +991,9 @@ pub fn retry_delay(failures: u32) -> Duration {
     Duration::from_secs(MINUTES[i] * 60)
 }
 
-/// 密码错了重试只会触发风控，其余错误都值得过一阵再试。
-pub fn worth_retrying(e: &str) -> bool {
-    !e.contains("登录失败")
+/// 密码或代理鉴权/配置错了重试只会触发风控或死循环，其余错误都值得过一阵再试。
+pub fn worth_retrying(e: &anyhow::Error) -> bool {
+    !crate::proxy::is_non_retryable_auth_or_config(e) && !format!("{e:#}").contains("登录失败")
 }
 
 /// 邮件多、服务器慢时也能建完的索引：超时或断线后缩小批次、重新登录接着建
@@ -1601,9 +1601,15 @@ mod tests {
     fn failed_indexing_is_retried_later_with_growing_waits() {
         let minutes = |n| retry_delay(n).as_secs() / 60;
         assert_eq!([1, 2, 3, 4, 10].map(minutes), [1, 5, 15, 30, 30]);
-        assert!(worth_retrying("连续重试 8 次都没有进展: 拉取正文超时"));
-        let auth = crate::imap::AuthFailed("NO".into()).to_string();
-        assert!(!worth_retrying(&auth), "{auth}");
+        assert!(worth_retrying(&anyhow::anyhow!(
+            "连续重试 8 次都没有进展: 拉取正文超时"
+        )));
+        let auth = anyhow::Error::from(crate::imap::AuthFailed("NO".into()));
+        assert!(!worth_retrying(&auth), "{auth:#}");
+        let proxy_auth = anyhow::Error::from(crate::proxy::ProxyError::AuthFailed("407".into()));
+        assert!(!worth_retrying(&proxy_auth), "{proxy_auth:#}");
+        let proxy_cfg = anyhow::Error::from(crate::proxy::ProxyError::Config("bad port".into()));
+        assert!(!worth_retrying(&proxy_cfg), "{proxy_cfg:#}");
     }
 
     #[test]
