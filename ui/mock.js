@@ -775,6 +775,30 @@
     contacts_export: () => "/Users/me/Documents/MailBeacon 通讯录.vcf",
     clean_html: ({ html }) => html.replace(/<(script|style|iframe)[\s\S]*?<\/\1>/gi, "").replace(/\son\w+="[^"]*"/gi, ""),
     pick_inline_image: () => "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aB9sAAAAASUVORK5CYII=",
+    fetch_mail_image: ({ accountId = null, url } = {}) => {
+      if (!url || !/^https?:\/\//i.test(String(url))) throw "无效的远程图片地址";
+      window.__lastFetchedMailImage = { accountId, url };
+      if (String(url).includes("fail-image")) throw "演示：远程图片加载失败";
+      return { dataUrl: mockPng, mime: "image/png" };
+    },
+    open_inline_image: ({ src, accountId = null } = {}) => {
+      if (!src || !String(src).trim()) throw "无效的图片地址";
+      window.__lastOpenedInlineImage = { src, accountId };
+      return null;
+    },
+    save_inline_image: ({ src, accountId = null, suggestedName = null } = {}) => {
+      if (!src || !String(src).trim()) throw "无效的图片地址";
+      const base = String(suggestedName || "image.png").replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").trim() || "image.png";
+      const file = /\.[a-z0-9]{2,5}$/i.test(base) ? base : `${base}.png`;
+      let path = `/Users/me/Downloads/${file}`;
+      for (let i = 1; manualDownloadPaths.has(path); i++) {
+        const dot = file.lastIndexOf(".");
+        path = `/Users/me/Downloads/${file.slice(0, dot)} (${i})${file.slice(dot)}`;
+      }
+      manualDownloadPaths.add(path);
+      window.__lastSavedInlineImage = { src, accountId, suggestedName, path };
+      return path;
+    },
     test_account_connection: ({ accountId, input }) => {
       const existing = accounts.find(a => a.id === accountId);
       if (input.proxy) applyMockProxy(existing?.proxy, input.proxy);
