@@ -699,9 +699,9 @@ fn pre_send_error(e: anyhow::Error) -> anyhow::Error {
     {
         if smtp_err.is_permanent() {
             if smtp_err.to_string().to_ascii_lowercase().contains("auth")
-                || smtp_err
-                    .status()
-                    .is_some_and(|c| matches!(c.to_string().as_str(), "530" | "534" | "535" | "538"))
+                || smtp_err.status().is_some_and(|c| {
+                    matches!(c.to_string().as_str(), "530" | "534" | "535" | "538")
+                })
             {
                 return Rejected(format!(
                     "发信登录失败，请确认授权码正确并已开启 SMTP：{smtp_err}"

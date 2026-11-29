@@ -1600,23 +1600,15 @@ impl AppState {
         }
     }
 
-    fn start_watcher(
-        &self,
-        app: &AppHandle,
-        acct: Account,
-        secrets: credentials::AccountSecrets,
-    ) {
+    fn start_watcher(&self, app: &AppHandle, acct: Account, secrets: credentials::AccountSecrets) {
         let id = acct.id.clone();
         self.cache_arrivals.start(app, &id);
         self.start_downloader(app, id.clone());
         let checks = self.checks.register(&id);
         let (app, wake) = (app.clone(), self.wake.clone());
         let handle = tauri::async_runtime::spawn(async move {
-            sync::connection_scope(
-                &acct,
-                sync::watch(app, acct.clone(), secrets, wake, checks),
-            )
-            .await;
+            sync::connection_scope(&acct, sync::watch(app, acct.clone(), secrets, wake, checks))
+                .await;
         });
         if let Some(old) = self.watchers.lock().unwrap().insert(id, handle) {
             old.abort();
@@ -1953,10 +1945,9 @@ async fn add_account(
     // 先试登录，填错了当场提示。POP3 只验证收信连接；SMTP 会在首次发信时验证。
     match acct.receive_protocol {
         config::ReceiveProtocol::Imap => {
-            let mut s =
-                imap::login_with_proxy(&acct, &secrets.password, secrets.proxy_password())
-                    .await
-                    .map_err(err)?;
+            let mut s = imap::login_with_proxy(&acct, &secrets.password, secrets.proxy_password())
+                .await
+                .map_err(err)?;
             let _ = timeout(Duration::from_secs(5), s.logout()).await;
         }
         config::ReceiveProtocol::Pop3 => {
@@ -6320,15 +6311,13 @@ pub fn run() {
             let mut account_secrets = HashMap::new();
             let mut live = HashMap::new();
             for a in &store.accounts {
-                let loaded =
-                    credentials
-                        .as_ref()
-                        .map_err(|e| anyhow!("{e}"))
-                        .and_then(|secrets| {
-                            secrets.load_or_migrate_secrets(&a.id, || {
-                                config::load_legacy_password(&a.id)
-                            })
-                        });
+                let loaded = credentials
+                    .as_ref()
+                    .map_err(|e| anyhow!("{e}"))
+                    .and_then(|secrets| {
+                        secrets
+                            .load_or_migrate_secrets(&a.id, || config::load_legacy_password(&a.id))
+                    });
                 match loaded {
                     Ok(s) => {
                         account_secrets.insert(a.id.clone(), s);

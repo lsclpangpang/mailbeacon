@@ -275,7 +275,16 @@ pub async fn watch(
                 detail: String::new(),
             },
         );
-        match run(&app, &acct, &secrets, &mut cursor, &mut wake_rx, &mut checks).await {
+        match run(
+            &app,
+            &acct,
+            &secrets,
+            &mut cursor,
+            &mut wake_rx,
+            &mut checks,
+        )
+        .await
+        {
             Ok(()) => {
                 backoff = 1;
                 continue;

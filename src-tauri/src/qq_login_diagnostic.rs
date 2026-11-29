@@ -62,12 +62,9 @@ async fn qq_login_diagnostic() {
     let result = AssertUnwindSafe(async {
         eprintln!("before_login");
         // Production login already performs CAPABILITY and, when offered, ID.
-        let mut session = crate::imap::login_with_proxy(
-            &account,
-            &secrets.password,
-            secrets.proxy_password(),
-        )
-        .await?;
+        let mut session =
+            crate::imap::login_with_proxy(&account, &secrets.password, secrets.proxy_password())
+                .await?;
         eprintln!("after_login");
         tokio::time::timeout(Duration::from_secs(5), session.logout()).await??;
         eprintln!("after_logout");

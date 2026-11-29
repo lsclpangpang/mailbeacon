@@ -96,9 +96,7 @@ pub(crate) fn normalize_proxy_host(raw: &str, strict: bool) -> Result<String> {
     if strict
         && (normalized.is_empty()
             || normalized.chars().any(|c| {
-                c.is_whitespace()
-                    || c.is_control()
-                    || matches!(c, '/' | '\\' | '@' | '[' | ']')
+                c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '[' | ']')
             })
             || (normalized.contains(':') && normalized.parse::<std::net::Ipv6Addr>().is_err()))
     {
@@ -1285,10 +1283,7 @@ mod tests {
             normalize_password("gmail", "  abcd efgh\tijkl\u{3000}mnop\r\n "),
             "abcdefghijklmnop"
         );
-        assert_eq!(
-            normalize_password("GMAIL", "ab cd\u{00a0}ef"),
-            "abcdef"
-        );
+        assert_eq!(normalize_password("GMAIL", "ab cd\u{00a0}ef"), "abcdef");
         for kind in ["qq", "163", "126", "exmail", "custom"] {
             assert_eq!(
                 normalize_password(kind, "  keep inner\tspace  "),
@@ -1361,7 +1356,10 @@ mod tests {
         assert_eq!(acct.proxy.username, "proxy-user");
         assert!(acct.proxy.has_password);
         assert_eq!(secrets.password, "aaaabbbbccccdddd");
-        assert_eq!(secrets.proxy_password.as_deref(), Some("proxy-secret-value"));
+        assert_eq!(
+            secrets.proxy_password.as_deref(),
+            Some("proxy-secret-value")
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let cred_store = crate::credentials::Store::open(dir.path()).unwrap();

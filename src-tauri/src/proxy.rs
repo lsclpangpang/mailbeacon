@@ -82,8 +82,8 @@ fn validate_connect_inputs(
     target_host: &str,
     target_port: u16,
 ) -> std::result::Result<String, ProxyError> {
-    let proxy_host = normalize_proxy_host(&proxy.host, true)
-        .map_err(|e| ProxyError::Config(e.to_string()))?;
+    let proxy_host =
+        normalize_proxy_host(&proxy.host, true).map_err(|e| ProxyError::Config(e.to_string()))?;
     if proxy.port == 0 {
         return Err(ProxyError::Config("代理端口请填写 1～65535".into()));
     }
@@ -99,7 +99,9 @@ fn validate_connect_inputs(
     }
     let user = proxy.username.trim();
     if has_header_forbidden_char(user) {
-        return Err(ProxyError::Config("代理用户名不能包含换行或控制字符".into()));
+        return Err(ProxyError::Config(
+            "代理用户名不能包含换行或控制字符".into(),
+        ));
     }
     let pass = proxy_password.filter(|p| !p.is_empty());
     if let Some(p) = pass {
@@ -107,21 +109,28 @@ fn validate_connect_inputs(
             return Err(ProxyError::Config("代理密码不能包含换行或控制字符".into()));
         }
         if user.is_empty() {
-            return Err(ProxyError::Config("填写代理密码时请同时填写代理用户名".into()));
+            return Err(ProxyError::Config(
+                "填写代理密码时请同时填写代理用户名".into(),
+            ));
         }
     }
     if proxy.kind == ProxyKind::Socks5 {
         if user.len() > 255 {
-            return Err(ProxyError::Config("SOCKS5 代理用户名不能超过 255 字节".into()));
+            return Err(ProxyError::Config(
+                "SOCKS5 代理用户名不能超过 255 字节".into(),
+            ));
         }
         if pass.is_some_and(|p| p.len() > 255) {
-            return Err(ProxyError::Config("SOCKS5 代理密码不能超过 255 字节".into()));
+            return Err(ProxyError::Config(
+                "SOCKS5 代理密码不能超过 255 字节".into(),
+            ));
         }
         let bare = strip_ipv6_brackets(target_host);
-        let is_ip =
-            target_host.parse::<Ipv4Addr>().is_ok() || bare.parse::<Ipv6Addr>().is_ok();
+        let is_ip = target_host.parse::<Ipv4Addr>().is_ok() || bare.parse::<Ipv6Addr>().is_ok();
         if !is_ip && target_host.len() > 255 {
-            return Err(ProxyError::Config("目标域名过长，无法通过 SOCKS5 代理连接".into()));
+            return Err(ProxyError::Config(
+                "目标域名过长，无法通过 SOCKS5 代理连接".into(),
+            ));
         }
     }
     Ok(proxy_host)
@@ -340,15 +349,17 @@ async fn socks5_handshake(
     match head[3] {
         0x01 => {
             let mut rest = [0u8; 6];
-            stream.read_exact(&mut rest).await.map_err(|e| {
-                ProxyError::ConnectFailed(format!("读取 SOCKS5 绑定地址失败：{e}"))
-            })?;
+            stream
+                .read_exact(&mut rest)
+                .await
+                .map_err(|e| ProxyError::ConnectFailed(format!("读取 SOCKS5 绑定地址失败：{e}")))?;
         }
         0x04 => {
             let mut rest = [0u8; 18];
-            stream.read_exact(&mut rest).await.map_err(|e| {
-                ProxyError::ConnectFailed(format!("读取 SOCKS5 绑定地址失败：{e}"))
-            })?;
+            stream
+                .read_exact(&mut rest)
+                .await
+                .map_err(|e| ProxyError::ConnectFailed(format!("读取 SOCKS5 绑定地址失败：{e}")))?;
         }
         0x03 => {
             let mut len = [0u8; 1];
@@ -356,9 +367,10 @@ async fn socks5_handshake(
                 ProxyError::ConnectFailed(format!("读取 SOCKS5 绑定域名长度失败：{e}"))
             })?;
             let mut rest = vec![0u8; usize::from(len[0]) + 2];
-            stream.read_exact(&mut rest).await.map_err(|e| {
-                ProxyError::ConnectFailed(format!("读取 SOCKS5 绑定域名失败：{e}"))
-            })?;
+            stream
+                .read_exact(&mut rest)
+                .await
+                .map_err(|e| ProxyError::ConnectFailed(format!("读取 SOCKS5 绑定域名失败：{e}")))?;
         }
         atyp => {
             return Err(ProxyError::ConnectFailed(format!(
@@ -812,9 +824,7 @@ mod tests {
                         TcpStream::connect(authority).await
                     };
                     let Ok(mut upstream) = upstream else {
-                        let _ = client
-                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
-                            .await;
+                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
                         return;
                     };
                     if client
@@ -1211,7 +1221,9 @@ mod tests {
         ));
     }
 
-    async fn spawn_mock_tls_imap(expected_login: &'static str) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    async fn spawn_mock_tls_imap(
+        expected_login: &'static str,
+    ) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let acceptor = test_tls::acceptor();
@@ -1259,7 +1271,9 @@ mod tests {
                                 format!("{tag} NO invalid credentials\r\n")
                             }
                         } else if upper.starts_with("CAPABILITY") {
-                            format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK CAPABILITY completed\r\n")
+                            format!(
+                                "* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK CAPABILITY completed\r\n"
+                            )
                         } else if upper.starts_with("LOGOUT") {
                             let _ = reader
                                 .get_mut()
@@ -1419,7 +1433,10 @@ mod tests {
                                 run_smtp_session(tls, expected_plain, received).await;
                                 return;
                             } else {
-                                let _ = reader.get_mut().write_all(b"500 Expected STARTTLS\r\n").await;
+                                let _ = reader
+                                    .get_mut()
+                                    .write_all(b"500 Expected STARTTLS\r\n")
+                                    .await;
                                 return;
                             }
                         }
@@ -1430,7 +1447,11 @@ mod tests {
         (addr, received)
     }
 
-    async fn spawn_mock_pop3(tls: bool, expected_user: &'static str, expected_pass: &'static str) -> SocketAddr {
+    async fn spawn_mock_pop3(
+        tls: bool,
+        expected_user: &'static str,
+        expected_pass: &'static str,
+    ) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let acceptor = test_tls::acceptor();
@@ -1441,7 +1462,12 @@ mod tests {
                 expected_pass: &str,
             ) {
                 let mut reader = BufReader::new(stream);
-                if reader.get_mut().write_all(b"+OK Mock POP3\r\n").await.is_err() {
+                if reader
+                    .get_mut()
+                    .write_all(b"+OK Mock POP3\r\n")
+                    .await
+                    .is_err()
+                {
                     return;
                 }
                 let mut user_ok = false;
@@ -1498,7 +1524,8 @@ mod tests {
 
     #[tokio::test]
     async fn tls_imap_end_to_end_over_authenticated_socks5_proxy() {
-        let (imap_addr, cmds) = spawn_mock_tls_imap("LOGIN \"alice@example.test\" \"app-pw\"").await;
+        let (imap_addr, cmds) =
+            spawn_mock_tls_imap("LOGIN \"alice@example.test\" \"app-pw\"").await;
         let (proxy_addr, observed) = spawn_mock_socks5(MockSocks5Opts {
             expected_auth: Some(("puser".into(), "ppass".into())),
             override_target: Some(imap_addr),
@@ -1516,7 +1543,11 @@ mod tests {
         let mut session = crate::imap::login_with_proxy(&acct, "app-pw", Some("ppass"))
             .await
             .expect("TLS IMAP over SOCKS5 should succeed");
-        assert!(crate::imap::has_capability(&mut session, "IDLE").await.unwrap());
+        assert!(
+            crate::imap::has_capability(&mut session, "IDLE")
+                .await
+                .unwrap()
+        );
         session.logout().await.unwrap();
 
         let obs = observed.lock().unwrap();
@@ -1594,7 +1625,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(crate::smtp::rejected(&err), "SMTP 535 must be rejected: {err:#}");
+        assert!(
+            crate::smtp::rejected(&err),
+            "SMTP 535 must be rejected: {err:#}"
+        );
         assert!(crate::smtp::not_accepted(&err));
     }
 
@@ -1673,15 +1707,10 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let handle = Arc::new(crate::pop3::Handle::load(dir.path(), "pop-proxy-test"));
-        let session = crate::pop3::Session::open_with_proxy(
-            handle,
-            &acct,
-            "pop-pw",
-            Some("pp"),
-            true,
-        )
-        .await
-        .expect("POP3 Session::open_with_proxy over HTTP CONNECT");
+        let session =
+            crate::pop3::Session::open_with_proxy(handle, &acct, "pop-pw", Some("pp"), true)
+                .await
+                .expect("POP3 Session::open_with_proxy over HTTP CONNECT");
         assert_eq!(session.ids().len(), 1);
         assert_eq!(session.uidl(session.ids()[0]), Some("uidl-proxied-1"));
         session.close().await;

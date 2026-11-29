@@ -130,10 +130,8 @@ impl Store {
         if id.is_empty() || secrets.password.is_empty() {
             bail!("账户标识和授权码不能为空");
         }
-        let normalized = AccountSecrets::new(
-            secrets.password.clone(),
-            secrets.proxy_password.clone(),
-        );
+        let normalized =
+            AccountSecrets::new(secrets.password.clone(), secrets.proxy_password.clone());
         let (version, mut ciphertext) = if normalized.proxy_password.is_some() {
             (
                 VERSION_V2,
@@ -212,10 +210,8 @@ impl Store {
 
     /// 加密保存完整凭据（无代理密码时保持 v1，有代理密码时用 v2）并回读验证。
     pub fn save_secrets(&self, id: &str, secrets: &AccountSecrets) -> Result<()> {
-        let normalized = AccountSecrets::new(
-            secrets.password.clone(),
-            secrets.proxy_password.clone(),
-        );
+        let normalized =
+            AccountSecrets::new(secrets.password.clone(), secrets.proxy_password.clone());
         let (version, nonce, ciphertext) = self.encrypt_secrets(id, &normalized)?;
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -246,10 +242,7 @@ impl Store {
     ) -> Result<()> {
         let existing = self.load_secrets(id)?;
         let secrets = match password {
-            Some(p) => AccountSecrets::new(
-                p.to_string(),
-                existing.and_then(|s| s.proxy_password),
-            ),
+            Some(p) => AccountSecrets::new(p.to_string(), existing.and_then(|s| s.proxy_password)),
             None => existing.ok_or_else(|| anyhow!("没有已保存的授权码，请填写新授权码"))?,
         };
         self.stage_account_update_secrets(id, account_json, &secrets)
@@ -262,10 +255,8 @@ impl Store {
         account_json: &str,
         secrets: &AccountSecrets,
     ) -> Result<()> {
-        let normalized = AccountSecrets::new(
-            secrets.password.clone(),
-            secrets.proxy_password.clone(),
-        );
+        let normalized =
+            AccountSecrets::new(secrets.password.clone(), secrets.proxy_password.clone());
         if id.is_empty() || normalized.password.is_empty() {
             bail!("账户标识和授权码不能为空");
         }

@@ -248,9 +248,9 @@ impl Probe {
                     )
                 ) || smtp.is_some_and(|error| error.is_timeout())
                     || e.chain().any(|error| {
-                        error.is::<std::io::Error>()
-                            || error.is::<tokio::time::error::Elapsed>()
-                    }) {
+                        error.is::<std::io::Error>() || error.is::<tokio::time::error::Elapsed>()
+                    })
+                {
                     "network"
                 } else {
                     "unknown"

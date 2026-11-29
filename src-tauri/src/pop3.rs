@@ -875,9 +875,7 @@ impl Session {
             guard: Some(guard),
             account: account.clone(),
             password: password.to_string(),
-            proxy_password: proxy_password
-                .filter(|p| !p.is_empty())
-                .map(str::to_string),
+            proxy_password: proxy_password.filter(|p| !p.is_empty()).map(str::to_string),
             search: None,
         };
         session.connect(fresh, false).await?;
@@ -917,9 +915,12 @@ impl Session {
         if let Some(old) = self.mailbox_mut().conn.take() {
             let _ = old.pop.quit().await;
         }
-        let mut pop =
-            Pop3::login_with_proxy(&self.account, &self.password, self.proxy_password.as_deref())
-                .await?;
+        let mut pop = Pop3::login_with_proxy(
+            &self.account,
+            &self.password,
+            self.proxy_password.as_deref(),
+        )
+        .await?;
         let uidls = pop.uidls().await?;
         // 服务器不支持 LIST 时没有大小信息；其他错误（超时、断线）说明连接
         // 可能停在半条响应上，必须丢弃，否则后续命令会读到错位的回复。
