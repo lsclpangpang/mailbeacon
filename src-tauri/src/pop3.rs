@@ -28,7 +28,7 @@ use tokio::{
     sync::{Mutex, OwnedMutexGuard},
     time::timeout,
 };
-use tokio_rustls::{TlsConnector, client::TlsStream, rustls};
+use tokio_rustls::client::TlsStream;
 
 use crate::{
     config::Account,
@@ -53,26 +53,6 @@ impl<T: AsyncRead + AsyncWrite + ?Sized> MailIo for T {}
 type BoxIo = Box<dyn MailIo + Send + Unpin>;
 
 type TlsIo = TlsStream<TcpStream>;
-
-fn tls() -> TlsConnector {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if let Some(pem) = crate::imap::extra_ca_pem() {
-        use rustls_pki_types::{CertificateDer, pem::PemObject};
-        for cert in CertificateDer::pem_slice_iter(&pem).flatten() {
-            let _ = roots.add(cert);
-        }
-    }
-    TlsConnector::from(Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("TLS 配置")
-        .with_root_certificates(roots)
-        .with_no_client_auth(),
-    ))
-}
 
 #[derive(Debug)]
 pub struct AuthFailed(String);
@@ -153,10 +133,15 @@ impl Pop3 {
         )
         .await?;
         tcp.set_nodelay(true)?;
+        let keepalive = socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(30))
+            .with_interval(Duration::from_secs(10))
+            .with_retries(3);
+        let _ = socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive);
         let io: BoxIo = if account.pop3_tls {
             let bare_host = crate::proxy::strip_ipv6_brackets(host);
             let name = ServerName::try_from(bare_host.to_string())?;
-            let stream: TlsIo = timeout(OP_TIMEOUT, tls().connect(name, tcp))
+            let stream: TlsIo = timeout(OP_TIMEOUT, crate::imap::tls().connect(name, tcp))
                 .await
                 .context("POP3 TLS 握手超时")??;
             Box::new(stream)
@@ -1104,7 +1089,8 @@ impl Session {
     }
 
     pub async fn summaries(&mut self, ids: &[u32]) -> Result<Vec<Summary>> {
-        self.ensure(ids, false).await?;
+        // 列表与收信摘要统一走轻量 `TOP {seq} 100`（不支持 TOP 时自动回退 RETR），避免整封下载附件。
+        self.ensure(ids, true).await?;
         let mailbox = self.mailbox();
         Ok(ids
             .iter()
@@ -1554,9 +1540,9 @@ mod tests {
             let err = session.raw(ids[1]).await.unwrap_err();
             assert!(err.is::<MessageError>());
         }
-        // 小邮件只整封下载一次；超大邮件从不 RETR，只读一次邮件头。
-        assert_eq!(server.retr.load(Ordering::SeqCst), 1);
-        assert_eq!(server.top.load(Ordering::SeqCst), 1);
+        // 列表阶段一律走轻量 TOP（不触发整封 RETR）；缓存命中后二次打开不再重拉。
+        assert_eq!(server.retr.load(Ordering::SeqCst), 0);
+        assert_eq!(server.top.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

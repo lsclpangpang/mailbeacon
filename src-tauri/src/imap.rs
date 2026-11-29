@@ -518,6 +518,75 @@ pub async fn unseen_count(s: &mut Imap) -> Result<usize> {
     Ok(timeout(OP_TIMEOUT, s.uid_search("UNSEEN")).await??.len())
 }
 
+/// 收件箱未读数：优先用 `STATUS "INBOX" (UNSEEN)`（单行 O(1) 返回），不支持或未携带时回退 `UID SEARCH UNSEEN`。
+pub async fn inbox_unseen_count(s: &mut Imap) -> Result<usize> {
+    if let Ok(Ok(mb)) = timeout(OP_TIMEOUT, s.status("INBOX", "(UNSEEN)")).await
+        && let Some(unseen) = mb.unseen
+    {
+        return Ok(unseen as usize);
+    }
+    unseen_count(s).await
+}
+
+/// 轻量探测 `last_uid` 之后是否存在新邮件 UID，避免无新信时每次重拉最后一封完整邮件头。
+pub async fn new_uids_after<T>(s: &mut Session<T>, last_uid: u32) -> Result<Vec<u32>>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let from = last_uid.saturating_add(1);
+    let cmd = format!("UID SEARCH UID {from}:* UNDELETED");
+    match timeout(OP_TIMEOUT, checked_command(s, &cmd))
+        .await
+        .context("探测新邮件超时")?
+    {
+        Ok(responses) => {
+            let mut uids: Vec<u32> = responses
+                .into_iter()
+                .flat_map(|r| match r {
+                    ArchiveData::Uids(uids) => uids,
+                    _ => Vec::new(),
+                })
+                .filter(|&u| u > last_uid)
+                .collect();
+            uids.sort_unstable();
+            uids.dedup();
+            Ok(uids)
+        }
+        Err(e)
+            if e.downcast_ref::<async_imap::error::Error>().is_some_and(|ie| {
+                matches!(
+                    ie,
+                    async_imap::error::Error::Bad(_) | async_imap::error::Error::No(_)
+                )
+            }) =>
+        {
+            let set = format!("{from}:*");
+            let fetches = timeout(OP_TIMEOUT, async {
+                s.uid_fetch(&set, "(UID FLAGS)")
+                    .await?
+                    .try_collect::<Vec<_>>()
+                    .await
+            })
+            .await
+            .context("探测新邮件超时")??;
+            let mut uids: Vec<u32> = fetches
+                .iter()
+                .filter_map(|m| {
+                    let uid = m.uid?;
+                    if uid <= last_uid || m.flags().any(|f| matches!(f, Flag::Deleted)) {
+                        return None;
+                    }
+                    Some(uid)
+                })
+                .collect();
+            uids.sort_unstable();
+            uids.dedup();
+            Ok(uids)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// 已选中文件夹里 UID 小于 `before` 的最新一页（`before` 为空表示最新一页）。
 pub async fn page_uids<T>(s: &mut Session<T>, before: Option<u32>) -> Result<Vec<u32>>
 where
@@ -639,13 +708,125 @@ where
     Ok(())
 }
 
-/// 已选中的 `folder` 里没有这个 Message-ID 的邮件，就补存一份（标为已读）。返回是否补存了。
-pub async fn ensure_saved<T>(
+/// 按原文大小动态计算上传超时：`30s + raw_len / (128 KiB/s)`，上限 `300s`。
+pub fn transfer_timeout(raw_len: usize) -> Duration {
+    (Duration::from_secs(30) + Duration::from_secs((raw_len as u64) / (128 * 1024)))
+        .min(Duration::from_secs(300))
+}
+
+fn single_append_uid(
+    members: &[async_imap::imap_proto::rfc4315::UidSetMember],
+) -> Option<u32> {
+    use async_imap::imap_proto::rfc4315::UidSetMember;
+    match members {
+        [UidSetMember::Uid(u)] if *u > 0 => Some(*u),
+        [UidSetMember::UidRange(r)] if r.start() == r.end() && *r.start() > 0 => Some(*r.start()),
+        _ => None,
+    }
+}
+
+/// APPEND 原文并尝试从 `UIDPLUS` 的 `[APPENDUID validity uid]` 中提取新邮件身份。
+pub async fn append_with_uid<T>(
+    s: &mut Session<T>,
+    folder: &str,
+    flags: Option<&str>,
+    raw: &[u8],
+) -> Result<Option<(u32, u32)>>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    use async_imap::imap_proto::{Response, ResponseCode, Status};
+    use tokio::io::AsyncWriteExt;
+
+    let mailbox = quoted_mailbox(folder)?;
+    let flag_part = flags.map(|f| format!(" {f}")).unwrap_or_default();
+    let cmd = format!("APPEND {mailbox}{flag_part} {{{}}}", raw.len());
+    let limit = transfer_timeout(raw.len());
+
+    timeout(limit, async {
+        let tag = s.run_command(&cmd).await?;
+        loop {
+            let next = s
+                .read_response()
+                .await?
+                .ok_or_else(|| anyhow!("APPEND 等待服务器继续提示时连接中断"))?;
+            match next.parsed() {
+                Response::Continue { .. } => break,
+                Response::Done {
+                    tag: actual,
+                    outcome,
+                    ..
+                } if actual == &tag => {
+                    bail!("服务器拒绝 APPEND：{outcome:?}");
+                }
+                Response::Data {
+                    status: Status::Bye,
+                    ..
+                } => bail!("APPEND 期间服务器主动断开连接"),
+                _ => {}
+            }
+        }
+        s.get_mut().write_all(raw).await?;
+        s.get_mut().write_all(b"\r\n").await?;
+        s.get_mut().flush().await?;
+
+        let mut append_uid: Option<(u32, u32)> = None;
+        loop {
+            let next = s
+                .read_response()
+                .await?
+                .ok_or_else(|| anyhow!("APPEND 上传完成后未收到服务器确认"))?;
+            match next.parsed() {
+                Response::Done {
+                    tag: actual,
+                    status,
+                    outcome,
+                } => {
+                    if actual != &tag {
+                        bail!("APPEND 返回了不匹配的命令完成标记");
+                    }
+                    if *status != Status::Ok {
+                        bail!("APPEND 失败：{outcome:?}");
+                    }
+                    if let Some(ResponseCode::AppendUid(v, members)) = &outcome.code
+                        && *v > 0
+                        && let Some(uid) = single_append_uid(members)
+                    {
+                        append_uid = Some((*v, uid));
+                    }
+                    return Ok(append_uid);
+                }
+                Response::Data {
+                    status: Status::Ok,
+                    outcome,
+                } => {
+                    if let Some(ResponseCode::AppendUid(v, members)) = &outcome.code
+                        && *v > 0
+                        && let Some(uid) = single_append_uid(members)
+                    {
+                        append_uid = Some((*v, uid));
+                    }
+                }
+                Response::Data {
+                    status: Status::Bye,
+                    ..
+                } => bail!("APPEND 确认前服务器断开连接"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .context("保存到已发送超时")?
+}
+
+/// 已选中的 `folder` 里没有这个 Message-ID 的邮件，就补存一份（标为已读）。
+/// 返回 `(是否执行了 APPEND, Option<(uid_validity_or_0, uid)>)`。
+pub async fn ensure_saved_with_uid<T>(
     s: &mut Session<T>,
     folder: &str,
     message_id: &str,
     raw: &[u8],
-) -> Result<bool>
+) -> Result<(bool, Option<(u32, u32)>)>
 where
     T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
 {
@@ -661,23 +842,38 @@ where
     )
     .await??;
     let mut reported = false;
-    let mut found = false;
+    let mut existing_uid: Option<u32> = None;
     for response in responses {
         if let ArchiveData::Uids(uids) = response {
             reported = true;
-            found |= !uids.is_empty();
+            if let Some(max_uid) = uids.into_iter().max() {
+                existing_uid = Some(existing_uid.map_or(max_uid, |old| old.max(max_uid)));
+            }
         }
     }
     if !reported {
         bail!("服务器未返回已发送邮件查询结果，未补存以避免重复");
     }
-    if found {
-        return Ok(false);
+    if let Some(uid) = existing_uid {
+        return Ok((false, Some((0, uid))));
     }
-    timeout(OP_TIMEOUT, s.append(folder, Some("(\\Seen)"), None, raw))
+    let appended = append_with_uid(s, folder, Some("(\\Seen)"), raw).await?;
+    Ok((true, appended))
+}
+
+/// 已选中的 `folder` 里没有这个 Message-ID 的邮件，就补存一份（标为已读）。返回是否补存了。
+pub async fn ensure_saved<T>(
+    s: &mut Session<T>,
+    folder: &str,
+    message_id: &str,
+    raw: &[u8],
+) -> Result<bool>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    ensure_saved_with_uid(s, folder, message_id, raw)
         .await
-        .context("保存到已发送超时")??;
-    Ok(true)
+        .map(|(saved, _)| saved)
 }
 
 pub fn uid_set(uids: &[u32]) -> String {
@@ -782,13 +978,11 @@ where
         .collect())
 }
 
-pub async fn list_folders<T>(s: &mut Session<T>) -> Result<Vec<Folder>>
-where
-    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
-{
-    let names = checked_names(s, "*").await?;
+fn folders_from_names(
+    names: &[async_imap::imap_proto::MailboxListData<'static>],
+) -> Vec<Folder> {
     let mut out = Vec::new();
-    for n in &names {
+    for n in names {
         let attrs = &n.name_attributes;
         if attrs.iter().any(|a| matches!(a, NameAttribute::NoSelect)) {
             continue;
@@ -835,7 +1029,55 @@ where
             f.role = "other".into();
         }
     }
-    Ok(out)
+    out
+}
+
+pub async fn list_folders<T>(s: &mut Session<T>) -> Result<Vec<Folder>>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let names = checked_names(s, "*").await?;
+    Ok(folders_from_names(&names))
+}
+
+/// 若服务器支持 `LIST-STATUS`（RFC 5819），1 次 RTT 同时拉回文件夹目录与各目录 `(validity, total)`；
+/// 否则回退到普通 `list_folders`。
+pub async fn list_folders_with_status<T>(
+    s: &mut Session<T>,
+) -> Result<(Vec<Folder>, Vec<(String, u32, u32)>)>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let has_list_status = timeout(OP_TIMEOUT, s.capabilities())
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .is_some_and(|caps| caps.has_str("LIST-STATUS"));
+    if has_list_status
+        && let Ok(Ok(responses)) = timeout(
+            OP_TIMEOUT * 2,
+            checked_command(s, "LIST \"\" \"*\" RETURN (STATUS (MESSAGES UIDVALIDITY))"),
+        )
+        .await
+    {
+        let mut names = Vec::new();
+        let mut statuses = Vec::new();
+        for resp in responses {
+            match resp {
+                ArchiveData::ListedMailbox(data) => names.push(data),
+                ArchiveData::MailboxStatus {
+                    folder,
+                    messages: Some(count),
+                    validity: Some(validity),
+                } if validity > 0 => {
+                    statuses.push((folder, validity, count));
+                }
+                _ => {}
+            }
+        }
+        return Ok((folders_from_names(&names), statuses));
+    }
+    Ok((list_folders(s).await?, Vec::new()))
 }
 
 fn folder_role(path: &str, leaf: &str, attrs: &[NameAttribute]) -> &'static str {
@@ -953,7 +1195,7 @@ pub struct Person {
     pub addr: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Attachment {
     pub index: usize,
@@ -961,7 +1203,7 @@ pub struct Attachment {
     pub size: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageView {
     /// 服务器文件夹代际；离线解析时未知，由读取命令补充。
