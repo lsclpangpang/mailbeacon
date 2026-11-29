@@ -171,7 +171,119 @@
     flush();
     return marks.length;
   }
-  const api={active,request,captureSpec,editSpec,source,coverageText,highlightText,highlight,highlightCss};
+  function unquoteSearchValue(val) {
+    const s = String(val || '').trim();
+    if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+      return s.slice(1, -1).replace(/\\(["\\])/g, '$1').trim();
+    }
+    return s;
+  }
+  function extractSearchSyntax(rawQuery, currentFilters = {}) {
+    const text = String(rawQuery ?? '');
+    const filters = { ...(currentFilters || {}) };
+    let extracted = false;
+    const kept = [];
+    const tokenPattern = /(?:[^\s"]+|"[^"]*"?)+/g;
+    for (const match of text.matchAll(tokenPattern)) {
+      const tok = match[0];
+      const fromMatch = /^(?:from|sender|发件人)[:：](.+)$/i.exec(tok);
+      if (fromMatch) {
+        const sender = unquoteSearchValue(fromMatch[1]);
+        if (sender) {
+          filters.sender = sender;
+          extracted = true;
+          continue;
+        }
+      }
+      if (/^is[:：](?:unread|未读)$/i.test(tok)) {
+        filters.unreadOnly = true;
+        extracted = true;
+        continue;
+      }
+      if (/^is[:：](?:starred|flagged|星标|红旗)$/i.test(tok)) {
+        filters.flaggedOnly = true;
+        extracted = true;
+        continue;
+      }
+      if (/^has[:：](?:attachments?|附件)$/i.test(tok)) {
+        filters.attachmentOnly = true;
+        extracted = true;
+        continue;
+      }
+      const daysMatch = /^(?:days|最近)[:：](\d+)(?:d|天)?$/i.exec(tok);
+      if (daysMatch) {
+        const days = Number(daysMatch[1]);
+        if (Number.isInteger(days) && days >= 1 && days <= 36500) {
+          filters.relativeDays = days;
+          if ('after' in filters) filters.after = '';
+          if ('before' in filters) filters.before = '';
+          extracted = true;
+          continue;
+        }
+      }
+      kept.push(tok);
+    }
+    return { query: kept.join(' ').trim(), filters, extracted };
+  }
+  function formatFilterDate(value) {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      const d = new Date(value);
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    }
+    return String(value || '').trim();
+  }
+  function buildActiveFilterChips(filters = {}, options = {}) {
+    const f = filters || {};
+    const opts = options || {};
+    const chips = [];
+    const defaultScope = opts.defaultScope || 'folder';
+    const scope = opts.scope ?? f.scope;
+    if (scope && scope !== defaultScope && !opts.lockedScope) {
+      const scopeLabel = scope === 'all'
+        ? '范围: 全部账户'
+        : opts.accountLabel ? `范围: ${opts.accountLabel}` : '范围: 当前账户';
+      chips.push({ key: 'scope', label: scopeLabel, clearPatch: { scope: defaultScope } });
+    }
+    const sender = String(f.sender || '').trim();
+    if (sender) {
+      chips.push({ key: 'sender', label: `发件人: ${sender}`, clearPatch: { sender: '' } });
+    }
+    if (f.unreadOnly) {
+      chips.push({ key: 'unreadOnly', label: '未读', clearPatch: { unreadOnly: false } });
+    }
+    if (f.flaggedOnly || f.starredOnly) {
+      const key = f.starredOnly && !f.flaggedOnly ? 'starredOnly' : 'flaggedOnly';
+      const clearPatch = f.starredOnly !== undefined ? { flaggedOnly: false, starredOnly: false } : { flaggedOnly: false };
+      chips.push({ key, label: '星标', clearPatch });
+    }
+    if (f.attachmentOnly || f.hasAttachment) {
+      const key = f.hasAttachment && !f.attachmentOnly ? 'hasAttachment' : 'attachmentOnly';
+      const clearPatch = f.hasAttachment !== undefined ? { attachmentOnly: false, hasAttachment: false } : { attachmentOnly: false };
+      chips.push({ key, label: '有附件', clearPatch });
+    }
+    const days = Number(f.relativeDays || f.days) || 0;
+    if (days > 0) {
+      const key = f.days && !f.relativeDays ? 'days' : 'relativeDays';
+      const clearPatch = f.days !== undefined ? { relativeDays: null, days: null } : { relativeDays: null };
+      chips.push({ key, label: `最近 ${days} 天`, clearPatch });
+    } else {
+      const after = formatFilterDate(f.after);
+      const before = formatFilterDate(f.before);
+      if (after && before) {
+        chips.push({ key: 'dateRange', label: `日期: ${after} 至 ${before}`, clearPatch: { after: '', before: '' } });
+      } else if (after) {
+        chips.push({ key: 'after', label: `自 ${after} 起`, clearPatch: { after: '' } });
+      } else if (before) {
+        chips.push({ key: 'before', label: `截至 ${before}`, clearPatch: { before: '' } });
+      }
+    }
+    const includeExcluded = opts.includeExcluded ?? f.includeExcluded;
+    if (includeExcluded) {
+      chips.push({ key: 'includeExcluded', label: '含垃圾邮件与已删除', clearPatch: { includeExcluded: false } });
+    }
+    return chips;
+  }
+  const api={active,request,captureSpec,editSpec,source,coverageText,highlightText,highlight,highlightCss,extractSearchSyntax,buildActiveFilterChips};
   if(typeof module!=='undefined')module.exports=api;
   root.MailBeaconSearch=api;
 })(typeof window!=='undefined'?window:globalThis);
