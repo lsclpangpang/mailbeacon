@@ -766,10 +766,19 @@ function buildActiveFilterChipsCompat(filters = {}, options = {}) {
   return chips;
 }
 
+function searchChipOptions() {
+  return {
+    scope: S.searchScope,
+    includeExcluded: S.searchIncludeExcluded,
+    lockedScope: !!S.activeSavedView,
+    accountLabel: S.acct !== "all" ? account(S.acct)?.email : "",
+  };
+}
+
 function searchControls() {
   if (!S.searching) return "";
   const f = S.searchFilters;
-  const activeChips = buildActiveFilterChipsCompat(f, { scope: S.searchScope, includeExcluded: S.searchIncludeExcluded }) || [];
+  const activeChips = buildActiveFilterChipsCompat(f, searchChipOptions()) || [];
   const chipBar = activeChips.length
     ? `<div class="search-chip-bar" role="group" aria-label="已生效筛选条件">${activeChips.map((chip, idx) => `<button class="search-filter-chip" type="button" data-action="clear-search-chip" data-chip-index="${idx}" title="移除条件：${esc(chip.label)}"><span>${esc(chip.label)}</span><span aria-hidden="true">×</span></button>`).join("")}<button class="link" type="button" data-action="clear-search-filters">清空条件</button></div>`
     : !S.query.trim()
@@ -6622,8 +6631,12 @@ async function runRulesNow(accountId) {
     toast(report.errors?.length ? `${summary}；${report.errors[0]}` : summary, !!report.errors?.length);
     if (report.matched) {
       // 收件箱和正在看的视图都刷新；正在看的邮件被移走了就关掉
+      if (report.moved) {
+        S.lists.delete(key(accountId, "INBOX"));
+        S.localSnapshots.delete(key(accountId, "INBOX"));
+      }
       const viewing = S.acct === accountId || S.acct === "all";
-      for (const folder of new Set(["INBOX", ...(viewing ? [S.folder] : [])])) await loadList(accountId, folder, { force: true });
+      for (const folder of new Set(["INBOX", ...(viewing ? [S.folder] : [])])) await loadList(accountId, folder, { force: true, forceRefresh: true });
       if (S.sel?.accountId === accountId && !findMsg(S.sel)) { S.sel = null; S.msg = null; render(); }
     }
   } catch (e) {
@@ -7897,7 +7910,7 @@ document.addEventListener("click", async (e) => {
       requestServerSearch();
       return render();
     case "clear-search-chip": {
-      const chips = buildActiveFilterChipsCompat(S.searchFilters, { scope: S.searchScope, includeExcluded: S.searchIncludeExcluded }) || [];
+      const chips = buildActiveFilterChipsCompat(S.searchFilters, searchChipOptions()) || [];
       const chip = chips[Number(btn.dataset.chipIndex)];
       if (!chip?.clearPatch) return;
       const patch = chip.clearPatch;
@@ -7908,7 +7921,7 @@ document.addEventListener("click", async (e) => {
         S.searchFilters[k] = val;
         if (k === "starredOnly") S.searchFilters.flaggedOnly = !!val;
         if (k === "hasAttachment") S.searchFilters.attachmentOnly = !!val;
-        if (k === "days") { S.searchFilters.relativeDays = val; if (!val) S.searchFilters.after = ""; }
+        if (k === "days" || k === "relativeDays") { S.searchFilters.relativeDays = val; if (!val) S.searchFilters.after = ""; }
       }
       reconcileBatchScope();
       renderList();
@@ -8099,7 +8112,11 @@ document.addEventListener("click", async (e) => {
 function onSearchOptionsChange(e) {
   if (e.target.id === "search-scope") S.searchScope = e.target.value;
   else if (e.target.id === "search-include-excluded") S.searchIncludeExcluded = e.target.checked;
-  else if (e.target.dataset?.searchFilter) S.searchFilters[e.target.dataset.searchFilter] = e.target.type === "checkbox" ? e.target.checked : e.target.value;
+  else if (e.target.dataset?.searchFilter) {
+    const key = e.target.dataset.searchFilter;
+    S.searchFilters[key] = e.target.type === "checkbox" ? e.target.checked : e.target.value;
+    if ((key === "after" || key === "before") && S.searchFilters[key]) S.searchFilters.relativeDays = null;
+  }
   else return;
   // Exit immediately; an in-flight search must never leave picks from its old scope active.
   reconcileBatchScope();
@@ -8524,7 +8541,9 @@ function onKey(e) {
         return;
       }
       e.preventDefault();
-      if (overlay) { if (action === "compose") $("#c-body")?.focus(); return; }
+      const modalSheet = overlay && !$("#overlay > .menu");
+      if (modalSheet) { if (action === "compose") $("#c-body")?.focus(); return; }
+      if (overlay) closeOverlay();
       if (action === "settings") return openSettings();
       if (!S.accounts.length) return;
       if (action === "check-mail") return checkMail();

@@ -45,19 +45,23 @@ body:has(> #compose-host.is-docked:not([hidden])) #reader .read-scroll {
 }
 
 .compose-inline-summary {
-  display: flex; align-items: center; gap: 8px; min-width: 0;
+  display: flex; align-items: center; gap: 8px; min-width: 0; flex-shrink: 0;
   padding: 7px 16px; border-bottom: 1px solid var(--line);
   background: var(--panel); color: var(--text-2); font-size: 12px;
 }
-.compose-inline-summary strong {
-  color: var(--text); font-weight: 500;
+.compose-inline-summary strong, .compose-inline-target {
+  flex: 1; min-width: 0; color: var(--text); font-weight: 500;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 
 /* 完整弹窗态隐藏冗余的「展开」按钮（VIS-9） */
 .compose-sheet[data-mode="expanded"] [data-action="compose-expand"] { display: none; }
 
-.compose-sheet[data-mode="inline"] .compose-toolbar:not(.is-compact),
+.compose-sheet[data-mode="inline"]:not(.inline-headers-open) > .field,
+.compose-sheet[data-mode="inline"]:not(.inline-headers-open) > .recipient-chips-box:not(:has(.is-invalid)) { display: none; }
+.compose-sheet[data-mode="inline"] .compose-toolbar { padding: 4px 12px; gap: 2px; }
+.compose-sheet[data-mode="inline"] .compose-toolbar:not(.is-compact) :is([data-fmt="font"], [data-fmt="size"], .select-control, .tool.color, [data-cmd="strike"], [data-cmd="align-left"], [data-cmd="align-center"], [data-cmd="align-right"], [data-cmd="table"]),
+.compose-sheet[data-mode="inline"] .compose-toolbar:not(.is-compact) .tool-sep:first-of-type,
 .compose-sheet[data-mode="inline"] .compose-quote,
 .compose-sheet[data-mode="inline"] .receipt-toggle,
 .compose-sheet[data-mode="inline"] .followup-toggle { display: none; }

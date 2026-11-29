@@ -876,6 +876,7 @@
       invoke: async (cmd, args) => {
         // 测试用：window.__mockFail = { list_folders: "连接失败" } 让某个命令失败
         if (window.__mockFail?.[cmd]) throw window.__mockFail[cmd];
+        if (cmd === "list_saved_folders" && window.__mockFail?.list_folders) throw window.__mockFail.list_folders;
         await new Promise((r) => setTimeout(r, 30));
         if (!handlers[cmd]) throw `mock: 未实现 ${cmd}`;
         return structuredClone(await handlers[cmd](args || {}));

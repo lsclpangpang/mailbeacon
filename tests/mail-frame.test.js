@@ -65,15 +65,20 @@ function mailImage(complete, naturalWidth) {
 }
 
 for (const kind of ['reader', 'quote']) {
-  test(`${kind} upgrades allowed HTTP images on macOS without allowing blocked remote content`, () => {
-    const allowed = mount(kind, () => 300, [], { platform: 'macos', remote: true }).frame.srcdoc;
-    assert.match(allowed, /upgrade-insecure-requests/);
-    assert.match(allowed, /img-src data: cid: https: http:/);
-    const blocked = mount(kind, () => 300, [], { platform: 'macos', remote: false }).frame.srcdoc;
-    assert.doesNotMatch(blocked, /upgrade-insecure-requests|img-src[^;\"]*https:/);
-    const windows = mount(kind, () => 300, [], { platform: 'windows', remote: true }).frame.srcdoc;
-    assert.doesNotMatch(windows, /upgrade-insecure-requests/);
-    assert.match(windows, /img-src data: cid: https: http:/);
+  test(`${kind} enforces zero-script CSP and permits HTTP/HTTPS images only when remote content is allowed`, () => {
+    for (const platform of ['macos', 'windows']) {
+      const allowed = mount(kind, () => 300, [], { platform, remote: true }).frame.srcdoc;
+      for (const directive of ["default-src 'none'", "script-src 'none'", "object-src 'none'", "base-uri 'none'", "form-action 'none'"]) {
+        assert.ok(allowed.includes(directive), `${kind} (${platform}) must enforce ${directive}`);
+      }
+      assert.doesNotMatch(allowed, /upgrade-insecure-requests/, 'must not force HTTPS upgrade on pure-HTTP mail image hosts');
+      assert.match(allowed, /img-src data: cid: https: http:/);
+
+      const blocked = mount(kind, () => 300, [], { platform, remote: false }).frame.srcdoc;
+      assert.ok(blocked.includes("script-src 'none'"));
+      assert.doesNotMatch(blocked, /upgrade-insecure-requests|img-src[^;"]*(?:https:|http:)/);
+      assert.match(blocked, /img-src data: cid:(?:;|")/);
+    }
   });
 
   test(`${kind} scales decoded images without inflating blocked or pending image placeholders`, () => {
@@ -254,15 +259,21 @@ for (const kind of ['reader', 'quote']) {
   });
 }
 
-test('open_inline_image backend writes under temp mailbeacon-images and opens like attachments', () => {
+test('open_inline_image backend materializes into private inline-images cache and registers image commands', () => {
   const lib = fs.readFileSync(require.resolve('../src-tauri/src/lib.rs'), 'utf8');
+  const cleanup = fs.readFileSync(require.resolve('../src-tauri/src/cache_cleanup.rs'), 'utf8');
   const start = lib.indexOf('async fn open_inline_image');
   assert.ok(start >= 0, 'must expose async open_inline_image command');
   const slice = lib.slice(start, start + 3500);
-  assert.match(slice, /temp_dir\(\)/, 'must use std::env::temp_dir');
-  assert.match(slice, /mailbeacon-images/, 'temp files live under …/mailbeacon-images/');
+  assert.doesNotMatch(slice, /temp_dir\(\)/, 'must not write inline images into world-readable public temp_dir()');
+  assert.match(slice, /materialize_private_inline_image/, 'must materialize via private_fs-backed cache_cleanup helper');
   assert.match(slice, /open_with_system/, 'macOS open path must use open_with_system like open_attachment');
+  assert.match(cleanup, /INLINE_IMAGES_DIR:\s*&str\s*=\s*"inline-images"/, 'private inline image cache lives under inline-images/');
+  assert.match(cleanup, /private_fs::create_private_dir/, 'inline-images directory must enforce private permissions');
+  assert.match(cleanup, /private_fs::protect_file/, 'materialized inline image files must enforce private permissions');
   const handlers = lib.match(/generate_handler!\[([\s\S]*?)\]/);
   assert.ok(handlers, 'generate_handler! list missing');
-  assert.match(handlers[1], /\bopen_inline_image\b/, 'open_inline_image must be registered in generate_handler!');
+  for (const cmd of ['open_inline_image', 'fetch_mail_image', 'save_inline_image']) {
+    assert.match(handlers[1], new RegExp(`\\b${cmd}\\b`), `${cmd} must be registered in generate_handler!`);
+  }
 });
