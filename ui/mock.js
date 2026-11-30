@@ -328,7 +328,15 @@
     cancel_buffered_send: ({sendId}) => {const entry=buffers.get(sendId);if(!entry)throw '发送记录不存在';const r=entry.record;if(r.status==='cancelled')return r;if(!['buffered','paused'].includes(r.status))throw '已开始发送，无法撤销';clearTimeout(entry.timer);delete entry.timer;r.status='cancelled';r.version++;sendChanged(r);return r;},
     send_buffered_now: ({sendId,expectedVersion}) => {const entry=buffers.get(sendId);if(!entry)throw '发送记录不存在';if(entry.record.version!==expectedVersion)throw '发送状态已更新';return startMockSubmission(entry);},
     restore_buffered_send: ({sendId,includeAttachments=true}) => {
-      const entry=buffers.get(sendId);if(!entry||!['cancelled','rejected','paused'].includes(entry.record.status))throw '请先撤销发送';
+      let entry=buffers.get(sendId);
+      if(!entry){
+        const record=sendRecords.find(r=>r.id===sendId&&['cancelled','rejected'].includes(r.status));
+        if(record){
+          entry={record,draft:{accountId:record.accountId,to:(record.recipients||[]).join(', '),subject:record.subject||'',body:sendRecordRaw.get(sendId)||'',attachments:[]},followupSeconds:null};
+          buffers.set(sendId,entry);
+        }
+      }
+      if(!entry||!['cancelled','rejected','paused'].includes(entry.record.status))throw '请先撤销发送';
       if(entry.record.status==='paused'){clearTimeout(entry.timer);delete entry.timer;entry.record.status='cancelled';entry.record.version++;sendChanged(entry.record);}
       const accountId=entry.record.accountId,folder='__local_drafts';
       entry.draftRef ||= {accountId,receiveEpoch:accountFor(accountId).receiveEpoch,folder,uid:nextUid++,uidValidity:null,messageId:entry.record.messageId,superseded:[]};

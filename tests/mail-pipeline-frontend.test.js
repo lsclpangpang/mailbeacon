@@ -92,6 +92,8 @@ function createAppHarness(handler = async () => null) {
   const toasts = [];
   const windowListeners = {};
   const overlay = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
+  const composeDock = { innerHTML: '', hidden: true };
+  const listRenders = [];
   const windowObj = {
     MailBeaconSearch: require('../ui/mail-search.js'),
     MailBeaconSelection: require('../ui/mail-selection.js'),
@@ -123,11 +125,16 @@ function createAppHarness(handler = async () => null) {
     window: windowObj,
     document: {
       activeElement: null,
-      querySelector: (sel) => (sel === '#overlay' ? overlay : null),
+      querySelector: (sel) => {
+        if (sel === '#overlay') return overlay;
+        if (sel === '#compose-dock') return composeDock;
+        return null;
+      },
       querySelectorAll: () => [],
       addEventListener: () => {},
     },
     renders,
+    listRenders,
     toasts,
     console,
     setTimeout,
@@ -136,14 +143,16 @@ function createAppHarness(handler = async () => null) {
   });
   const code = fs.readFileSync(require.resolve('../ui/app.js'), 'utf8');
   vm.runInContext(`${code.slice(0, code.indexOf('(async function boot()'))}
-    render = () => renders.push(S.msg ? { subject: S.msg.subject, localOnly: !!S.msg.localOnly } : null);
-    renderList = renderReader = renderSidebar = updateBadge = revealSelectedRow = hideReaderHint = cancelReaderScroll = syncNativeMenu = () => {};
+    render = () => { listRenders.push([...S.moving]); renders.push(S.msg ? { subject: S.msg.subject, localOnly: !!S.msg.localOnly } : null); };
+    renderList = () => { listRenders.push([...S.moving]); };
+    renderReader = renderSidebar = updateBadge = revealSelectedRow = hideReaderHint = cancelReaderScroll = syncNativeMenu = () => {};
     toast = (text, isErr = false) => toasts.push({ text: String(text), isErr });
     globalThis.api = {
       S, openMessage, loadList, loadPreviews, prefetchNext, progressText,
       onMailEvent, onBodyCacheCleared, refreshOperationSources, runMailOperation,
       scheduleSidebarCounts, refreshSidebarCounts, sendCompose, openCompose, onSendRecord,
-      adoptRepairedAccount, dropMsg, getOpenSeq: () => openSeq,
+      adoptRepairedAccount, dropMsg, rowHtml, bufferAction, offerBufferedDraft, renderComposeDock,
+      getOpenSeq: () => openSeq,
     };
   `, context);
 
@@ -157,7 +166,7 @@ function createAppHarness(handler = async () => null) {
     { path: 'Sent', name: '已发送', role: 'sent' },
   ];
   api.S.live.a = { state: 'online', unread: 2, receiveEpoch: 1 };
-  return { ...api, calls, renders, toasts, windowListeners, context };
+  return { ...api, calls, renders, listRenders, toasts, overlay, composeDock, windowListeners, context };
 }
 
 // ---------------------------------------------------------------------------
@@ -440,9 +449,108 @@ test('send-records check action reconciles unknown records via verify_unknown_se
   });
 
   assert.deepEqual(notices, ['verified']);
-  assert.match(noticeSpan.textContent, /已显示 1 条记录/);
+  assert.equal(noticeSpan.textContent, '已在服务器「已发送」中核对确认邮件已送达');
   assert.match(listPane.innerHTML, /已发送/);
   SendRecords.close();
+});
+
+test('in-flight archive triggers optimistic .is-moving renderList, disables row actions, and rolls back cleanly on failure', async () => {
+  const css = fs.readFileSync(require.resolve('../ui/style.css'), 'utf8');
+  assert.match(css, /\.mail-row\.is-moving\s*\{[^}]*opacity:\s*0\.48/, 'style.css must define .mail-row.is-moving visual state');
+  assert.match(css, /\.mail-row\.is-moving\s*\{[^}]*pointer-events:\s*none/, 'style.css must disable pointer-events on .is-moving rows');
+
+  const opGate = deferred();
+  const h = createAppHarness(async (cmd) => {
+    if (cmd === 'execute_mail_operation') return opGate.promise;
+    return null;
+  });
+  const m1 = { accountId: 'a', receiveEpoch: 1, folder: 'INBOX', uidValidity: 7, uid: 55, seen: false, flagged: false, date: 55, subject: 'Triage Me', fromName: 'Bob', fromAddr: 'bob@example.com' };
+  h.S.lists.set('a|INBOX', [m1]);
+  h.S.sel = { accountId: 'a', receiveEpoch: 1, folder: 'INBOX', uidValidity: 7, uid: 55 };
+  h.listRenders.length = 0;
+
+  // Before operation: row has quick actions and no is-moving class
+  const beforeHtml = h.rowHtml({ latest: m1, items: [m1], count: 1, unread: 1, flagged: false, attachment: false, participants: ['Bob'] }, false, false);
+  assert.equal(beforeHtml.includes('is-moving'), false);
+  assert.equal(beforeHtml.includes('data-row-action="archive"'), true);
+
+  // Start archive: renderList() must fire immediately while IPC is still pending
+  const opPromise = h.runMailOperation('archive', [m1]);
+  assert.equal(h.listRenders.length >= 1, true, 'renderList must fire before execute_mail_operation settles');
+  assert.equal(h.listRenders[0].length, 1, 'S.moving populated during optimistic renderList');
+  const duringHtml = h.rowHtml({ latest: m1, items: [m1], count: 1, unread: 1, flagged: false, attachment: false, participants: ['Bob'] }, false, false);
+  assert.equal(duringHtml.includes('is-moving'), true, 'in-flight row renders .is-moving');
+  assert.equal(duringHtml.includes('data-row-action='), false, 'in-flight row suppresses hover quick actions');
+  assert.equal(h.S.lists.get('a|INBOX').length, 1, 'row stays in S.lists until server confirms');
+
+  // Reject operation: .is-moving rolls back cleanly and row + selection remain intact
+  opGate.reject(new Error('IMAP temporary failure'));
+  const ok = await opPromise;
+  assert.equal(ok, false);
+  assert.equal(h.S.moving.size, 0, 'S.moving cleared after failure');
+  assert.equal(h.S.lists.get('a|INBOX').length, 1);
+  assert.equal(h.S.sel?.uid, 55);
+  const afterHtml = h.rowHtml({ latest: m1, items: [m1], count: 1, unread: 1, flagged: false, attachment: false, participants: ['Bob'] }, false, false);
+  assert.equal(afterHtml.includes('is-moving'), false, '.is-moving rolled back after failure');
+});
+
+test('restoring a rejected record from Send Records closes modal to open compose directly, or uses rejected-specific dock copy when compose is active', async () => {
+  const openedDrafts = [];
+  const h = createAppHarness(async (cmd, args) => {
+    if (cmd === 'restore_buffered_send') {
+      return {
+        record: { id: args.sendId, accountId: 'a', subject: '报价方案', status: 'rejected' },
+        draftRef: { accountId: 'a', receiveEpoch: 1, folder: '__local_drafts', uid: 301, uidValidity: null, messageId: '<r301@example.com>', superseded: [] },
+        requestReceipt: true,
+        followupSeconds: 3600,
+        attachments: [],
+      };
+    }
+    if (cmd === 'get_message') {
+      return {
+        subject: '报价方案',
+        from: { name: 'Alice', addr: 'a@example.com' },
+        to: [{ name: '', addr: 'wrong@example.com' }],
+        cc: [],
+        bcc: [],
+        text: '请查收报价',
+        html: null,
+        attachments: [],
+      };
+    }
+    return null;
+  });
+
+  let mockActiveCompose = null;
+  vm.runInContext(`
+    activeCompose = () => globalThis.__mockActiveCompose;
+    openCompose = (draft) => { globalThis.__openedDrafts.push(draft); globalThis.__mockActiveCompose = { dataset: { mode: 'open' }, querySelector: () => null }; };
+  `, Object.assign(h.context, { __mockActiveCompose: null, __openedDrafts: openedDrafts }));
+
+  // Case 1: Active compose is open -> keeps in compose-dock with rejected-specific label & toast (never "已撤销")
+  h.context.__mockActiveCompose = { dataset: { mode: 'open' }, _session: { id: 's1' }, querySelector: () => null };
+  const fakeModal = { tag: 'section' };
+  h.overlay.innerHTML = '<div class="scrim"><section class="sheet send-records-sheet"></section></div>';
+  h.overlay.querySelector = (sel) => (sel === '.send-records-sheet' ? fakeModal : null);
+  h.toasts.length = 0;
+
+  await h.bufferAction('restore', { id: 'rej-1', accountId: 'a', subject: '报价方案', status: 'rejected' });
+  assert.match(h.composeDock.innerHTML, /继续编辑未发出的邮件：报价方案/);
+  assert.equal(h.toasts.some((t) => t.text.includes('已撤销')), false, 'rejected restore must never claim 已撤销');
+  assert.equal(h.toasts.some((t) => t.text.includes('已恢复为本地草稿')), true);
+
+  // Case 2: No active compose -> Send Records modal closes and compose editor opens immediately
+  h.context.__mockActiveCompose = null;
+  h.S.bufferDrafts = [];
+  h.toasts.length = 0;
+  await h.bufferAction('restore', { id: 'rej-2', accountId: 'a', subject: '报价方案', status: 'rejected' });
+  assert.equal(h.overlay.innerHTML, '', 'Send Records modal closed so user is not blocked by scrim');
+  assert.equal(openedDrafts.length, 1, 'compose opened directly with restored draft');
+  assert.equal(openedDrafts[0].subject, '报价方案');
+  assert.equal(openedDrafts[0].requestReceipt, true);
+  assert.equal(openedDrafts[0].followupSeconds, 3600);
+  assert.equal(h.S.bufferDrafts.length, 0, 'adopted draft removed from dock queue');
+  assert.equal(h.toasts.some((t) => t.text.includes('已恢复为本地草稿')), true);
 });
 
 test('mock backend supports prefetch_message_view, notify_network_change, verify_unknown_send, and paused/rejected restore', async () => {

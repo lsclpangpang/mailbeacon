@@ -1161,7 +1161,8 @@ div.compose-body[contenteditable="false"] { opacity: 0.7; }
 }
 .toast button:hover { background: rgba(255, 255, 255, 0.24); }
 
-.mail-row { position: relative; height: 66px; box-sizing: border-box; }
+.mail-row { position: relative; height: 66px; box-sizing: border-box; transition: opacity 120ms ease; }
+.mail-row.is-moving { opacity: 0.48; pointer-events: none; }
 .mail-row .row { width: calc(100% - 12px); }
 .mail-row.selectable .row { padding-left: 36px; }
 .mail-row.selectable .row .unread-dot { left: 25px; width: 6px; height: 6px; top: 18px; }

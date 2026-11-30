@@ -99,8 +99,8 @@
         if (action === 'check') {
           const outcome = await options.onCheck?.(row.accountId, row);
           if (outcome && current(state)) {
-            notice(state, typeof outcome === 'string' ? outcome : '已在已发送中确认送达');
             await load(state);
+            notice(state, typeof outcome === 'string' ? outcome : '已在已发送中确认送达');
           }
         } else if (['cancel','sendNow','restore'].includes(action)) {
           if (!options.onBufferAction) throw new Error('请关闭后重新打开发送记录');
@@ -118,12 +118,12 @@
           notice(state, `原文已保存：${path}`);
         } else if (action === 'copy') {
           const result = await options.invoke('retry_send_copy', { sendId:id });
-          notice(state, statusLabel(result));
           await load(state);
+          notice(state, statusLabel(result));
         } else if (action === 'resend') {
           const result = await options.invoke('resend_record', { sendId:id, confirmed:true });
-          notice(state, statusLabel(result));
           await load(state);
+          notice(state, statusLabel(result));
         }
       } catch (e) { error(state, String(e)); }
       finally { state.busy = false; if (button.isConnected) button.disabled = false; }

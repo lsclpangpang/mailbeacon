@@ -3608,7 +3608,7 @@ async function runMailOperation(action, messages, {value=null,target=null,quiet=
     if (flagOperation) S.flagOperations.set(MS().key(m), { action, value, operationId: request.operationId });
     if (action === "seen") S.seenIntents.set(MS().key(m), request.operationId);
   }
-  if (flagOperation) renderList();
+  renderList();
   renderReader();
   const before = currentList();
   const batchOperation = S.batchMode;
@@ -4702,19 +4702,33 @@ function renderComposeDock() {
   const title = sheet && ($('#c-subject', sheet)?.value || '无主题');
   dock.innerHTML = (active ? `<button data-action="compose-restore">${sheet._replySource ? '回复' : '草稿'}：${esc(sheet._sourceSubject || title)} · ${sheet.dataset.saveState === 'error' ? '保存失败' : '已保存'}</button>` : '')
     + records.map(item => `<button data-recover-compose="${esc(item.sessionId)}">恢复草稿：${esc(item.subject || '无主题')}</button>`).join('')
-    + (S.bufferDrafts || []).map((item, index) => `<button data-buffer-draft="${index}">继续编辑已撤销的邮件：${esc(item.subject || '草稿')}</button>`).join('')
+    + (S.bufferDrafts || []).map((item, index) => `<button data-buffer-draft="${index}">${item.options?.status === 'rejected' ? '继续编辑未发出的邮件' : '继续编辑已撤销的邮件'}：${esc(item.subject || '草稿')}</button>`).join('')
     + (S.composeRecoveryError ? `<span class="hint compose-recovery-error" role="status">${esc(S.composeRecoveryError)}</span><button data-action="compose-recovery-retry">重试恢复列表</button>` : '');
   dock.hidden = !dock.innerHTML;
 }
 
-/** A cancelled send is already a durable local draft. Never replace active B. */
+/** A cancelled/rejected send is already a durable local draft. Never replace active compose. */
 function offerBufferedDraft(ref, subject = '', options = {}) {
-  if (!ref || ref.folder !== '__local_drafts') return;
+  if (!ref || ref.folder !== '__local_drafts') return -1;
   S.bufferDrafts ||= [];
-  if (!S.bufferDrafts.some(item => sameDraft(item.ref, ref))) S.bufferDrafts.push({ ref, subject, options });
+  let idx = S.bufferDrafts.findIndex(item => sameDraft(item.ref, ref));
+  if (idx < 0) {
+    S.bufferDrafts.push({ ref, subject, options });
+    idx = S.bufferDrafts.length - 1;
+  } else {
+    S.bufferDrafts[idx] = { ref, subject: subject || S.bufferDrafts[idx].subject, options: { ...S.bufferDrafts[idx].options, ...options } };
+  }
   draftSaved(ref);
   renderComposeDock();
-  toast('已撤销并存入本地草稿，可从下方继续编辑');
+  if (!options.silentToast) {
+    const isRejected = options.status === 'rejected';
+    if (options.hasActiveCompose) {
+      toast(isRejected ? '已恢复为本地草稿，请先保存或关闭当前写信窗口后从下方继续编辑' : '已撤销并存入本地草稿，请先保存或关闭当前写信窗口后从下方继续编辑');
+    } else {
+      toast(isRejected ? '已恢复为本地草稿，可从下方继续编辑' : '已撤销并存入本地草稿，可从下方继续编辑');
+    }
+  }
+  return idx;
 }
 
 async function continueBufferedDraft(index) {
@@ -9125,15 +9139,36 @@ function renderSendBuffer() {
   clearTimeout(bufferTick);if(active.some(r=>r.status==='buffered'))bufferTick=setTimeout(renderSendBuffer,250);
 }
 async function bufferAction(action,record) {
+  const explicitRestore = action === 'restore';
   if(action==='cancel'){
     const cancelled=await invoke('cancel_buffered_send',{sendId:record.id});onSendRecord(cancelled);
     if(cancelled.status!=='cancelled')return toast('发送已开始，未能撤销。请在发送记录中核对',true);
+    record=cancelled;
     action='restore';
   }
   if(action==='restore'){
     const result=await invoke('restore_buffered_send',{sendId:record.id,includeAttachments:false});
-    try {offerBufferedDraft(result.draftRef,result.record?.subject,{requestReceipt:result.requestReceipt,followupSeconds:result.followupSeconds});}
-    finally {if(result.attachments?.length)await invoke('release_attachments',{tokens:result.attachments.map(a=>a.token)}).catch(()=>{});}
+    const status = (record?.status === 'rejected' || result.record?.status === 'rejected') ? 'rejected' : 'cancelled';
+    const fromRecordsModal = explicitRestore && !!$('#overlay')?.querySelector?.('.send-records-sheet');
+    const hasCompose = !!activeCompose();
+    try {
+      const idx = offerBufferedDraft(result.draftRef, result.record?.subject ?? record?.subject, {
+        requestReceipt: result.requestReceipt,
+        followupSeconds: result.followupSeconds,
+        status,
+        hasActiveCompose: fromRecordsModal && hasCompose,
+        silentToast: fromRecordsModal && !hasCompose,
+      });
+      if (fromRecordsModal && !hasCompose && idx >= 0) {
+        closeOverlay();
+        await continueBufferedDraft(idx);
+        if (activeCompose()) {
+          toast(status === 'rejected' ? '已恢复为本地草稿，请修改后重新发送' : '已恢复草稿，可继续编辑');
+        }
+      }
+    } finally {
+      if(result.attachments?.length)await invoke('release_attachments',{tokens:result.attachments.map(a=>a.token)}).catch(()=>{});
+    }
     return;
   }
   if(action==='sendNow'){const result=await invoke('send_buffered_now',{sendId:record.id,expectedVersion:record.version});onSendRecord(result);}
