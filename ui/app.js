@@ -2528,11 +2528,18 @@ function renderReader() {
       <span class="flag-feedback" role="status">${pendingFlag ? esc(flagProgressLabel(pendingFlag)) : ""}</span>
       <button class="star-btn ${m.flagged ? "on" : ""}" data-action="star" aria-pressed="${!!m.flagged}" ${pendingFlag ? 'disabled aria-busy="true"' : ''} title="${pendingFlag ? flagProgressLabel(pendingFlag) : m.flagged ? "取消星标 (S)" : "加星标 (S)"}">${pendingFlag ? icon("refresh", "flag-saving") : icon("star")}</button></div>
     ${strip}${card}</div>`;
-  const keptBody = bodyView && previousBody && sameMailSource(bodyView.source, previousBody.source)
+  const sameSource = !!(bodyView && previousBody && sameMailSource(bodyView.source, previousBody.source));
+  const keptBody = sameSource
     && bodyView.html === previousBody.html && bodyView.text === previousBody.text
     && bodyView.partial === previousBody.partial
     && bodyView.remoteAllowed === previousBody.remoteAllowed
     && updateReaderAroundBody(r, markup);
+  const prevFrameHeight = !keptBody && sameSource && previousBody?.html && bodyView?.html
+    ? ($("#mail-frame", r)?.style?.height || "")
+    : "";
+  const prevScrollTop = !keptBody && sameSource
+    ? ($(".read-scroll", r)?.scrollTop || 0)
+    : 0;
   r.dataset.sig = sig;
   r._bodyView = bodyView;
   if (!keptBody) {
@@ -2545,8 +2552,17 @@ function renderReader() {
       readerEntry.startedAt ??= Date.now();
       applyReaderEntry(scrollEl, readerEntry.startedAt, 200);
     }
-    if (v?.html) mountFrame(v, m);
-    else { readerImageAbort?.abort(); readerImageAbort = null; }
+    if (v?.html) {
+      if (prevFrameHeight) {
+        const nextFrame = $("#mail-frame", r);
+        if (nextFrame?.style) nextFrame.style.height = prevFrameHeight;
+      }
+      mountFrame(v, m);
+    } else {
+      readerImageAbort?.abort();
+      readerImageAbort = null;
+    }
+    if (prevScrollTop > 0 && scrollEl) scrollEl.scrollTop = prevScrollTop;
   } else {
     $(".read-scroll", r)?.addEventListener?.("scroll", updateReaderFloatNav, { passive: true });
   }
@@ -2578,28 +2594,66 @@ function fitMailFrame(frame, doc) {
   if (frame.style.height !== value) frame.style.height = value;
 }
 
-function sizeMailImages(doc, fit) {
+function sizeMailImages(doc, fit, signal = null) {
   // WebKit can inflate an undecoded image when height:auto overrides its HTML
   // height. Keep that placeholder height until a real image ratio is available.
+  const pending = new Set();
+  let pollTimer = null;
+  const stopPoll = () => {
+    if (pollTimer != null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  };
+  signal?.addEventListener?.("abort", stopPoll, { once: true });
+  const pollPending = () => {
+    pollTimer = null;
+    if (signal?.aborted) return pending.clear();
+    let anyChanged = false;
+    for (const img of [...pending]) {
+      if (img.complete) {
+        pending.delete(img);
+        update(img);
+        anyChanged = true;
+      }
+    }
+    if (anyChanged) fit();
+    if (pending.size && typeof setTimeout === "function") {
+      pollTimer = setTimeout(pollPending, 80);
+      pollTimer?.unref?.();
+    }
+  };
+  const trackPending = (img) => {
+    if (img.complete || signal?.aborted || typeof doc.readyState !== "string" || typeof setTimeout !== "function") return;
+    pending.add(img);
+    if (pollTimer == null) {
+      pollTimer = setTimeout(pollPending, 80);
+      pollTimer?.unref?.();
+    }
+  };
   const update = (img) => img.toggleAttribute("data-mailbeacon-loaded", img.complete && img.naturalWidth > 0);
   const changed = (e) => {
     if (e.target?.tagName !== "IMG") return;
+    if (e.target.complete) pending.delete(e.target);
     update(e.target);
     fit();
   };
   const decoded = (img) => {
     update(img);
+    trackPending(img);
     // Sandboxed WebKit frames do not reliably dispatch image events to outer
     // listeners. The decode promise also covers images loaded after frame.onload.
     if (img.decode) img.decode().then(() => changed({ target: img }), () => changed({ target: img }));
   };
   doc.addEventListener("load", changed, true);
   doc.addEventListener("error", changed, true);
-  new MutationObserver((records) => {
+  const mo = new MutationObserver((records) => {
     for (const img of new Set(records.map((record) => record.target))) {
       if (img.tagName === "IMG") decoded(img);
     }
-  }).observe(doc.documentElement, { subtree: true, attributes: true, attributeFilter: ["src", "srcset", "sizes"] });
+  });
+  mo.observe(doc.documentElement, { subtree: true, attributes: true, attributeFilter: ["src", "srcset", "sizes"] });
+  signal?.addEventListener?.("abort", () => mo.disconnect?.(), { once: true });
   for (const img of doc.querySelectorAll("img")) decoded(img);
 }
 
@@ -2676,7 +2730,100 @@ function normalizeRemoteImageUrl(raw) {
   return "";
 }
 
-async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, forceRetry = false } = {}) {
+const DIRECT_IMAGE_STALL_MS = 8000;
+
+function createFrameAbortController() {
+  if (typeof AbortController === "function") return new AbortController();
+  const listeners = new Set();
+  const signal = {
+    aborted: false,
+    addEventListener(type, fn) { if (type === "abort" && typeof fn === "function") listeners.add(fn); },
+    removeEventListener(type, fn) { if (type === "abort") listeners.delete(fn); },
+  };
+  return {
+    signal,
+    abort() {
+      if (signal.aborted) return;
+      signal.aborted = true;
+      for (const fn of [...listeners]) { listeners.delete(fn); fn(); }
+    },
+  };
+}
+
+function observeMailDocumentResize(doc, fit, signal = null) {
+  if (typeof ResizeObserver !== "function" || !doc?.documentElement) return null;
+  const observer = new ResizeObserver(fit);
+  observer.observe(doc.documentElement);
+  if (doc.body?.nodeType === 1) {
+    observer.observe(doc.body);
+    for (const child of doc.body.children || []) {
+      if (child?.nodeType === 1) observer.observe(child);
+    }
+  }
+  signal?.addEventListener?.("abort", () => observer.disconnect?.(), { once: true });
+  return observer;
+}
+
+/**
+ * Initialize a srcdoc iframe as soon as its new HTML document finishes parsing
+ * (DOMContentLoaded / interactive) instead of waiting for slow external images
+ * or tracking pixels to finish blocking frame.onload.
+ */
+function bindFrameLifecycle(frame, initialDoc, { signal = null, onReady, onLoad = null } = {}) {
+  let mountedDoc = null;
+  let domReadyWatched = null;
+  let pollTimer = null;
+  let polls = 0;
+  const stopPoll = () => {
+    if (pollTimer != null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  };
+  signal?.addEventListener?.("abort", stopPoll, { once: true });
+  const initDoc = (doc) => {
+    if (!doc || signal?.aborted || frame.isConnected === false) return false;
+    if (doc === mountedDoc) return false;
+    mountedDoc = doc;
+    stopPoll();
+    onReady(doc);
+    return true;
+  };
+  const inspectCandidate = () => {
+    pollTimer = null;
+    if (signal?.aborted || frame.isConnected === false || ++polls > 300) return;
+    const doc = frame.contentDocument;
+    if (doc && doc !== initialDoc) {
+      if (doc.readyState === "loading") {
+        // Note: WKWebView suppresses DOMContentLoaded listeners inside script-src 'none'
+        // frames, so attach DOMContentLoaded for standard engines AND keep polling readyState.
+        if (domReadyWatched !== doc) {
+          domReadyWatched = doc;
+          doc.addEventListener?.("DOMContentLoaded", () => initDoc(doc), { once: true });
+        }
+      } else if (doc.documentElement && doc.body) {
+        initDoc(doc);
+        return;
+      }
+    }
+    pollTimer = setTimeout(inspectCandidate, polls <= 4 ? 4 : 16);
+    pollTimer?.unref?.();
+  };
+  frame.onload = () => {
+    stopPoll();
+    if (signal?.aborted || frame.isConnected === false) return;
+    const doc = frame.contentDocument;
+    if (!doc) return;
+    const firstInit = initDoc(doc);
+    onLoad?.(doc, { firstInit });
+  };
+  if (initialDoc && typeof initialDoc.readyState === "string" && typeof setTimeout === "function") {
+    pollTimer = setTimeout(inspectCandidate, 0);
+    pollTimer?.unref?.();
+  }
+}
+
+async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, forceRetry = false, registerFrameLoad = null } = {}) {
   if (!doc?.querySelectorAll) return;
   const imgs = [...(doc.querySelectorAll("img") || [])];
   const useProxy = !!account(accountId)?.proxy?.enabled;
@@ -2714,6 +2861,28 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
   let pendingDirect = 0;
   let failedCount = 0;
   const fetchQueue = [];
+  const directChecks = new Set();
+  let directPollTimer = null;
+  const stopDirectPoll = () => {
+    if (directPollTimer != null) {
+      clearTimeout(directPollTimer);
+      directPollTimer = null;
+    }
+  };
+  signal?.addEventListener?.("abort", stopDirectPoll, { once: true });
+  const sweepDirect = () => {
+    for (const check of [...directChecks]) check();
+  };
+  const ensureDirectPoll = () => {
+    if (!directChecks.size || directPollTimer != null || signal?.aborted || typeof setTimeout !== "function") return;
+    directPollTimer = setTimeout(() => {
+      directPollTimer = null;
+      if (signal?.aborted) return;
+      sweepDirect();
+      if (directChecks.size) ensureDirectPoll();
+    }, 100);
+    directPollTimer?.unref?.();
+  };
   const report = () => {
     if (signal?.aborted) return;
     const totalPending = pendingDirect + fetchRunning + fetchQueue.length;
@@ -2725,11 +2894,11 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
   };
 
   let fetchRunning = 0;
-  const fetchViaBackend = async (img, url) => {
-    if (signal?.aborted) return;
+  const fetchViaBackend = async (img, url, { shouldSkipApply = null } = {}) => {
+    if (signal?.aborted || shouldSkipApply?.()) return;
     try {
       const res = await invoke("fetch_mail_image", { accountId: accountId || null, url });
-      if (signal?.aborted) return;
+      if (signal?.aborted || shouldSkipApply?.()) return;
       if (res?.dataUrl) {
         img.src = res.dataUrl;
         if (img.dataset) { img.dataset.mpHydrated = "1"; delete img.dataset.mpFailed; }
@@ -2738,11 +2907,13 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
         if (img.dataset) img.dataset.mpFailed = "1";
       }
     } catch {
-      if (signal?.aborted) return;
+      if (signal?.aborted || shouldSkipApply?.()) return;
       failedCount++;
       if (img.dataset) img.dataset.mpFailed = "1";
     }
   };
+
+  registerFrameLoad?.(sweepDirect);
 
   for (const { img, url } of remoteEntries) {
     if (useProxy || /^http:\/\//i.test(url) || forceRetry) {
@@ -2750,29 +2921,67 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
     } else if (img.complete) {
       if (!(img.naturalWidth > 0)) fetchQueue.push({ img, url });
     } else if (typeof img.addEventListener === "function") {
+      let settled = false;
+      let stallTimer = null;
       pendingDirect++;
-      const onLoad = () => {
+      const finishDirect = () => {
+        if (settled) return false;
+        settled = true;
+        if (stallTimer != null) { clearTimeout(stallTimer); stallTimer = null; }
+        directChecks.delete(checkComplete);
         cleanup();
         pendingDirect = Math.max(0, pendingDirect - 1);
-        report();
+        return true;
       };
-      const onError = () => {
-        cleanup();
-        pendingDirect = Math.max(0, pendingDirect - 1);
+      const fallbackToBackend = () => {
+        if (!finishDirect()) return;
         if (signal?.aborted) return;
         fetchRunning++;
         report();
-        fetchViaBackend(img, url).finally(() => {
+        let directLoadedWhileFetching = false;
+        const onLateLoad = () => {
+          if (img.naturalWidth > 0) directLoadedWhileFetching = true;
+        };
+        img.addEventListener?.("load", onLateLoad, { once: true });
+        fetchViaBackend(img, url, {
+          shouldSkipApply: () => directLoadedWhileFetching || (img.complete && img.naturalWidth > 0),
+        }).finally(() => {
+          img.removeEventListener?.("load", onLateLoad);
           fetchRunning = Math.max(0, fetchRunning - 1);
           report();
         });
+      };
+      const onLoad = () => {
+        if (!finishDirect()) return;
+        report();
+      };
+      const onError = () => fallbackToBackend();
+      const checkComplete = () => {
+        if (!img.complete) return;
+        if (img.naturalWidth > 0) onLoad();
+        else onError();
       };
       const cleanup = () => {
         img.removeEventListener?.("load", onLoad);
         img.removeEventListener?.("error", onError);
       };
+      directChecks.add(checkComplete);
+      ensureDirectPoll();
+      if (typeof setTimeout === "function") {
+        stallTimer = setTimeout(fallbackToBackend, DIRECT_IMAGE_STALL_MS);
+        stallTimer?.unref?.();
+        signal?.addEventListener?.("abort", () => {
+          if (stallTimer != null) { clearTimeout(stallTimer); stallTimer = null; }
+        }, { once: true });
+      }
       img.addEventListener("load", onLoad, { once: true });
       img.addEventListener("error", onError, { once: true });
+      if (typeof img.decode === "function") {
+        img.decode().then(
+          () => { if (img.complete && img.naturalWidth > 0) onLoad(); },
+          () => { if (img.complete && !(img.naturalWidth > 0)) onError(); }
+        );
+      }
     }
   }
 
@@ -2843,7 +3052,7 @@ function mountFrame(v, m) {
   const frame = $("#mail-frame");
   if (!frame) return;
   readerImageAbort?.abort();
-  readerImageAbort = typeof AbortController === "function" ? new AbortController() : { signal: { aborted: false }, abort() { this.signal.aborted = true; } };
+  readerImageAbort = createFrameAbortController();
   const activeAbort = readerImageAbort;
   const imgKey = key(key(m.accountId, m.folder), m.uid);
   const remote = canShowRemoteImages(m, v);
@@ -2852,58 +3061,70 @@ function mountFrame(v, m) {
   const partialCidCss = v.partial
     ? `img[src^="cid:" i]{box-sizing:border-box;display:inline-block;min-width:120px;min-height:42px;max-height:96px;padding:10px 14px;border-radius:8px;border:1px dashed #cbd5e1;background:#f4f5f8;color:#64748b;font-size:12px;opacity:.82${v.downloadDeferred ? ";cursor:pointer" : ""}}`
     : "";
+  const initialDoc = frame.contentDocument;
+  let notifyFrameLoaded = null;
+  bindFrameLifecycle(frame, initialDoc, {
+    signal: activeAbort.signal,
+    onReady: (doc) => {
+      window.MailBeaconSearch?.highlight?.(doc.body, searchActive() ? S.query : "");
+      const fit = () => fitMailFrame(frame, doc);
+      sizeMailImages(doc, fit, activeAbort.signal);
+      if (v.partial) {
+        for (const cidImg of doc.querySelectorAll?.('img[src^="cid:" i]') || []) {
+          const tip = v.downloadDeferred ? "内联图片待加载（点击下载完整邮件）" : "内联图片正在加载…";
+          cidImg.alt ||= tip;
+          cidImg.title = tip;
+        }
+      }
+      fit();
+      observeMailDocumentResize(doc, fit, activeAbort.signal);
+      for (const a of doc.querySelectorAll("a[href], area[href]")) a.target = "_blank";
+      attachFrameLinkAndImageHandlers(frame, doc, m.accountId, { isReader: true, v });
+      bindLinkPreviewEvents(doc);
+      doc.addEventListener("keydown", (e) => onKey(e));
+      watchReaderScrollInput(doc);
+      if (remote) {
+        hydrateRemoteImages(doc, m.accountId, activeAbort.signal, {
+          registerFrameLoad: (fn) => { notifyFrameLoaded = fn; },
+          onStatus: (st) => {
+            if (activeAbort.signal.aborted) return;
+            clearTimeout(readerImageHideTimer);
+            if (st.state === "loaded") {
+              const wasLoading = S.remoteImageStates.get(imgKey)?.state === "loading";
+              if (wasLoading) {
+                readerImageHideTimer = setTimeout(() => {
+                  if (activeAbort.signal.aborted) return;
+                  S.remoteImageStates.delete(imgKey);
+                  syncRemoteImageBarDom(imgKey);
+                }, 600);
+                readerImageHideTimer?.unref?.();
+              } else {
+                S.remoteImageStates.delete(imgKey);
+                syncRemoteImageBarDom(imgKey);
+              }
+            } else {
+              S.remoteImageStates.set(imgKey, st);
+              syncRemoteImageBarDom(imgKey);
+            }
+            fit();
+          },
+        });
+      }
+    },
+    onLoad: (doc, { firstInit }) => {
+      notifyFrameLoaded?.();
+      if (!firstInit) {
+        window.MailBeaconSearch?.highlight?.(doc.body, searchActive() ? S.query : "");
+        fitMailFrame(frame, doc);
+      }
+    },
+  });
   // 保留邮件自己的表格宽度；break-word 不会像 anywhere 一样压缩列的最小内容宽度。
   frame.srcdoc = `<!doctype html><html><head><meta charset="utf-8">
     <meta http-equiv="Content-Security-Policy" content="${csp}">
     <base target="_blank">
-    <style>html,body{margin:0;background:#fafafc;color:#1d1d1f}body{padding:22px 26px;font:14px/1.65 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Hiragino Sans GB","Segoe UI","Microsoft YaHei",sans-serif;overflow-wrap:break-word}
+    <style>html,body{margin:0;background:#fafafc;color:#1d1d1f}body{box-sizing:border-box;padding:22px 26px;font:14px/1.65 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Hiragino Sans GB","Segoe UI","Microsoft YaHei",sans-serif;overflow-wrap:break-word}
     img{max-width:100%}img:where([data-mailbeacon-loaded]){height:auto}img:not(a img){cursor:zoom-in}pre{white-space:pre-wrap}a{color:#2563eb}${window.MailBeaconSearch?.highlightCss || ""}${partialCidCss}</style></head><body>${v.html}</body></html>`;
-  frame.onload = () => {
-    const doc = frame.contentDocument;
-    if (!doc) return;
-    window.MailBeaconSearch?.highlight?.(doc.body, searchActive() ? S.query : "");
-    const fit = () => fitMailFrame(frame, doc);
-    sizeMailImages(doc, fit);
-    if (v.partial) {
-      for (const cidImg of doc.querySelectorAll?.('img[src^="cid:" i]') || []) {
-        const tip = v.downloadDeferred ? "内联图片待加载（点击下载完整邮件）" : "内联图片正在加载…";
-        cidImg.alt ||= tip;
-        cidImg.title = tip;
-      }
-    }
-    fit();
-    new ResizeObserver(fit).observe(doc.documentElement);
-    for (const a of doc.querySelectorAll("a[href], area[href]")) a.target = "_blank";
-    attachFrameLinkAndImageHandlers(frame, doc, m.accountId, { isReader: true, v });
-    bindLinkPreviewEvents(doc);
-    doc.addEventListener("keydown", (e) => onKey(e));
-    watchReaderScrollInput(doc);
-    if (remote) {
-      hydrateRemoteImages(doc, m.accountId, activeAbort.signal, {
-        onStatus: (st) => {
-          if (activeAbort.signal.aborted) return;
-          clearTimeout(readerImageHideTimer);
-          if (st.state === "loaded") {
-            const wasLoading = S.remoteImageStates.get(imgKey)?.state === "loading";
-            if (wasLoading) {
-              readerImageHideTimer = setTimeout(() => {
-                if (activeAbort.signal.aborted) return;
-                S.remoteImageStates.delete(imgKey);
-                syncRemoteImageBarDom(imgKey);
-              }, 600);
-            } else {
-              S.remoteImageStates.delete(imgKey);
-              syncRemoteImageBarDom(imgKey);
-            }
-          } else {
-            S.remoteImageStates.set(imgKey, st);
-            syncRemoteImageBarDom(imgKey);
-          }
-          fit();
-        },
-      });
-    }
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -5710,25 +5931,33 @@ function mountComposeQuote(sheet) {
   if (!frame) return;
   sheet._quoteObserver?.disconnect();
   sheet._quoteImageAbort?.abort?.();
-  sheet._quoteImageAbort = typeof AbortController === "function" ? new AbortController() : { signal: { aborted: false }, abort() { this.signal.aborted = true; } };
+  sheet._quoteImageAbort = createFrameAbortController();
   const quoteAbort = sheet._quoteImageAbort;
   const quoteAccountId = sheet._quoteSource?.accountId || $("#c-from", sheet)?.value || sheet.dataset?.from || null;
-  frame.onload = () => {
-    if (!frame.isConnected) return;
-    const doc = frame.contentDocument;
-    if (!doc) return;
-    const fit = () => fitMailFrame(frame, doc);
-    sizeMailImages(doc, fit);
-    fit();
-    sheet._quoteObserver = new ResizeObserver(fit);
-    sheet._quoteObserver.observe(doc.documentElement);
-    attachFrameLinkAndImageHandlers(frame, doc, quoteAccountId, { isReader: false });
-    bindLinkPreviewEvents(doc);
-    doc.addEventListener("keydown", onKey);
-    if (sheet._quoteRemoteImages) {
-      hydrateRemoteImages(doc, quoteAccountId, quoteAbort.signal, { onStatus: () => fit() });
-    }
-  };
+  const initialDoc = frame.contentDocument;
+  let notifyFrameLoaded = null;
+  bindFrameLifecycle(frame, initialDoc, {
+    signal: quoteAbort.signal,
+    onReady: (doc) => {
+      const fit = () => fitMailFrame(frame, doc);
+      sizeMailImages(doc, fit, quoteAbort.signal);
+      fit();
+      sheet._quoteObserver = observeMailDocumentResize(doc, fit, quoteAbort.signal);
+      attachFrameLinkAndImageHandlers(frame, doc, quoteAccountId, { isReader: false });
+      bindLinkPreviewEvents(doc);
+      doc.addEventListener("keydown", onKey);
+      if (sheet._quoteRemoteImages) {
+        hydrateRemoteImages(doc, quoteAccountId, quoteAbort.signal, {
+          registerFrameLoad: (fn) => { notifyFrameLoaded = fn; },
+          onStatus: () => fit(),
+        });
+      }
+    },
+    onLoad: (doc, { firstInit }) => {
+      notifyFrameLoaded?.();
+      if (!firstInit) fitMailFrame(frame, doc);
+    },
+  });
   let docHtml = window.MailPulseQuote.previewDocument(sheet._quotePreview, {
     allowRemoteImages: sheet._quoteRemoteImages,
     upgradeInsecureRequests: false,

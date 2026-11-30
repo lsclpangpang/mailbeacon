@@ -709,12 +709,16 @@ test('allowing remote images refreshes the cached iframe security policy for the
       const opened = mail.openMessage(selection());
       await settle();
       const original = mail.$('#mail-frame');
+      original.style.height = '1640px';
+      mail.$('#reader .read-scroll').scrollTop = 320;
       assert.match(original.srcdoc, /img-src data: cid:/);
       assert.doesNotMatch(original.srcdoc, /img-src [^";]*https:/);
       try {
         await mail.$(`#reader [data-action="${action}"]`).click();
         const allowed = mail.$('#mail-frame');
         assert.match(allowed.srcdoc, /img-src data: cid: https: http:/, 'the image permission must update the actual iframe policy');
+        assert.equal(allowed.style.height, '1640px', 'rebuilding the iframe to allow remote images must preserve its expanded height instead of collapsing to 200px');
+        assert.equal(mail.$('#reader .read-scroll').scrollTop, 320, 'allowing remote images must preserve the current reading scroll position');
         assert.equal(mail.$('#reader [data-action="show-images"]'), null);
         assert.equal(mail.$('#reader [data-action="always-images"]'), null);
         const permission = action === 'always-images' ? 'from:sender@example.test' : 'a|INBOX|3';

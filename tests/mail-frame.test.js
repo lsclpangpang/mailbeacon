@@ -277,3 +277,110 @@ test('open_inline_image backend materializes into private inline-images cache an
     assert.match(handlers[1], new RegExp(`\\b${cmd}\\b`), `${cmd} must be registered in generate_handler!`);
   }
 });
+
+for (const kind of ['reader', 'quote']) {
+  test(`${kind} expands iframe height on DOMContentLoaded without waiting for slow remote images to finish frame.onload`, async () => {
+    const timers = new Map();
+    let nextTimerId = 0;
+    const observers = [];
+    const observedTargets = [];
+    const calls = [];
+    const domReadyListeners = [];
+    const initialBlankDoc = { readyState: 'complete', documentElement: { scrollHeight: 200 }, body: {} };
+    let scrollH = 1680;
+    const wrapperChild = { nodeType: 1 };
+    const pendingImg = {
+      tagName: 'IMG',
+      complete: false,
+      naturalWidth: 0,
+      dataset: {},
+      getAttribute: (name) => (name === 'src' ? 'http://cdn.example.test/promo.png' : ''),
+      src: 'http://cdn.example.test/promo.png',
+      toggleAttribute() {},
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const srcdocDoc = {
+      readyState: 'loading',
+      body: { nodeType: 1, children: [wrapperChild] },
+      documentElement: { get scrollHeight() { return scrollH; } },
+      addEventListener(name, handler) {
+        if (name === 'DOMContentLoaded') domReadyListeners.push(handler);
+      },
+      querySelectorAll: (selector) => (selector === 'img' ? [pendingImg] : []),
+    };
+    const frame = {
+      style: { height: '200px' },
+      isConnected: true,
+      contentDocument: initialBlankDoc,
+    };
+    const sheet = {
+      querySelector: () => frame,
+      _quotePreview: { html: '<p>Quote</p><img src="http://cdn.example.test/promo.png">' },
+      _quoteRemoteImages: true,
+    };
+    const source = fs.readFileSync(require.resolve('../ui/app.js'), 'utf8');
+    const context = vm.createContext({
+      window: {
+        MailBeaconSearch: require('../ui/mail-search.js'),
+        MailBeaconSelection: require('../ui/mail-selection.js'),
+        MailBeaconOperations: require('../ui/mail-operations.js'),
+        MailBeaconViews: require('../ui/views.js'),
+        MailBeaconPrefs: require('../ui/prefs.js'),
+        MailBeaconBodyCache: require('../ui/body-cache.js'),
+        MailBeaconRules: require('../ui/rules.js'),
+        MailBeaconThreads: require('../ui/threads.js'),
+        MailBeaconExtras: require('../ui/compose-extras.js'),
+        __TAURI__: {
+          core: {
+            invoke: async (cmd, input) => {
+              calls.push({ cmd, input });
+              if (cmd === 'fetch_mail_image') return { dataUrl: 'data:image/png;base64,iVBORw0KGgo=', mime: 'image/png' };
+            },
+          },
+          event: { listen: async () => {} },
+        },
+        MailPulseQuote: require('../ui/compose-quote.js'),
+      },
+      document: { querySelector: () => frame, addEventListener() {} },
+      ResizeObserver: class {
+        constructor(cb) { this.cb = cb; observers.push(this); }
+        observe(target) { observedTargets.push(target); }
+        disconnect() {}
+      },
+      MutationObserver: class { observe() {} },
+      setTimeout: (fn) => { const id = ++nextTimerId; timers.set(id, fn); return id; },
+      clearTimeout: (id) => { timers.delete(id); },
+      console,
+    });
+    context.window.MailBeaconPlatform = require('../ui/platform.js').forPlatform('macos');
+    vm.runInContext(source.slice(0, source.indexOf('(async function boot()')) + '\nglobalThis.api = { S, mountFrame, mountComposeQuote };', context);
+    vm.runInContext('S.showImages.add("from:david@cloudcone.test")', context);
+
+    if (kind === 'quote') context.api.mountComposeQuote(sheet);
+    else context.api.mountFrame({ html: '<p>Sale</p><img src="http://cdn.example.test/promo.png">', from: { addr: 'david@cloudcone.test' } }, { accountId: 'a', folder: 'INBOX', uid: 9 });
+
+    // Simulate srcdoc navigation committing to the new document while images are still pending (frame.onload has NOT fired).
+    frame.contentDocument = srcdocDoc;
+    for (const [, fn] of [...timers]) fn();
+    assert.equal(domReadyListeners.length, 1, 'attaches DOMContentLoaded while srcdoc is parsing');
+    assert.equal(frame.style.height, '200px', 'still waiting for HTML parse before DOMContentLoaded');
+
+    srcdocDoc.readyState = 'interactive';
+    domReadyListeners[0]();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    assert.equal(frame.style.height, '1680px', 'expands to full mail height immediately at DOMContentLoaded before frame.onload');
+    assert.equal(observers.length, 1, 'attaches ResizeObserver at DOMContentLoaded');
+    assert.ok(observedTargets.includes(srcdocDoc.documentElement) && observedTargets.includes(wrapperChild), 'observes inner wrapper elements even if html/body use height:100%');
+    assert.equal(calls.filter((c) => c.cmd === 'fetch_mail_image').length, 1, 'starts remote image hydration without waiting for stalled subresources to finish frame.onload');
+
+    // When frame.onload eventually fires much later, it refreshes layout without duplicating observers or image fetches.
+    scrollH = 2240;
+    frame.onload();
+    assert.equal(frame.style.height, '2240px');
+    assert.equal(observers.length, 1, 'frame.onload must not duplicate ResizeObserver');
+    assert.equal(calls.filter((c) => c.cmd === 'fetch_mail_image').length, 1, 'frame.onload must not re-run hydrateRemoteImages');
+  });
+}
