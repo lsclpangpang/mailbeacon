@@ -965,6 +965,10 @@ fn walk_reader(node: &NodeRef, depth: usize, has_remote: &mut bool) {
             }
             continue;
         }
+        if tag == "img" && is_remote_tracking_pixel(&child) {
+            child.remove_from_parent();
+            continue;
+        }
         walk_reader(&child, depth + 1, has_remote);
         if READER_KEEP.contains(&tag.as_str()) {
             clean_reader_attrs(&child, &tag, has_remote);
@@ -1119,6 +1123,241 @@ fn is_remote_http_candidate(url: &str) -> bool {
         || (trimmed.starts_with("//") && !trimmed.starts_with("///") && trimmed.len() > 2)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PixelBound {
+    Zero,
+    One,
+    Larger,
+}
+
+fn parse_html_dim(raw: &str) -> Option<PixelBound> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "auto" {
+        return None;
+    }
+    if let Some(pct) = s.strip_suffix('%') {
+        let val: f64 = pct.trim().parse().ok()?;
+        return if val <= 0.0 {
+            Some(PixelBound::Zero)
+        } else {
+            Some(PixelBound::Larger)
+        };
+    }
+    let num_part = s.strip_suffix("px").unwrap_or(&s).trim();
+    let val: f64 = num_part.parse().ok()?;
+    if val <= 0.0 {
+        Some(PixelBound::Zero)
+    } else if val <= 1.0 {
+        Some(PixelBound::One)
+    } else {
+        Some(PixelBound::Larger)
+    }
+}
+
+fn parse_css_dim(raw: &str) -> Option<PixelBound> {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if let Some(stripped) = s.strip_suffix("!important") {
+        s = stripped.trim().to_string();
+    }
+    if s.is_empty()
+        || matches!(
+            s.as_str(),
+            "auto" | "none" | "initial" | "inherit" | "unset"
+        )
+    {
+        return None;
+    }
+    for unit in [
+        "px", "pt", "pc", "cm", "mm", "in", "em", "rem", "vw", "vh", "%",
+    ] {
+        if let Some(num) = s.strip_suffix(unit) {
+            let val: f64 = num.trim().parse().ok()?;
+            if val <= 0.0 {
+                return Some(PixelBound::Zero);
+            }
+            if unit == "px" && val <= 1.0 {
+                return Some(PixelBound::One);
+            }
+            return Some(PixelBound::Larger);
+        }
+    }
+    let val: f64 = s.parse().ok()?;
+    if val <= 0.0 {
+        Some(PixelBound::Zero)
+    } else if val <= 1.0 {
+        Some(PixelBound::One)
+    } else {
+        Some(PixelBound::Larger)
+    }
+}
+
+fn is_known_open_tracker_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let with_scheme = if trimmed.starts_with("//") && !trimmed.starts_with("///") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    let Ok(parsed) = reqwest::Url::parse(&with_scheme) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = parsed.path().to_ascii_lowercase();
+    if host.ends_with(".emltrk.com")
+        || host.ends_with(".eoapxl.com")
+        || host.ends_with(".awstrack.me")
+        || host == "ac.mmstat.com"
+        || host.ends_with(".mmstat.com")
+        || host.contains(".open.kit-mail")
+    {
+        return true;
+    }
+    if (host.ends_with(".suredeliverses.com") || host.ends_with(".qcloudmail.com"))
+        && path.contains("/api/webhook")
+    {
+        return true;
+    }
+    path.contains("/wf/open")
+        || path.contains("/track/open")
+        || path.contains("/notifications/beacon/")
+        || path.contains("/email_open_log_pic")
+        || path.contains("/registeremailopened")
+        || path.contains("/trace/v1/report")
+}
+
+/// 识别外链已读回执追踪像素（1x1 / 0x0 隐形探针、无选择器的隐藏外链图或已知打开统计端点），
+/// 在阅读器渲染前直接剥离，既避免请求泄露已读状态，也避免非图片回包触发「图片加载失败」。
+fn is_remote_tracking_pixel(node: &NodeRef) -> bool {
+    let mut primary_remote_url: Option<String> = None;
+    let mut has_remote_candidate = false;
+    let mut has_data_tracking = false;
+    for attr in node.attrs() {
+        let name = attr.name.local.to_string().to_ascii_lowercase();
+        let val = attr.value.to_string();
+        if name == "data-tracking" {
+            has_data_tracking = true;
+        }
+        match name.as_str() {
+            "src" | "data-src" | "data-original" | "data-mp-remote-src" => {
+                if is_remote_http_candidate(&val) {
+                    has_remote_candidate = true;
+                    if primary_remote_url.is_none() {
+                        primary_remote_url = Some(val);
+                    }
+                }
+            }
+            "srcset" => {
+                for part in val.split(',') {
+                    if let Some(u) = part.split_whitespace().next() {
+                        if is_remote_http_candidate(u) {
+                            has_remote_candidate = true;
+                            if primary_remote_url.is_none() {
+                                primary_remote_url = Some(u.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !has_remote_candidate {
+        return false;
+    }
+    if has_data_tracking {
+        return true;
+    }
+    if primary_remote_url
+        .as_deref()
+        .is_some_and(is_known_open_tracker_url)
+    {
+        return true;
+    }
+
+    let mut eff_w = node.attr("width").and_then(|v| parse_html_dim(&v));
+    let mut eff_h = node.attr("height").and_then(|v| parse_html_dim(&v));
+    let mut css_hidden = false;
+
+    if let Some(style) = node.attr("style") {
+        let stripped = strip_css_comments(&style);
+        for decl in stripped.split(';') {
+            let Some((prop, raw_val)) = decl.split_once(':') else {
+                continue;
+            };
+            let p = prop.trim().to_ascii_lowercase();
+            let mut v = raw_val.trim().to_ascii_lowercase();
+            if let Some(no_imp) = v.strip_suffix("!important") {
+                v = no_imp.trim().to_string();
+            }
+            match p.as_str() {
+                "width" => {
+                    if let Some(d) = parse_css_dim(raw_val) {
+                        eff_w = Some(d);
+                    }
+                }
+                "height" => {
+                    if let Some(d) = parse_css_dim(raw_val) {
+                        eff_h = Some(d);
+                    }
+                }
+                "max-width" => {
+                    if let Some(d @ (PixelBound::Zero | PixelBound::One)) = parse_css_dim(raw_val) {
+                        if !matches!(eff_w, Some(PixelBound::Zero)) {
+                            eff_w = Some(d);
+                        }
+                    }
+                }
+                "max-height" => {
+                    if let Some(d @ (PixelBound::Zero | PixelBound::One)) = parse_css_dim(raw_val) {
+                        if !matches!(eff_h, Some(PixelBound::Zero)) {
+                            eff_h = Some(d);
+                        }
+                    }
+                }
+                "min-width" => {
+                    if matches!(parse_css_dim(raw_val), Some(PixelBound::Larger)) {
+                        eff_w = Some(PixelBound::Larger);
+                    }
+                }
+                "min-height" => {
+                    if matches!(parse_css_dim(raw_val), Some(PixelBound::Larger)) {
+                        eff_h = Some(PixelBound::Larger);
+                    }
+                }
+                "display" if v == "none" => css_hidden = true,
+                "visibility" if v == "hidden" => css_hidden = true,
+                "opacity" => {
+                    if v.parse::<f64>().is_ok_and(|op| op <= 0.0) {
+                        css_hidden = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if matches!(eff_w, Some(PixelBound::Zero | PixelBound::One))
+        && matches!(eff_h, Some(PixelBound::Zero | PixelBound::One))
+    {
+        return true;
+    }
+
+    let zero_axis =
+        matches!(eff_w, Some(PixelBound::Zero)) || matches!(eff_h, Some(PixelBound::Zero));
+    if css_hidden || zero_axis {
+        let has_explicit_large_dim =
+            matches!(eff_w, Some(PixelBound::Larger)) || matches!(eff_h, Some(PixelBound::Larger));
+        let has_selector_hook = node.attr("class").is_some_and(|c| !c.trim().is_empty())
+            || node.attr("id").is_some_and(|i| !i.trim().is_empty());
+        let has_alt_text = node.attr("alt").is_some_and(|a| !a.trim().is_empty());
+        if !has_explicit_large_dim && !has_selector_hook && !has_alt_text {
+            return true;
+        }
+    }
+
+    false
+}
+
 fn css_contains_remote_url(css: &str) -> bool {
     let stripped = strip_css_comments(css);
     scan_css_urls(&stripped)
@@ -1126,7 +1365,7 @@ fn css_contains_remote_url(css: &str) -> bool {
         .any(|(_, inner)| is_remote_http_candidate(&inner))
 }
 
-/// 精确检测邮件 HTML 是否包含远程图片、懒加载图或 CSS 远程背景图（排除 `<a href>` 普通超链接）。
+/// 精确检测邮件 HTML 是否包含远程图片、懒加载图或 CSS 远程背景图（排除 `<a href>` 普通超链接与隐形追踪像素）。
 #[cfg(test)]
 pub fn detect_has_remote_resources(html: &str) -> bool {
     let doc = Document::from(html);
@@ -1137,6 +1376,9 @@ pub fn detect_has_remote_resources(html: &str) -> bool {
                 .node_name()
                 .map(|n| n.to_ascii_lowercase())
                 .unwrap_or_default();
+            if tag == "img" && is_remote_tracking_pixel(&node) {
+                continue;
+            }
             if tag == "style" && css_contains_remote_url(&node.text()) {
                 return true;
             }
@@ -2153,5 +2395,55 @@ mod tests {
                 "remote flag mismatch on {sample}"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_reader_html_strips_open_tracking_pixels_without_flagging_remote_or_losing_real_images()
+     {
+        // Mail containing only inline/text content + spy pixels must strip every spy pixel and report has_remote = false.
+        let spy_only = r#"<body>
+            <p>Dear Trader, Important Notice</p>
+            <img src="cid:logo@bybit" width="1" height="1">
+            <img src="https://1308011998-sg.callback.suredeliverses.com/api/webhook?upn=16XDTs" alt="" height="1" width="1" border="0" style="height:1px !important;width:1px !important;">
+            <img src="https://click.discord.com/wf/open?upn=abc" width="1" height="1" alt="">
+            <img src="https://0128b587.open.kit-mail3.com/68ukelw0k8i8" alt="" style="display:block;height:auto;max-width:100%">
+            <img src="https://email-marriott.com/O/v7000" style="display:none; max-height: 0px; overflow: hidden">
+            <img src="https://marketing.example/i/abc" width="0" height="0" alt="" data-tracking>
+        </body>"#;
+        let (clean_only, has_remote_only) = sanitize_and_detect_remote_reader_html(spy_only);
+        assert!(
+            !has_remote_only,
+            "spy pixels alone must not mark mail as having remote images: {clean_only}"
+        );
+        assert!(
+            !clean_only.contains("suredeliverses.com")
+                && !clean_only.contains("wf/open")
+                && !clean_only.contains("kit-mail3.com")
+                && !clean_only.contains("email-marriott.com")
+                && !clean_only.contains("marketing.example"),
+            "all remote open-tracking pixels must be stripped before rendering: {clean_only}"
+        );
+        assert!(
+            clean_only.contains("cid:logo@bybit"),
+            "local cid: images must never be stripped: {clean_only}"
+        );
+
+        // Mixed mail must preserve real icons, dark-mode logos, and >1px layout spacers while stripping spy pixels.
+        let mixed = r#"<body>
+            <img src="https://s3.ap-southeast-1.amazonaws.com/pigeon/bybit-logo.png" width="105">
+            <img src="https://s3.ap-southeast-1.amazonaws.com/pigeon/social-x.png" width="18">
+            <img src="https://assets.claude.ai/dark-logo.png" alt="Anthropic" class="dark-logo" width="201" style="display: none; width: 201px;">
+            <img src="https://email.images.apple.com/spacer.gif" class="gap-45" width="1" height="45">
+            <img src="https://cdn.shopify.com/spacer.png" class="spacer" height="1" style="min-width: 600px; height: 0;">
+            <img src="https://1308011998-sg.callback.suredeliverses.com/api/webhook?upn=16XDTs" alt="" height="1" width="1" style="height:1px !important;width:1px !important;">
+        </body>"#;
+        let (clean_mixed, has_remote_mixed) = sanitize_and_detect_remote_reader_html(mixed);
+        assert!(has_remote_mixed);
+        assert!(clean_mixed.contains("bybit-logo.png"));
+        assert!(clean_mixed.contains("social-x.png"));
+        assert!(clean_mixed.contains("dark-logo.png"));
+        assert!(clean_mixed.contains("email.images.apple.com/spacer.gif"));
+        assert!(clean_mixed.contains("cdn.shopify.com/spacer.png"));
+        assert!(!clean_mixed.contains("suredeliverses.com"));
     }
 }

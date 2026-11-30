@@ -2685,6 +2685,7 @@ function suggestedImageName(src, fallback = "image.png") {
 function collectFrameImages(doc) {
   const out = [];
   for (const img of doc?.querySelectorAll?.("img") || []) {
+    if (isRemoteTrackingPixelImg(img)) continue;
     const src = String(img.currentSrc || img.src || "").trim();
     if (!src || /^cid:/i.test(src)) continue;
     out.push({ el: img, src, alt: img.alt || "", name: img.alt || suggestedImageName(src) });
@@ -2728,6 +2729,135 @@ function normalizeRemoteImageUrl(raw) {
   if (s.startsWith("//") && s.length > 4) return `https:${s}`;
   if (/^https?:\/\//i.test(s)) return s;
   return "";
+}
+
+function parseHtmlPixelBound(raw) {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (!s || s === "auto") return null;
+  if (s.endsWith("%")) {
+    const n = Number(s.slice(0, -1).trim());
+    return Number.isFinite(n) ? (n <= 0 ? 0 : 2) : null;
+  }
+  const n = Number(s.endsWith("px") ? s.slice(0, -2).trim() : s);
+  if (!Number.isFinite(n)) return null;
+  return n <= 0 ? 0 : n <= 1 ? 1 : 2;
+}
+
+function parseCssPixelBound(raw) {
+  const s = String(raw ?? "").trim().toLowerCase().replace(/!important\s*$/, "").trim();
+  if (!s || /^(?:auto|none|initial|inherit|unset)$/.test(s)) return null;
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+))\s*(px|pt|pc|cm|mm|in|em|rem|vw|vh|%)?$/.exec(s);
+  if (!m) return null;
+  const val = Number(m[1]);
+  const unit = m[2] || "";
+  if (!Number.isFinite(val)) return null;
+  if (val <= 0) return 0;
+  return (!unit || unit === "px") && val <= 1 ? 1 : 2;
+}
+
+function isKnownOpenTrackerUrl(raw) {
+  const url = normalizeRemoteImageUrl(raw);
+  if (!url) return false;
+  const m = /^https?:\/\/([^/?#:]+)(?::\d+)?(\/[^?#]*)?/i.exec(url);
+  if (!m) return false;
+  const host = m[1].toLowerCase();
+  const path = (m[2] || "/").toLowerCase();
+  if (host.endsWith(".emltrk.com") || host.endsWith(".eoapxl.com") || host.endsWith(".awstrack.me")
+    || host === "ac.mmstat.com" || host.endsWith(".mmstat.com") || host.includes(".open.kit-mail")) {
+    return true;
+  }
+  if ((host.endsWith(".suredeliverses.com") || host.endsWith(".qcloudmail.com")) && path.includes("/api/webhook")) {
+    return true;
+  }
+  return path.includes("/wf/open") || path.includes("/track/open")
+    || path.includes("/notifications/beacon/") || path.includes("/email_open_log_pic")
+    || path.includes("/registeremailopened") || path.includes("/trace/v1/report");
+}
+
+function isRemoteTrackingPixelByAttrs(getAttr, hasAttr) {
+  let primaryUrl = "";
+  for (const name of ["src", "data-mp-remote-src", "data-src", "data-original"]) {
+    const u = normalizeRemoteImageUrl(getAttr(name));
+    if (u) { primaryUrl = u; break; }
+  }
+  if (!primaryUrl) {
+    const srcset = String(getAttr("srcset") || "");
+    for (const part of srcset.split(",")) {
+      const u = normalizeRemoteImageUrl(part.trim().split(/\s+/)[0] || "");
+      if (u) { primaryUrl = u; break; }
+    }
+  }
+  if (!primaryUrl) return false;
+  if (hasAttr("data-tracking") || isKnownOpenTrackerUrl(primaryUrl)) return true;
+
+  let effW = parseHtmlPixelBound(getAttr("width"));
+  let effH = parseHtmlPixelBound(getAttr("height"));
+  let cssHidden = false;
+  const style = String(getAttr("style") || "").replace(/\/\*[\s\S]*?\*\//g, "");
+  for (const decl of style.split(";")) {
+    const idx = decl.indexOf(":");
+    if (idx < 1) continue;
+    const prop = decl.slice(0, idx).trim().toLowerCase();
+    const rawVal = decl.slice(idx + 1);
+    const val = rawVal.trim().toLowerCase().replace(/!important\s*$/, "").trim();
+    if (prop === "width") { const d = parseCssPixelBound(rawVal); if (d != null) effW = d; }
+    else if (prop === "height") { const d = parseCssPixelBound(rawVal); if (d != null) effH = d; }
+    else if (prop === "max-width") { const d = parseCssPixelBound(rawVal); if ((d === 0 || d === 1) && effW !== 0) effW = d; }
+    else if (prop === "max-height") { const d = parseCssPixelBound(rawVal); if ((d === 0 || d === 1) && effH !== 0) effH = d; }
+    else if (prop === "min-width") { if (parseCssPixelBound(rawVal) === 2) effW = 2; }
+    else if (prop === "min-height") { if (parseCssPixelBound(rawVal) === 2) effH = 2; }
+    else if (prop === "display" && val === "none") cssHidden = true;
+    else if (prop === "visibility" && val === "hidden") cssHidden = true;
+    else if (prop === "opacity" && val !== "" && Number(val) <= 0) cssHidden = true;
+  }
+
+  if ((effW === 0 || effW === 1) && (effH === 0 || effH === 1)) return true;
+  if (cssHidden || effW === 0 || effH === 0) {
+    const hasLarge = effW === 2 || effH === 2;
+    const hasHook = Boolean(String(getAttr("class") || "").trim() || String(getAttr("id") || "").trim());
+    const hasAlt = Boolean(String(getAttr("alt") || "").trim());
+    if (!hasLarge && !hasHook && !hasAlt) return true;
+  }
+  return false;
+}
+
+function isRemoteTrackingPixelImg(img) {
+  if (!img) return false;
+  const getAttr = (name) => {
+    if (typeof img.getAttribute === "function") {
+      const v = img.getAttribute(name);
+      if (v != null && v !== "") return v;
+    }
+    if (name === "src") return img.src || "";
+    if (name === "data-mp-remote-src") return img.dataset?.mpRemoteSrc || "";
+    if (name === "data-src") return img.dataset?.src || "";
+    if (name === "data-original") return img.dataset?.original || "";
+    return "";
+  };
+  const hasAttr = (name) => typeof img.hasAttribute === "function"
+    ? img.hasAttribute(name)
+    : (name === "data-tracking" && img.dataset?.tracking !== undefined);
+  return isRemoteTrackingPixelByAttrs(getAttr, hasAttr);
+}
+
+function stripRemoteTrackingPixelsHtml(html) {
+  const source = String(html || "");
+  if (!source || !/<img\b/i.test(source)) return source;
+  return source.replace(/<img\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, (tag) => {
+    const attrs = new Map();
+    const present = new Set();
+    const re = /([a-zA-Z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+    let m;
+    let first = true;
+    while ((m = re.exec(tag)) !== null) {
+      if (first) { first = false; continue; }
+      const key = m[1].toLowerCase();
+      present.add(key);
+      const val = (m[2] ?? m[3] ?? m[4] ?? "").replace(/&amp;/gi, "&").replace(/&quot;/gi, '"').replace(/&#39;/g, "'");
+      if (!attrs.has(key)) attrs.set(key, val);
+    }
+    return isRemoteTrackingPixelByAttrs((k) => attrs.get(k) || "", (k) => present.has(k)) ? "" : tag;
+  });
 }
 
 const DIRECT_IMAGE_STALL_MS = 8000;
@@ -2829,6 +2959,10 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
   const useProxy = !!account(accountId)?.proxy?.enabled;
   const remoteEntries = [];
   for (const img of imgs) {
+    if (isRemoteTrackingPixelImg(img)) {
+      img.remove?.();
+      continue;
+    }
     const getAttr = (name) => typeof img.getAttribute === "function" ? (img.getAttribute(name) || "") : "";
     const curSrc = String(getAttr("src") || img.src || "").trim();
     const lazyCandidate = normalizeRemoteImageUrl(
@@ -3119,12 +3253,13 @@ function mountFrame(v, m) {
       }
     },
   });
+  const bodyHtml = stripRemoteTrackingPixelsHtml(v.html);
   // 保留邮件自己的表格宽度；break-word 不会像 anywhere 一样压缩列的最小内容宽度。
   frame.srcdoc = `<!doctype html><html><head><meta charset="utf-8">
     <meta http-equiv="Content-Security-Policy" content="${csp}">
     <base target="_blank">
     <style>html,body{margin:0;background:#fafafc;color:#1d1d1f}body{box-sizing:border-box;padding:22px 26px;font:14px/1.65 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Hiragino Sans GB","Segoe UI","Microsoft YaHei",sans-serif;overflow-wrap:break-word}
-    img{max-width:100%}img:where([data-mailbeacon-loaded]){height:auto}img:not(a img){cursor:zoom-in}pre{white-space:pre-wrap}a{color:#2563eb}${window.MailBeaconSearch?.highlightCss || ""}${partialCidCss}</style></head><body>${v.html}</body></html>`;
+    img{max-width:100%}img:where([data-mailbeacon-loaded]){height:auto}img:not(a img){cursor:zoom-in}pre{white-space:pre-wrap}a{color:#2563eb}${window.MailBeaconSearch?.highlightCss || ""}${partialCidCss}</style></head><body>${bodyHtml}</body></html>`;
 }
 
 // ---------------------------------------------------------------------------
