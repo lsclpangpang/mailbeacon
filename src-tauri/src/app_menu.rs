@@ -228,9 +228,16 @@ pub async fn popup_native_menu(
     // callback returns before the native popup starts its nested event loop.
     // Reuse the registered tree and dispatch without holding a state lock.
     // The logical anchor is client-relative; Tauri marshals to the UI thread.
-    window
+    let result = window
         .popup_menu_at(&menu, position)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string());
+    // TrackPopupMenu binds to the outer HWND and can leave Win32 focus on the
+    // host frame rather than the embedded WebView2 surface after Escape closes
+    // the popup. Return focus to the WebView only while main remains active.
+    if main_is_focused(&app) {
+        let _ = window.as_ref().set_focus();
+    }
+    result
 }
 
 fn project_link(kind: &str) -> Option<&'static str> {

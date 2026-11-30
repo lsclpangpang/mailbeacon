@@ -3814,6 +3814,8 @@ async function openApplicationMenu(anchor) {
       const sheet = edit.id === "c-body" && edit.closest(".compose-sheet");
       if (sheet) restoreSelection(sheet);
       else edit.focus({ preventScroll: true });
+    } else if (!document.activeElement || document.activeElement === document.body || document.activeElement === document.documentElement) {
+      anchor.focus?.({ preventScroll: true });
     }
     // Refresh availability before entering the native menu's event loop.
     await invoke("set_native_menu_state", { states: nativeMenuStates() });
@@ -3824,6 +3826,9 @@ async function openApplicationMenu(anchor) {
   } finally {
     applicationMenuOpen = false;
     anchor.setAttribute("aria-expanded", "false");
+    if (!document.activeElement || document.activeElement === document.body || document.activeElement === document.documentElement) {
+      anchor.focus?.({ preventScroll: true });
+    }
   }
 }
 function nativeMenuStates() {

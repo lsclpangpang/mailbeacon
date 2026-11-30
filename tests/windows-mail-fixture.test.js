@@ -119,3 +119,24 @@ test('CLI publishes complete connection config and stops cleanly through its con
   assert.ok(!output.includes(config.password));
   assert.ok(!output.includes(config.email));
 });
+
+test('atomicWriteJson retries transient Windows EPERM/EACCES rename contention and cleans up on fatal error', async t => {
+  const { atomicWriteJson } = await import('../scripts/windows-mail-fixture.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mailbeacon-fixture-atomic-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const reportPath = path.join(dir, 'report.json');
+  let attempts = 0;
+  atomicWriteJson(reportPath, { ok: true, seq: 1 }, {
+    rename(src, dest) {
+      if (++attempts < 4) {
+        const err = new Error('transient Windows NTFS delete-pending lock');
+        err.code = attempts === 1 ? 'EPERM' : attempts === 2 ? 'EACCES' : 'EBUSY';
+        throw err;
+      }
+      fs.renameSync(src, dest);
+    },
+  });
+  assert.equal(attempts, 4);
+  assert.deepEqual(JSON.parse(fs.readFileSync(reportPath, 'utf8')), { ok: true, seq: 1 });
+  assert.deepEqual(fs.readdirSync(dir), ['report.json']);
+});
