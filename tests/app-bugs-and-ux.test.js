@@ -25,6 +25,24 @@ const decode = (text) =>
   String(text).replace(/&(amp|lt|gt|quot|#39);/g, (_, entity) =>
     ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" })[entity]);
 
+const activeTimers = new Set();
+const trackedSetTimeout = (fn, ms, ...rest) => {
+  const t = setTimeout(() => {
+    activeTimers.delete(t);
+    fn(...rest);
+  }, ms);
+  activeTimers.add(t);
+  return t;
+};
+const trackedClearTimeout = (t) => {
+  activeTimers.delete(t);
+  clearTimeout(t);
+};
+test.afterEach(() => {
+  for (const t of activeTimers) clearTimeout(t);
+  activeTimers.clear();
+});
+
 function createHarness(customInvoke = null, extraWindow = {}) {
   const listeners = {};
   const calls = [];
@@ -360,18 +378,14 @@ function createHarness(customInvoke = null, extraWindow = {}) {
     return null;
   };
 
-  const safeSetTimeout = (fn, ms) => {
-    const t = setTimeout(fn, ms);
-    t?.unref?.();
-    return t;
-  };
+  const safeSetTimeout = trackedSetTimeout;
 
   const windowObj = {
     innerWidth: 1280,
     innerHeight: 860,
     addEventListener: () => {},
     requestAnimationFrame: (cb) => safeSetTimeout(cb, 0),
-    cancelAnimationFrame: (id) => clearTimeout(id),
+    cancelAnimationFrame: (id) => trackedClearTimeout(id),
     matchMedia: () => ({ matches: true }),
     MailPulseDraft: draftHelper,
     MailPulseEditor: editorHelper,
@@ -418,7 +432,7 @@ function createHarness(customInvoke = null, extraWindow = {}) {
     },
     confirm: () => confirmResult,
     setTimeout: safeSetTimeout,
-    clearTimeout,
+    clearTimeout: trackedClearTimeout,
     structuredClone,
   });
 
@@ -503,8 +517,8 @@ test('index.html loads image-lightbox.js before app.js and mock.js implements im
     location: { search: '' },
     localStorage: { getItem: () => null, setItem: () => {} },
     console,
-    setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); t?.unref?.(); return t; },
-    clearTimeout,
+    setTimeout: trackedSetTimeout,
+    clearTimeout: trackedClearTimeout,
     structuredClone,
     btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
     encodeURIComponent,
@@ -745,7 +759,7 @@ test('IMG-1, IMG-2, IMG-6, IMG-9, IMG-10: strict zero-script CSP without upgrade
     if (cmd === 'fetch_mail_image') {
       activeFetches++;
       maxConcurrentFetches = Math.max(maxConcurrentFetches, activeFetches);
-      await new Promise((r) => { const t = setTimeout(r, 10); t?.unref?.(); });
+      await new Promise((r) => trackedSetTimeout(r, 10));
       activeFetches--;
       return { dataUrl: `data:image/png;base64,fetched-${args.accountId}`, mime: 'image/png' };
     }
