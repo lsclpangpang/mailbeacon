@@ -125,17 +125,39 @@ type Cmd = lanes::Conn<imap::ImapStream>;
 type MsgKey = (String, String, u32, u32);
 type CachedBody = (Arc<Vec<u8>>, i64);
 const BODY_CACHE_BYTES: usize = 64 * 1024 * 1024;
-static SEARCH_NETWORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+const BODY_CACHE_MAX_ENTRIES: usize = 30;
+const VIEW_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const VIEW_CACHE_MAX_ENTRIES: usize = 30;
+static SEARCH_NETWORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+fn view_approx_bytes(view: &MessageView) -> usize {
+    512 + view.subject.len()
+        + view.from.name.len()
+        + view.from.addr.len()
+        + view.html.as_ref().map_or(0, String::len)
+        + view.reply_html.as_ref().map_or(0, String::len)
+        + view.text.len()
+        + view
+            .attachments
+            .iter()
+            .map(|a| a.name.len() + 32)
+            .sum::<usize>()
+}
 
 #[derive(Default)]
 struct BodyCache {
     removed_accounts: std::collections::HashSet<String>,
     entries: VecDeque<(MsgKey, CachedBody)>,
     bytes: usize,
+    /// 已解析完成的 `Arc<MessageView>` 热缓存（严格作为 `entries` 子集同步淘汰），二次点开 <1ms 直接返回
+    views: VecDeque<(MsgKey, Arc<MessageView>, usize)>,
+    view_bytes: usize,
     /// 磁盘上的原文缓存（只给 IMAP 用），重启后看过的邮件不用重新下载
     disk: Option<Arc<body_store::BodyStore>>,
     /// 自动下载、全量下载存下来的邮件，只读地当缓存用
     archives: Option<Arc<archive_source::ArchiveSource>>,
+    /// 本地索引引用：磁盘缓存容量淘汰时查询未读/星标状态做分层保护
+    search_index: Option<Arc<search_index::SearchIndex>>,
 }
 
 impl BodyCache {
@@ -146,6 +168,13 @@ impl BodyCache {
         }
     }
 
+    fn sync_views_to_entries(&mut self) {
+        let live: std::collections::HashSet<MsgKey> =
+            self.entries.iter().map(|(k, _)| k.clone()).collect();
+        self.views.retain(|(k, _, _)| live.contains(k));
+        self.view_bytes = self.views.iter().map(|(_, _, cost)| *cost).sum();
+    }
+
     fn insert(&mut self, key: MsgKey, raw: Arc<Vec<u8>>, date: i64) {
         if self
             .removed_accounts
@@ -154,25 +183,75 @@ impl BodyCache {
             return;
         }
         self.entries.retain(|(k, _)| *k != key);
+        self.views.retain(|(k, _, _)| *k != key);
         self.bytes = self.entries.iter().map(|(_, (v, _))| v.len()).sum();
+        self.view_bytes = self.views.iter().map(|(_, _, cost)| *cost).sum();
         // 大邮件仍可打开/导出，只是不长期留在缓存中。
         if raw.len() > BODY_CACHE_BYTES {
             return;
         }
-        while self.entries.len() >= 30 || self.bytes > BODY_CACHE_BYTES - raw.len() {
-            if let Some((_, (old, _))) = self.entries.pop_front() {
+        while self.entries.len() >= BODY_CACHE_MAX_ENTRIES
+            || self.bytes > BODY_CACHE_BYTES - raw.len()
+        {
+            if let Some((evicted_key, (old, _))) = self.entries.pop_front() {
                 self.bytes -= old.len();
+                self.views.retain(|(k, _, _)| *k != evicted_key);
             }
         }
+        self.view_bytes = self.views.iter().map(|(_, _, cost)| *cost).sum();
         self.bytes += raw.len();
         self.entries.push_back((key, (raw, date)));
     }
 
-    fn get(&self, key: &MsgKey) -> Option<CachedBody> {
+    /// 真 LRU 查询：命中时将条目移到队尾（MRU），淘汰时优先驱逐最久未访问的条目。
+    fn get(&mut self, key: &MsgKey) -> Option<CachedBody> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let (k, val) = self.entries.remove(pos)?;
+        let out = val.clone();
+        self.entries.push_back((k, val));
+        Some(out)
+    }
+
+    fn peek(&self, key: &MsgKey) -> Option<CachedBody> {
         self.entries
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.clone())
+    }
+
+    fn get_view(&mut self, key: &MsgKey) -> Option<Arc<MessageView>> {
+        let pos = self.views.iter().position(|(k, _, _)| k == key)?;
+        let (k, view, cost) = self.views.remove(pos)?;
+        let out = view.clone();
+        self.views.push_back((k, view, cost));
+        Some(out)
+    }
+
+    fn insert_view(&mut self, key: MsgKey, view: Arc<MessageView>) {
+        if view.partial
+            || view.download_deferred
+            || self
+                .removed_accounts
+                .contains(mail_ref::storage_account(&key.0))
+            || !self.entries.iter().any(|(k, _)| *k == key)
+        {
+            return;
+        }
+        let cost = view_approx_bytes(&view);
+        if cost > VIEW_CACHE_BYTES {
+            return;
+        }
+        self.views.retain(|(k, _, _)| *k != key);
+        self.view_bytes = self.views.iter().map(|(_, _, c)| *c).sum();
+        while self.views.len() >= VIEW_CACHE_MAX_ENTRIES
+            || self.view_bytes > VIEW_CACHE_BYTES - cost
+        {
+            if let Some((_, _, old_cost)) = self.views.pop_front() {
+                self.view_bytes -= old_cost;
+            }
+        }
+        self.view_bytes += cost;
+        self.views.push_back((key, view, cost));
     }
 
     fn remove_receive_account(&mut self, id: &str) {
@@ -180,16 +259,42 @@ impl BodyCache {
         self.entries
             .retain(|(key, _)| mail_ref::storage_account(&key.0) != id);
         self.bytes = self.entries.iter().map(|(_, (v, _))| v.len()).sum();
+        self.sync_views_to_entries();
     }
     fn remove_account(&mut self, id: &str) {
         self.entries.retain(|(k, _)| k.0 != id);
         self.bytes = self.entries.iter().map(|(_, (v, _))| v.len()).sum();
+        self.sync_views_to_entries();
     }
 
     fn retain(&mut self, keep: impl FnMut(&(MsgKey, CachedBody)) -> bool) {
         self.entries.retain(keep);
         self.bytes = self.entries.iter().map(|(_, (v, _))| v.len()).sum();
+        self.sync_views_to_entries();
     }
+}
+
+pub(crate) fn parse_or_cached_view(
+    cache: &Mutex<BodyCache>,
+    key: &MsgKey,
+    raw: &[u8],
+    date: i64,
+    validity: u32,
+) -> Result<MessageView> {
+    if let Some(view) = cache.lock().unwrap().get_view(key) {
+        let mut cloned = (*view).clone();
+        cloned.uid_validity = Some(validity);
+        return Ok(cloned);
+    }
+    let mut parsed = imap::parse_message(raw, date)?;
+    parsed.uid_validity = Some(validity);
+    if !parsed.partial && !parsed.download_deferred {
+        cache
+            .lock()
+            .unwrap()
+            .insert_view(key.clone(), Arc::new(parsed.clone()));
+    }
+    Ok(parsed)
 }
 
 /// 界面启动时一次性拿到的当前状态；之后靠 "mail" 事件增量更新。
@@ -778,16 +883,22 @@ impl AppState {
         }
         let epoch = acct.receive_epoch;
         let running = self.list_index_running.clone();
+        let budget = self.lanes.bg_budget(account_id);
         let (app, account_id, folder) = (app.clone(), account_id.to_string(), folder.to_string());
         tauri::async_runtime::spawn(async move {
-            let connect = move || {
-                let (acct, secrets) = (acct.clone(), secrets.clone());
-                async move {
-                    imap::login_with_proxy(&acct, &secrets.password, secrets.proxy_password()).await
-                }
-            };
-            let result =
-                search_index::index_headers_resilient(connect, &index, &storage, &folder).await;
+            let result = async {
+                let _serial = budget.index_serial.lock().await;
+                let _conn_permit = budget.connections.acquire().await?;
+                let connect = move || {
+                    let (acct, secrets) = (acct.clone(), secrets.clone());
+                    async move {
+                        imap::login_with_proxy(&acct, &secrets.password, secrets.proxy_password())
+                            .await
+                    }
+                };
+                search_index::index_headers_resilient(connect, &index, &storage, &folder).await
+            }
+            .await;
             if let Err(error) = &result {
                 eprintln!("补建摘要索引失败（{folder}）：{error:#}");
             }
@@ -889,7 +1000,7 @@ impl AppState {
                     return;
                 };
                 let folders = state
-                    .with_cmd(&account_id, |c, _| {
+                    .with_cmd_low(&account_id, |c, _| {
                         Box::pin(async move { imap::list_folders(&mut c.s).await })
                     })
                     .await
@@ -965,6 +1076,40 @@ impl AppState {
         }
     }
 
+    /// 统一后台任务礼让判断：用户近期未点开邮件、读信连接空闲、无活跃自动下载/全量下载且无运行中搜索索引。
+    pub(crate) fn background_can_run(&self, account_id: &str) -> bool {
+        if self.turns.idle_for(account_id) < cache_warm::IDLE_AFTER_OPEN {
+            return false;
+        }
+        if self.lanes.reader_busy(account_id) {
+            return false;
+        }
+        if self
+            .bulk_downloads
+            .lock()
+            .unwrap()
+            .get(account_id)
+            .is_some_and(|t| t.status.is_active())
+        {
+            return false;
+        }
+        if self
+            .auto_downloads
+            .lock()
+            .unwrap()
+            .get(account_id)
+            .is_some_and(|s| matches!(s.state.as_str(), "downloading" | "running" | "starting"))
+        {
+            return false;
+        }
+        let exact_prefix = format!("{account_id}|");
+        let epoch_prefix = format!("{account_id}\u{1f}receive:");
+        !self.search_jobs.lock().unwrap().iter().any(|(key, job)| {
+            job.progress.running
+                && (key.starts_with(&exact_prefix) || key.starts_with(&epoch_prefix))
+        })
+    }
+
     /// （重新）开始后台预热收件箱：`delay` 后开始，搜索索引在建时先等它建完，
     /// 之后每批都等用户不在读信时才下。`manual` 为界面上「立即更新缓存」：
     /// 不等索引，设置里关了预热也照样跑一遍。
@@ -1013,10 +1158,27 @@ impl AppState {
         let task = {
             let (store, id) = (store.clone(), id.clone());
             async move {
-                // 上限可能调小了：删掉超出的（磁盘操作，不占异步线程）
+                // 上限可能调小了：按星标/未读权重分层淘汰超出的部分（磁盘操作，不占异步线程）
                 let (pruned, limit_id) = (store.clone(), storage.clone());
-                let _ =
-                    tokio::task::spawn_blocking(move || pruned.set_limit(&limit_id, limit)).await;
+                let search_idx = app
+                    .try_state::<AppState>()
+                    .and_then(|st| st.search_index.clone().ok());
+                let _ = tokio::task::spawn_blocking(move || {
+                    pruned.preset_limit(&limit_id, limit);
+                    if pruned.usage(&limit_id).1 > limit {
+                        let flags = search_idx
+                            .as_ref()
+                            .map(|idx| idx.important_flags_by_folder_hash(&limit_id))
+                            .unwrap_or_default();
+                        pruned.prune_weighted(&limit_id, None, limit / 10 * 9, |fh, v, u| {
+                            flags
+                                .get(&(fh.to_string(), v, u))
+                                .copied()
+                                .unwrap_or((true, false))
+                        });
+                    }
+                })
+                .await;
                 publish(progress.with_usage(&store, &storage, limit));
                 if !run {
                     return;
@@ -1055,7 +1217,11 @@ impl AppState {
                     let (app, id) = (app.clone(), id.clone());
                     async move {
                         while let Some(state) = app.try_state::<AppState>() {
-                            if state.turns.idle_for(&id) >= cache_warm::IDLE_AFTER_OPEN {
+                            if manual {
+                                if !state.lanes.reader_busy(&id) {
+                                    break;
+                                }
+                            } else if state.background_can_run(&id) {
                                 break;
                             }
                             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1070,6 +1236,19 @@ impl AppState {
                 let mut reached = 0;
                 loop {
                     let result = async {
+                        let permit = if let Some(state) = app.try_state::<AppState>() {
+                            Some(
+                                state
+                                    .lanes
+                                    .bg_budget(&id)
+                                    .connections
+                                    .clone()
+                                    .acquire_owned()
+                                    .await?,
+                            )
+                        } else {
+                            None
+                        };
                         let mut session = imap::login_with_proxy(
                             &acct,
                             &secrets.password,
@@ -1094,6 +1273,7 @@ impl AppState {
                         )
                         .await;
                         let _ = timeout(Duration::from_secs(5), session.logout()).await;
+                        drop(permit);
                         done
                     }
                     .await;
@@ -1204,12 +1384,18 @@ impl AppState {
         }
         let jobs = self.search_jobs.clone();
         let failures = self.search_failures.clone();
+        let bodies = self.bodies.clone();
+        let budget = self.lanes.bg_budget(account_id);
         let app = app.clone();
         let account_id = account_id.to_string();
         let folder = folder.to_string();
         let task_initial = initial.clone();
         tauri::async_runtime::spawn(async move {
+            let _serial = budget.index_serial.lock().await;
             let Ok(_permit) = SEARCH_NETWORK.acquire().await else {
+                return;
+            };
+            let Ok(_acct_permit) = budget.connections.acquire().await else {
                 return;
             };
             if app
@@ -1260,9 +1446,25 @@ impl AppState {
                     imap::login_with_proxy(&acct, &secrets.password, secrets.proxy_password()).await
                 }
             };
-            let outcome =
-                search_index::index_folder_resilient(connect, &index, &storage, &folder, report)
-                    .await;
+            let local_storage = storage.clone();
+            let local_folder = folder.clone();
+            let outcome = search_index::index_folder_resilient_with_local(
+                connect,
+                &index,
+                &storage,
+                &folder,
+                move |validity, uid| {
+                    let bodies = bodies.clone();
+                    let key = (local_storage.clone(), local_folder.clone(), validity, uid);
+                    async move {
+                        cached_body_with_origin(&bodies, &key, body_store::CacheOrigin::Background)
+                            .await
+                            .map(|(raw, _)| (*raw).clone())
+                    }
+                },
+                report,
+            )
+            .await;
             if app
                 .try_state::<AppState>()
                 .and_then(|s| s.configured_account(&account_id).ok())
@@ -1280,7 +1482,7 @@ impl AppState {
                 Err(e) => {
                     let error = format!("{e:#}");
                     // 每个文件夹同时只排一次重试，多次搜索失败不会叠出好几条重试
-                    let scheduled = search_index::worth_retrying(&error).then(|| {
+                    let scheduled = search_index::worth_retrying(&e).then(|| {
                         let mut map = failures.lock().unwrap();
                         let (n, pending) = map.entry(key.clone()).or_default();
                         *n += 1;
@@ -1454,7 +1656,7 @@ impl AppState {
         Ok((acct, secrets))
     }
 
-    /// 在该账号的命令连接上执行一组操作；出错就丢弃连接，下次重新登录。
+    /// 在该账号的命令连接上执行一组高优交互操作；出错就丢弃连接，下次重新登录。
     async fn with_cmd<T, F>(&self, id: &str, f: F) -> Result<T>
     where
         F: for<'c> FnOnce(&'c mut Cmd, &'c Account) -> BoxFuture<'c, Result<T>>,
@@ -1463,6 +1665,37 @@ impl AppState {
         let connect = || imap::login_with_proxy(&acct, &secrets.password, secrets.proxy_password());
         let result =
             sync::connection_scope(&acct, self.lanes.with_cmd(id, &acct, connect, f)).await;
+        anyhow::ensure!(
+            self.connection_is_current(&acct),
+            "账户连接配置已更新，请重试"
+        );
+        result
+    }
+
+    /// 在命令连接上执行低优请求（列表摘要、会话聚合、后台标已读）；被高优交互请求自动插队。
+    pub(crate) async fn with_cmd_low<T, F>(&self, id: &str, f: F) -> Result<T>
+    where
+        F: for<'c> FnOnce(&'c mut Cmd, &'c Account) -> BoxFuture<'c, Result<T>>,
+    {
+        let (acct, secrets) = self.account(id)?;
+        let connect = || imap::login_with_proxy(&acct, &secrets.password, secrets.proxy_password());
+        let result =
+            sync::connection_scope(&acct, self.lanes.with_cmd_low(id, &acct, connect, f)).await;
+        anyhow::ensure!(
+            self.connection_is_current(&acct),
+            "账户连接配置已更新，请重试"
+        );
+        result
+    }
+
+    /// 共享后台连接通道（空闲 30s 自动 LOGOUT 释放，受单账号后台并发信号量约束）。
+    pub(crate) async fn with_bg<T, F>(&self, id: &str, f: F) -> Result<T>
+    where
+        F: for<'c> FnOnce(&'c mut Cmd, &'c Account) -> BoxFuture<'c, Result<T>>,
+    {
+        let (acct, secrets) = self.account(id)?;
+        let connect = || imap::login_with_proxy(&acct, &secrets.password, secrets.proxy_password());
+        let result = sync::connection_scope(&acct, self.lanes.with_bg(id, &acct, connect, f)).await;
         anyhow::ensure!(
             self.connection_is_current(&acct),
             "账户连接配置已更新，请重试"
@@ -1584,9 +1817,9 @@ impl AppState {
                 all.append(&mut l.inbox);
                 l.inbox = all;
             }
-            Event::Unread { account_id, count } => {
-                live.entry(account_id.to_string()).or_default().unread = *count
-            }
+            Event::Unread {
+                account_id, count, ..
+            } => live.entry(account_id.to_string()).or_default().unread = *count,
             Event::Flags { .. }
             | Event::AutoDownload { .. }
             | Event::BulkDownload { .. }
@@ -2263,6 +2496,11 @@ async fn list_messages(
         return Ok(MessagePage::partial(list, more));
     }
     let force_refresh = force_refresh == Some(true) && before.is_none();
+    state.lanes.mark_folder_open(
+        &account_id,
+        &folder,
+        before.is_none() && !flagged_only && !unread_only,
+    );
     let cached = state.search_index().and_then(|index| {
         index.list_request_snapshot(
             &state.receive_namespace(&account_id)?,
@@ -2300,12 +2538,16 @@ async fn list_messages(
                 let flags = state
                     .with_cmd(&account_id, |c, acct| {
                         Box::pin(async move {
-                            c.selected = None;
-                            let validity = select_validity(&mut c.s, &path).await?;
+                            let validity = c.ensure_selected(&path).await?;
                             if acct.receive_epoch != expected.receive_epoch
                                 || validity != expected.uid_validity
                             {
-                                anyhow::bail!("原邮件所属邮箱已变化，请刷新列表");
+                                let fresh_validity = c.force_select(&path).await?;
+                                if acct.receive_epoch != expected.receive_epoch
+                                    || fresh_validity != expected.uid_validity
+                                {
+                                    anyhow::bail!("原邮件所属邮箱已变化，请刷新列表");
+                                }
                             }
                             let storage = mail_ref::namespace(&acct.id, acct.receive_epoch);
                             let revision = index
@@ -2358,9 +2600,18 @@ async fn list_messages(
         .with_cmd(&account_id, |c, acct| {
             Box::pin(async move {
                 let storage = mail_ref::namespace(&acct.id, acct.receive_epoch);
-                let validity =
-                    select_list_snapshot(&mut c.s, index.as_deref(), &storage, &folder).await?;
-                c.selected = Some(folder.clone());
+                let validity = if force_refresh {
+                    let v =
+                        select_list_snapshot(&mut c.s, index.as_deref(), &storage, &folder).await?;
+                    c.set_selected(folder.clone(), v);
+                    v
+                } else {
+                    let v = c.ensure_selected(&folder).await?;
+                    if let Some(index) = index.as_deref() {
+                        index.record_snapshot(&storage, &folder, v)?;
+                    }
+                    v
+                };
                 let (uids, more) =
                     imap::page_uids_matching_limited(&mut c.s, criteria, before, page).await?;
                 if uids.is_empty() {
@@ -2560,22 +2811,32 @@ async fn get_previews(
         .preview_validity(&account_id, &storage, &folder, validity)
         .map_err(err)?;
     // A disabled server preview capability must not hide already cached text.
-    if missing.is_empty() || state.no_preview.lock().unwrap().contains(&account_id) {
+    if missing.is_empty()
+        || state.no_preview.lock().unwrap().contains(&account_id)
+        || !state.lanes.is_folder_open(&account_id, &folder)
+    {
         return Ok(cached);
     }
+    let open_guard = state.lanes.active_folders_handle();
+    let open_guard_acct = account_id.clone();
     let r = state
-        .with_cmd(&account_id, |c, current| {
+        .with_cmd_low(&account_id, move |c, current| {
             Box::pin(async move {
                 anyhow::ensure!(
                     current.receive_epoch == acct.receive_epoch,
                     "账户接收配置已更新，请刷新列表"
                 );
-                let current_validity = select_validity(&mut c.s, &folder).await?;
+                if !open_guard.is_open(&open_guard_acct, &folder) {
+                    return Ok(Vec::new());
+                }
+                let mut current_validity = c.ensure_selected(&folder).await?;
+                if validity.is_some_and(|expected| expected != current_validity) {
+                    current_validity = c.force_select(&folder).await?;
+                }
                 anyhow::ensure!(
                     validity.is_none_or(|expected| expected == current_validity),
                     "文件夹已发生变化，请刷新列表"
                 );
-                c.selected = Some(folder);
                 imap::fetch_previews(&mut c.s, &imap::uid_set(&missing)).await
             })
         })
@@ -2612,7 +2873,8 @@ fn validate_preview_validity(
 }
 
 /// Read preview text from the exact cached mailbox generation without borrowing
-/// a command connection. Only UIDs without a usable local body need the server.
+/// a command connection. Uses 16 KiB `read_prefix` on disk/archive stores so
+/// scrolling a folder never loads 32 MB `.eml` bodies or pollutes `BodyCache`.
 async fn cached_list_previews(
     cache: &Mutex<BodyCache>,
     storage: &str,
@@ -2620,29 +2882,96 @@ async fn cached_list_previews(
     validity: u32,
     uids: &[u32],
 ) -> (Vec<Preview>, Vec<u32>) {
+    if validity == 0 || uids.is_empty() {
+        return (Vec::new(), uids.to_vec());
+    }
+    let parse_preview_text = |raw: &[u8]| -> Option<String> {
+        let message = mime::parse(&raw[..raw.len().min(16384)]).ok()?;
+        let preview = message.body_preview(400)?;
+        Some(
+            preview
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(140)
+                .collect(),
+        )
+    };
+    let mut found_prefixes: HashMap<u32, Vec<u8>> = HashMap::new();
+    let (disk, archives, mut remaining) = {
+        let guard = cache.lock().unwrap();
+        let mut rem = Vec::new();
+        for &uid in uids {
+            let key = (storage.to_string(), folder.to_string(), validity, uid);
+            if let Some((raw, _)) = guard.peek(&key) {
+                found_prefixes.insert(uid, raw[..raw.len().min(16384)].to_vec());
+            } else {
+                rem.push(uid);
+            }
+        }
+        (guard.disk.clone(), guard.archives.clone(), rem)
+    };
+    if !remaining.is_empty()
+        && let Some(disk) = disk
+    {
+        let storage_owned = storage.to_string();
+        let folder_owned = folder.to_string();
+        let query_uids = remaining.clone();
+        if let Ok(disk_hits) = tokio::task::spawn_blocking(move || {
+            let mut hits = Vec::new();
+            for uid in query_uids {
+                if let Some(prefix) =
+                    disk.read_prefix(&storage_owned, &folder_owned, validity, uid, 16384)
+                {
+                    hits.push((uid, prefix));
+                }
+            }
+            hits
+        })
+        .await
+        {
+            for (uid, prefix) in disk_hits {
+                found_prefixes.insert(uid, prefix);
+            }
+            remaining.retain(|uid| !found_prefixes.contains_key(uid));
+        }
+    }
+    if !remaining.is_empty()
+        && let Some(archives) = archives
+    {
+        let storage_owned = storage.to_string();
+        let folder_owned = folder.to_string();
+        let query_uids = remaining.clone();
+        if let Some(archive_hits) = archives
+            .within(&storage_owned.clone(), ARCHIVE_READ_TIMEOUT, move |a| {
+                let started = Instant::now();
+                let mut hits = Vec::new();
+                for uid in query_uids {
+                    if !hits.is_empty() && started.elapsed() >= Duration::from_millis(1500) {
+                        break;
+                    }
+                    if let Some(prefix) =
+                        a.read_prefix(&storage_owned, &folder_owned, validity, uid, 16384)
+                    {
+                        hits.push((uid, prefix));
+                    }
+                }
+                Some(hits)
+            })
+            .await
+        {
+            for (uid, prefix) in archive_hits {
+                found_prefixes.insert(uid, prefix);
+            }
+        }
+    }
     let mut previews = Vec::new();
     let mut missing = Vec::new();
     for &uid in uids {
-        let body = if validity > 0 {
-            cached_body(cache, &(storage.into(), folder.into(), validity, uid)).await
-        } else {
-            None
-        };
-        let text = body.and_then(|(raw, _)| {
-            // Match the server's 16 KiB preview limit even for a large cached mail.
-            let message = mime::parse(&raw[..raw.len().min(16384)]).ok()?;
-            let preview = message.body_preview(400)?;
-            Some(
-                preview
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(140)
-                    .collect(),
-            )
-        });
-        if let Some(text) = text {
+        if let Some(prefix) = found_prefixes.get(&uid)
+            && let Some(text) = parse_preview_text(prefix)
+        {
             previews.push(Preview { uid, text });
         } else {
             missing.push(uid);
@@ -2690,7 +3019,7 @@ async fn select_list_snapshot<T: lanes::Stream>(
 
 /// 先查内存，再查磁盘（磁盘上的读出来放进内存）。
 async fn cached_body(cache: &Mutex<BodyCache>, key: &MsgKey) -> Option<CachedBody> {
-    cached_body_with_origin(cache, key, body_store::CacheOrigin::Interactive).await
+    cached_body_inner(cache, key, body_store::CacheOrigin::Interactive, true).await
 }
 
 async fn cached_body_with_origin(
@@ -2698,8 +3027,18 @@ async fn cached_body_with_origin(
     key: &MsgKey,
     origin: body_store::CacheOrigin,
 ) -> Option<CachedBody> {
+    let touch = origin == body_store::CacheOrigin::Interactive;
+    cached_body_inner(cache, key, origin, touch).await
+}
+
+async fn cached_body_inner(
+    cache: &Mutex<BodyCache>,
+    key: &MsgKey,
+    origin: body_store::CacheOrigin,
+    touch_access: bool,
+) -> Option<CachedBody> {
     let (cached, disk) = {
-        let cache = cache.lock().unwrap();
+        let mut cache = cache.lock().unwrap();
         (cache.get(key), cache.disk.clone())
     };
     if cached.is_some() {
@@ -2710,16 +3049,28 @@ async fn cached_body_with_origin(
         {
             return None;
         }
+        if touch_access && let Some(disk) = disk {
+            let (account, folder, validity, uid) = key.clone();
+            tokio::task::spawn_blocking(move || {
+                disk.touch_access(&account, &folder, validity, uid);
+            });
+        }
         return cached;
     }
     let ticket = body_write_ticket(disk.as_ref(), &key.0, origin);
     let check_disk = disk.clone();
     let (account, folder, validity, uid) = key.clone();
-    let from_disk =
-        tokio::task::spawn_blocking(move || disk?.get(&account, &folder, validity, uid))
-            .await
-            .ok()
-            .flatten();
+    let from_disk = tokio::task::spawn_blocking(move || {
+        let disk = disk?;
+        if touch_access {
+            disk.get(&account, &folder, validity, uid)
+        } else {
+            disk.peek(&account, &folder, validity, uid)
+        }
+    })
+    .await
+    .ok()
+    .flatten();
     // 磁盘缓存里没有：看看下载目录里有没有（只读；只放进内存缓存，不占磁盘缓存）
     let (raw, date) = match from_disk {
         Some(found) => found,
@@ -2767,18 +3118,6 @@ const ARCHIVE_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const ARCHIVE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 下载整封原文（已 SELECT 好文件夹），存进内存和磁盘缓存。
-async fn download_body<T>(
-    session: &mut async_imap::Session<T>,
-    cache: &Mutex<BodyCache>,
-    key: MsgKey,
-    peek: bool,
-) -> Result<CachedBody>
-where
-    T: lanes::Stream,
-{
-    download_body_report(session, cache, key, peek, |_| {}).await
-}
-
 async fn download_body_report<T>(
     session: &mut async_imap::Session<T>,
     cache: &Mutex<BodyCache>,
@@ -2811,20 +3150,107 @@ async fn download_body_with_origin<T>(
 where
     T: lanes::Stream,
 {
-    let disk = cache.lock().unwrap().disk.clone();
+    download_body_inner(
+        session,
+        cache,
+        key,
+        peek,
+        |prog| on_resume(prog.resumed),
+        origin,
+    )
+    .await
+    .map(|(body, _)| body)
+}
+
+async fn download_body_inner<T>(
+    session: &mut async_imap::Session<T>,
+    cache: &Mutex<BodyCache>,
+    key: MsgKey,
+    peek: bool,
+    mut on_progress: impl FnMut(body_download::FlightProgress),
+    origin: body_store::CacheOrigin,
+) -> Result<(CachedBody, bool)>
+where
+    T: lanes::Stream,
+{
+    let interactive = origin == body_store::CacheOrigin::Interactive;
+    let (disk, search_index) = {
+        let guard = cache.lock().unwrap();
+        (guard.disk.clone(), guard.search_index.clone())
+    };
     let ticket = body_write_ticket(disk.as_ref(), &key.0, origin);
-    let resume = if let Some(disk) = disk.clone() {
+    let mut leader_opt = None;
+    if let Some(ref disk_ref) = disk {
+        for _ in 0..2 {
+            match disk_ref
+                .singleflight()
+                .acquire(&key.0, &key.1, key.2, key.3, interactive)
+            {
+                body_download::FlightRole::Follower(follower) => {
+                    if let Ok((raw, date)) = follower.wait_with_progress(&mut on_progress).await {
+                        let mut guard = cache.lock().unwrap();
+                        if disk
+                            .as_ref()
+                            .zip(ticket.as_ref())
+                            .is_none_or(|(d, t)| d.ticket_valid(t, date))
+                        {
+                            guard.insert(key, raw.clone(), date);
+                        }
+                        return Ok(((raw, date), true));
+                    }
+                }
+                body_download::FlightRole::Leader(leader) => {
+                    leader_opt = Some(leader);
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(ref disk_ref) = disk {
+        let disk_clone = disk_ref.clone();
         let (account, folder, validity, uid) = key.clone();
-        tokio::task::spawn_blocking(move || disk.load_resume(&account, &folder, validity, uid))
-            .await?
+        if let Ok(Some((raw_vec, date))) =
+            tokio::task::spawn_blocking(move || disk_clone.peek(&account, &folder, validity, uid))
+                .await
+            && offline::validate_cached_body(&raw_vec).is_ok()
+        {
+            let (raw, date) = match leader_opt.take() {
+                Some(leader) => leader.finish(Ok((raw_vec, date)))?,
+                None => (Arc::new(raw_vec), date),
+            };
+            let mut guard = cache.lock().unwrap();
+            if disk
+                .as_ref()
+                .zip(ticket.as_ref())
+                .is_none_or(|(d, t)| d.ticket_valid(t, date))
+            {
+                guard.insert(key, raw.clone(), date);
+            }
+            return Ok(((raw, date), true));
+        }
+    }
+    let resume = if let Some(disk_clone) = disk.clone() {
+        let (account, folder, validity, uid) = key.clone();
+        tokio::task::spawn_blocking(move || {
+            disk_clone.load_resume(&account, &folder, validity, uid)
+        })
+        .await?
     } else {
         None
     };
-    on_resume(
-        resume
-            .as_ref()
-            .map_or(0, |pending| pending.raw.len() as u64),
-    );
+    let resumed_bytes = resume
+        .as_ref()
+        .map_or(0, |pending| pending.raw.len() as u64);
+    let initial_total = resume.as_ref().map(|pending| pending.total);
+    on_progress(body_download::FlightProgress {
+        received: resumed_bytes,
+        total: initial_total,
+        resumed: resumed_bytes,
+    });
+    if let Some(ref leader) = leader_opt {
+        leader.report_progress(resumed_bytes, initial_total, resumed_bytes);
+    }
+    let leader_ref = leader_opt.as_ref();
     let result = body_download::fetch_controlled(
         session,
         key.3,
@@ -2832,6 +3258,10 @@ where
         resume,
         (origin == body_store::CacheOrigin::Background).then_some(body_store::MAX_FILE),
         |total, date, offset, bytes| {
+            let next_received = (offset + bytes.len()) as u64;
+            if let Some(leader) = leader_ref {
+                leader.report_progress(next_received, Some(total), resumed_bytes);
+            }
             let disk = disk.clone();
             let ticket = ticket.clone();
             let (_, folder, validity, uid) = key.clone();
@@ -2873,13 +3303,37 @@ where
             .await;
         }
     }
-    let (raw, date) = result?;
-    let raw = Arc::new(raw);
+    let (raw, date) = match leader_opt {
+        Some(leader) => leader.finish(result)?,
+        None => {
+            let (raw_vec, date) = result?;
+            (Arc::new(raw_vec), date)
+        }
+    };
     if let (Some(disk), Some(ticket)) = (disk.clone(), ticket.clone()) {
-        let (_, folder, validity, uid) = key.clone();
+        let (account, folder, validity, uid) = key.clone();
         let raw = raw.clone();
-        // 后台写盘，不让用户等（偶尔还要清理旧缓存）
+        // 后台写盘，不让用户等（超上限时先按星标/未读权重淘汰低优缓存）
         tokio::task::spawn_blocking(move || {
+            let needed = (raw.len() as u64).saturating_add(8);
+            if disk.room(&account) < needed {
+                let limit = disk.usage(&account).1.saturating_add(disk.room(&account));
+                let flags = search_index
+                    .as_ref()
+                    .map(|idx| idx.important_flags_by_folder_hash(&account))
+                    .unwrap_or_default();
+                disk.prune_weighted(
+                    &account,
+                    None,
+                    (limit / 10 * 9).saturating_sub(needed),
+                    |fh, v, u| {
+                        flags
+                            .get(&(fh.to_string(), v, u))
+                            .copied()
+                            .unwrap_or((true, false))
+                    },
+                );
+            }
             if disk
                 .put_with_ticket(&ticket, &folder, validity, uid, &raw, date)
                 .unwrap_or(false)
@@ -2896,7 +3350,7 @@ where
     {
         cache.insert(key, raw.clone(), date);
     }
-    Ok((raw, date))
+    Ok(((raw, date), false))
 }
 
 /// 邮件大小（RFC822.SIZE）；服务器没给就是 None。
@@ -2921,7 +3375,8 @@ where
     }))
 }
 
-// 每次操作重新确认文件夹代际，再访问缓存；引用来源必须保持原代际。
+// 每次操作确认文件夹代际，再访问缓存；同一连接已选中同目录且代际一致时零 RTT 复用。
+#[cfg(test)]
 async fn read_raw<T>(
     session: &mut async_imap::Session<T>,
     cache: &Mutex<BodyCache>,
@@ -2934,11 +3389,40 @@ async fn read_raw<T>(
 where
     T: lanes::Stream,
 {
+    read_raw_selected(
+        session,
+        cache,
+        account_id,
+        folder,
+        uid,
+        peek,
+        expected_validity,
+        None,
+    )
+    .await
+}
+
+async fn read_raw_selected<T>(
+    session: &mut async_imap::Session<T>,
+    cache: &Mutex<BodyCache>,
+    account_id: &str,
+    folder: &str,
+    uid: u32,
+    peek: bool,
+    expected_validity: Option<u32>,
+    cached_selected: Option<u32>,
+) -> Result<(Arc<Vec<u8>>, i64, u32)>
+where
+    T: lanes::Stream,
+{
     use download_protocol::checked_command;
     if uid == 0 {
         bail!("邮件位置无效，请刷新后重试");
     }
-    let validity = select_validity(session, folder).await?;
+    let validity = match cached_selected {
+        Some(v) if expected_validity.is_none_or(|e| e == v) => v,
+        _ => select_validity(session, folder).await?,
+    };
     if expected_validity.is_some_and(|expected| expected != validity) {
         bail!("原邮件文件夹已发生变化，请重新打开原邮件后重试");
     }
@@ -2957,7 +3441,23 @@ where
         }
         return Ok((raw, date, validity));
     }
-    let (raw, date) = download_body(session, cache, key, peek).await?;
+    let ((raw, date), joined_follower) = download_body_inner(
+        session,
+        cache,
+        key,
+        peek,
+        |_| {},
+        body_store::CacheOrigin::Interactive,
+    )
+    .await?;
+    if !peek && joined_follower {
+        timeout(
+            OP_TIMEOUT,
+            checked_command(session, &format!("UID STORE {uid} +FLAGS.SILENT (\\Seen)")),
+        )
+        .await
+        .context("标记邮件已读超时")??;
+    }
     Ok((raw, date, validity))
 }
 
@@ -3097,6 +3597,7 @@ enum OpenedBody {
 
 /// 用户点开邮件时只读取信（PEEK）。完整缓存优先；大邮件默认只取正文，
 /// 用户请求图片和附件时才继续下载整封。
+#[cfg(test)]
 async fn read_opened<T>(
     session: &mut async_imap::Session<T>,
     cache: &Mutex<BodyCache>,
@@ -3109,11 +3610,40 @@ async fn read_opened<T>(
 where
     T: lanes::Stream,
 {
+    read_opened_selected(
+        session,
+        cache,
+        key,
+        text_first,
+        download_full,
+        expected_validity,
+        None,
+        emit,
+    )
+    .await
+}
+
+async fn read_opened_selected<T>(
+    session: &mut async_imap::Session<T>,
+    cache: &Mutex<BodyCache>,
+    key: (&str, &str, u32),
+    text_first: bool,
+    download_full: bool,
+    expected_validity: Option<u32>,
+    cached_selected: Option<u32>,
+    emit: impl Fn(Opened),
+) -> Result<OpenedBody>
+where
+    T: lanes::Stream,
+{
     let (account_id, folder, uid) = key;
     if uid == 0 {
         bail!("邮件位置无效，请刷新后重试");
     }
-    let validity = select_validity(session, folder).await?;
+    let validity = match cached_selected {
+        Some(v) if expected_validity.is_none_or(|e| e == v) => v,
+        _ => select_validity(session, folder).await?,
+    };
     if expected_validity.is_some_and(|expected| expected != validity) {
         bail!("原邮件文件夹已发生变化，请刷新后重新选择");
     }
@@ -3152,6 +3682,7 @@ where
 }
 
 /// 预取：不大的邮件先下到缓存里（不标已读），返回这次有没有下载。
+#[cfg(test)]
 async fn prefetch_raw<T>(
     session: &mut async_imap::Session<T>,
     cache: &Mutex<BodyCache>,
@@ -3163,16 +3694,42 @@ async fn prefetch_raw<T>(
 where
     T: lanes::Stream,
 {
+    prefetch_raw_selected(
+        session, cache, account_id, folder, uid, max_size, None, None,
+    )
+    .await
+    .map(|(done, _)| done)
+}
+
+async fn prefetch_raw_selected<T>(
+    session: &mut async_imap::Session<T>,
+    cache: &Mutex<BodyCache>,
+    account_id: &str,
+    folder: &str,
+    uid: u32,
+    max_size: u32,
+    expected_validity: Option<u32>,
+    cached_selected: Option<u32>,
+) -> Result<(bool, u32)>
+where
+    T: lanes::Stream,
+{
     if uid == 0 {
-        return Ok(false);
+        return Ok((false, 0));
     }
-    let validity = select_validity(session, folder).await?;
+    let validity = match cached_selected {
+        Some(v) if expected_validity.is_none_or(|e| e == v) => v,
+        _ => select_validity(session, folder).await?,
+    };
+    if expected_validity.is_some_and(|expected| expected != validity) {
+        return Ok((false, validity));
+    }
     let key = (account_id.to_string(), folder.to_string(), validity, uid);
     if cached_body_with_origin(cache, &key, body_store::CacheOrigin::Background)
         .await
         .is_some()
     {
-        return Ok(false);
+        return Ok((false, validity));
     }
     let info = timeout(
         OP_TIMEOUT,
@@ -3193,7 +3750,7 @@ where
         _ => None,
     });
     let Some((size, date)) = info else {
-        return Ok(false);
+        return Ok((false, validity));
     };
     let disk = cache.lock().unwrap().disk.clone();
     if size > max_size
@@ -3201,7 +3758,7 @@ where
             .as_ref()
             .is_some_and(|disk| !disk.background_allowed(account_id, date))
     {
-        return Ok(false);
+        return Ok((false, validity));
     }
     download_body_with_origin(
         session,
@@ -3212,7 +3769,7 @@ where
         body_store::CacheOrigin::Background,
     )
     .await?;
-    Ok(true)
+    Ok((true, validity))
 }
 
 /// 已经点开了别的邮件，排队中的这封不用再下
@@ -3258,8 +3815,13 @@ async fn fetch_raw(
             ticket,
             state.with_reader(account_id, |c, acct| {
                 Box::pin(async move {
-                    c.selected = None;
-                    let result = read_raw(
+                    let cached_selected = c
+                        .selected
+                        .as_ref()
+                        .filter(|sel| imap::mailbox_eq(&sel.folder, &folder))
+                        .map(|sel| sel.uid_validity);
+                    c.clear_selected();
+                    let result = read_raw_selected(
                         &mut c.s,
                         &cache,
                         &mail_ref::namespace(&acct.id, acct.receive_epoch),
@@ -3267,9 +3829,10 @@ async fn fetch_raw(
                         uid,
                         peek,
                         expected_validity,
+                        cached_selected,
                     )
                     .await?;
-                    c.selected = Some(folder);
+                    c.set_selected(folder, result.2);
                     Ok(result)
                 })
             }),
@@ -3293,6 +3856,57 @@ async fn open_raw(
     let (turn, app) = (open.turn, open.app.clone());
     let expected_validity = open.expected_validity;
     let download_full = open.download_full;
+    if let Some(disk) = state.body_store()
+        && let Ok(storage) = state.receive_namespace(account_id)
+        && let Some(v) = expected_validity
+            .or_else(|| state.known_body_validity(account_id, &folder))
+            .filter(|&v| v > 0)
+    {
+        // 前景提权：若后台 cache_arrival 正在拉取同一封邮件，立即免除 wait_idle 全速下载；
+        // 若预期代际已确认，直接在进入读信通道前合并在途下载并实时转发进度，杜绝双连接与 .partial 冲突。
+        disk.singleflight().promote(&storage, &folder, v, uid);
+        if expected_validity == Some(v)
+            && let Some(follower) = disk
+                .singleflight()
+                .join_if_in_flight(&storage, &folder, v, uid, true)
+        {
+            let progress_app = app.clone();
+            let progress_folder = folder.clone();
+            let joined = tokio::select! {
+                res = follower.wait_with_progress(|prog| {
+                    sync::emit(
+                        &progress_app,
+                        Event::MessageProgress {
+                            account_id,
+                            folder: &progress_folder,
+                            uid,
+                            uid_validity: Some(v),
+                            received: prog.received,
+                            total: prog.total,
+                            resumed: prog.resumed > 0,
+                        },
+                    );
+                }) => Some(res),
+                _ = turns.superseded(account_id, turn) => None,
+            };
+            match joined {
+                None => return Err(Superseded.into()),
+                Some(Ok((raw, date))) if offline::validate_cached_body(&raw).is_ok() => {
+                    let key = (storage, folder, v, uid);
+                    let mut guard = cache.lock().unwrap();
+                    if open
+                        .cache_ticket
+                        .as_ref()
+                        .is_none_or(|t| disk.ticket_valid(t, date))
+                    {
+                        guard.insert(key, raw.clone(), date);
+                    }
+                    return Ok(OpenedBody::Complete(raw, date, v));
+                }
+                Some(Ok(_)) | Some(Err(_)) => {}
+            }
+        }
+    }
     CACHE_WRITE_TICKET
         .scope(
             open.cache_ticket.clone(),
@@ -3302,13 +3916,40 @@ async fn open_raw(
                         // 不报错：报错会丢掉这条连接
                         return Ok(None);
                     }
-                    c.selected = None;
+                    let cached_selected = c
+                        .selected
+                        .as_ref()
+                        .filter(|sel| imap::mailbox_eq(&sel.folder, &folder))
+                        .map(|sel| sel.uid_validity);
+                    c.clear_selected();
                     let received = c.s.get_ref().received();
                     let total = Mutex::new(None);
                     let resumed = std::sync::atomic::AtomicU64::new(0);
+                    let report = |current_received| {
+                        let resumed_bytes = resumed.load(Ordering::Relaxed);
+                        sync::emit(
+                            &app,
+                            Event::MessageProgress {
+                                account_id: &acct.id,
+                                folder: &folder,
+                                uid,
+                                uid_validity: expected_validity,
+                                received: current_received + resumed_bytes,
+                                total: *total.lock().unwrap(),
+                                resumed: resumed_bytes > 0,
+                            },
+                        )
+                    };
+                    let emit_counter = received.clone();
                     let emit = |opened| match opened {
-                        Opened::Size(size) => *total.lock().unwrap() = Some(size),
-                        Opened::Resumed(received) => resumed.store(received, Ordering::Relaxed),
+                        Opened::Size(size) => {
+                            *total.lock().unwrap() = Some(size);
+                            report(emit_counter.load(Ordering::Relaxed));
+                        }
+                        Opened::Resumed(bytes) => {
+                            resumed.store(bytes, Ordering::Relaxed);
+                            report(emit_counter.load(Ordering::Relaxed));
+                        }
                         Opened::Partial(view) => sync::emit(
                             &app,
                             Event::MessagePartial {
@@ -3319,38 +3960,32 @@ async fn open_raw(
                             },
                         ),
                     };
-                    let report = |received| {
-                        sync::emit(
-                            &app,
-                            Event::MessageProgress {
-                                account_id: &acct.id,
-                                folder: &folder,
-                                uid,
-                                uid_validity: expected_validity,
-                                received: received + resumed.load(Ordering::Relaxed),
-                                total: *total.lock().unwrap(),
-                            },
-                        )
-                    };
                     let storage = mail_ref::namespace(&acct.id, acct.receive_epoch);
-                    let read = read_opened(
+                    let read = read_opened_selected(
                         &mut c.s,
                         &cache,
                         (&storage, &folder, uid),
                         text_first,
                         download_full,
                         expected_validity,
+                        cached_selected,
                         emit,
                     );
                     let result = tokio::select! {
                         result = lanes::with_progress(received, report, read) => result?,
                         _ = turns.superseded(&acct.id, turn) => {
-                            // run() discards this connection with its unfinished
-                            // literal; the next mail must not queue behind it.
-                            return Err(Superseded.into());
+                            // run() retires this connection asynchronously with a fast LOGOUT
+                            // so the next mail never queues behind an unfinished literal.
+                            return Err(lanes::RetireOnCancel(lanes::SupersededMarker).into());
                         }
                     };
-                    c.selected = Some(folder);
+                    let selected_validity = match &result {
+                        OpenedBody::Complete(_, _, v) => Some(*v),
+                        OpenedBody::Partial(view) => view.uid_validity,
+                    };
+                    if let Some(v) = selected_validity.filter(|&v| v > 0) {
+                        c.set_selected(folder, v);
+                    }
                     Ok(Some(result))
                 })
             }),
@@ -3523,35 +4158,206 @@ async fn prefetch_message(
     {
         return Ok(false);
     }
-    // 读信连接开不出来时预取会占用命令连接，挡住翻页和摘要，不如不预取
-    if !state.lanes.reader_available(&account_id) {
+    if !state.lanes.reader_available(&account_id) || state.lanes.reader_busy(&account_id) {
         return Ok(false);
     }
+    let max_bytes = state
+        .configured_account(&account_id)
+        .map(|a| a.body_cache.max_mail_bytes())
+        .unwrap_or(PREFETCH_MAX);
     let turn = state.turns.current(&account_id);
     let cache = state.bodies.clone();
     let turns = state.turns.clone();
-    state
+    let res = state
         .with_reader(&account_id, |c, acct| {
             Box::pin(async move {
                 if !turns.is_current(&acct.id, turn) {
                     return Ok(false);
                 }
-                c.selected = None;
-                let done = prefetch_raw(
+                let cached_selected = c
+                    .selected
+                    .as_ref()
+                    .filter(|sel| imap::mailbox_eq(&sel.folder, &folder))
+                    .map(|sel| sel.uid_validity);
+                c.clear_selected();
+                let storage = mail_ref::namespace(&acct.id, acct.receive_epoch);
+                let fut = prefetch_raw_selected(
                     &mut c.s,
                     &cache,
-                    &mail_ref::namespace(&acct.id, acct.receive_epoch),
+                    &storage,
                     &folder,
                     uid,
-                    PREFETCH_MAX,
-                )
-                .await?;
-                c.selected = Some(folder);
+                    max_bytes,
+                    None,
+                    cached_selected,
+                );
+                let (done, validity) = tokio::select! {
+                    r = fut => r?,
+                    _ = turns.superseded(&acct.id, turn) => {
+                        return Err(lanes::RetireOnCancel(lanes::SupersededMarker).into());
+                    }
+                };
+                if validity > 0 {
+                    c.set_selected(folder, validity);
+                }
                 Ok(done)
             })
         })
-        .await
-        .map_err(err)
+        .await;
+    match res {
+        Ok(done) => Ok(done),
+        Err(e) if e.is::<lanes::RetireOnCancel<lanes::SupersededMarker>>() => Ok(false),
+        Err(e) => Err(err(e)),
+    }
+}
+
+/// 悬停或选中后预取整封邮件并预解析为 `MessageView`：
+/// 1) 本地已缓存时免锁 <2ms 直接返回 `Some(MessageView)`（零 IMAP 请求）；
+/// 2) 未缓存时仅在读信连接空闲时礼让预取，且一旦用户点击新邮件立即 0ms 中断让路。
+#[tauri::command]
+async fn prefetch_message_view(
+    state: State<'_, AppState>,
+    source: mail_ref::MessageRef,
+) -> CmdResult<Option<MessageView>> {
+    if source.validate().is_err()
+        || source.folder == drafts::LOCAL_DRAFTS
+        || source.folder == outbox::OUTBOX
+    {
+        return Ok(None);
+    }
+    let Ok(acct) = state.configured_account(&source.account_id) else {
+        return Ok(None);
+    };
+    if acct.receive_protocol == config::ReceiveProtocol::Pop3
+        || acct.receive_epoch != source.receive_epoch
+    {
+        return Ok(None);
+    }
+    let storage = mail_ref::namespace(&source.account_id, source.receive_epoch);
+    let key = (
+        storage.clone(),
+        source.folder.clone(),
+        source.uid_validity,
+        source.uid,
+    );
+    if let Some((raw, date)) = cached_body_inner(
+        &state.bodies,
+        &key,
+        body_store::CacheOrigin::Interactive,
+        false,
+    )
+    .await
+        && offline::validate_cached_body(&raw).is_ok()
+    {
+        return parse_or_cached_view(&state.bodies, &key, &raw, date, source.uid_validity)
+            .map(Some)
+            .map_err(err);
+    }
+    let turn = state.turns.current(&source.account_id);
+    if let Some(disk) = state.body_store()
+        && let Some(follower) = disk.singleflight().join_if_in_flight(
+            &storage,
+            &source.folder,
+            source.uid_validity,
+            source.uid,
+            false,
+        )
+    {
+        let joined = tokio::select! {
+            res = follower.wait() => Some(res),
+            _ = state.turns.superseded(&source.account_id, turn) => None,
+        };
+        if let Some(Ok((raw, date))) = joined
+            && offline::validate_cached_body(&raw).is_ok()
+        {
+            state
+                .bodies
+                .lock()
+                .unwrap()
+                .insert(key.clone(), raw.clone(), date);
+            return parse_or_cached_view(&state.bodies, &key, &raw, date, source.uid_validity)
+                .map(Some)
+                .map_err(err);
+        }
+        return Ok(None);
+    }
+    if !state.lanes.reader_available(&source.account_id)
+        || state.lanes.reader_busy(&source.account_id)
+    {
+        return Ok(None);
+    }
+    let max_bytes = acct.body_cache.max_mail_bytes();
+    let cache = state.bodies.clone();
+    let turns = state.turns.clone();
+    let folder = source.folder.clone();
+    let uid = source.uid;
+    let expected_validity = source.uid_validity;
+    let fetched = state
+        .with_reader(&source.account_id, |c, current_acct| {
+            Box::pin(async move {
+                if !turns.is_current(&current_acct.id, turn)
+                    || current_acct.receive_epoch != source.receive_epoch
+                {
+                    return Ok(false);
+                }
+                let cached_selected = c
+                    .selected
+                    .as_ref()
+                    .filter(|sel| imap::mailbox_eq(&sel.folder, &folder))
+                    .map(|sel| sel.uid_validity);
+                c.clear_selected();
+                let storage = mail_ref::namespace(&current_acct.id, current_acct.receive_epoch);
+                let fut = prefetch_raw_selected(
+                    &mut c.s,
+                    &cache,
+                    &storage,
+                    &folder,
+                    uid,
+                    max_bytes,
+                    Some(expected_validity),
+                    cached_selected,
+                );
+                let (done, validity) = tokio::select! {
+                    r = fut => r?,
+                    _ = turns.superseded(&current_acct.id, turn) => {
+                        return Err(lanes::RetireOnCancel(lanes::SupersededMarker).into());
+                    }
+                };
+                if validity > 0 {
+                    c.set_selected(folder, validity);
+                }
+                Ok(done)
+            })
+        })
+        .await;
+    match fetched {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(e) if e.is::<lanes::RetireOnCancel<lanes::SupersededMarker>>() => return Ok(None),
+        Err(_) => return Ok(None),
+    }
+    if let Some((raw, date)) = cached_body_inner(
+        &state.bodies,
+        &key,
+        body_store::CacheOrigin::Interactive,
+        false,
+    )
+    .await
+        && offline::validate_cached_body(&raw).is_ok()
+    {
+        return parse_or_cached_view(&state.bodies, &key, &raw, date, source.uid_validity)
+            .map(Some)
+            .map_err(err);
+    }
+    Ok(None)
+}
+
+/// 前端监听到浏览器 online/offline 或网络切换事件时通知后端立即失效半开旧连接并唤醒收信。
+#[tauri::command]
+fn notify_network_change(state: State<'_, AppState>) -> CmdResult<()> {
+    state.lanes.bump_network_epoch();
+    let _ = state.wake.send(());
+    Ok(())
 }
 
 /// 打开一封邮件（同时标记为已读）
@@ -3595,7 +4401,9 @@ async fn get_message(
         let (app, account_id, folder) = (app.clone(), account_id.clone(), folder.clone());
         tauri::async_runtime::spawn(async move {
             let state = app.state::<AppState>();
-            if let Err(e) = store_flag(&state, &account_id, folder, &[uid], "\\Seen", true).await {
+            if let Err(e) =
+                store_flag_low(&state, &account_id, folder, &[uid], "\\Seen", true).await
+            {
                 eprintln!("标记已读失败：{e:#}");
             }
         });
@@ -3605,28 +4413,30 @@ async fn get_message(
     // 真的重建过时把这一代的旧缓存丢掉，下次打开自然重新下载。
     if let Some(validity) = state.known_body_validity(&account_id, &folder) {
         let cache = state.bodies.clone();
-        let key = (
-            state.receive_namespace(&account_id).map_err(err)?,
-            folder.clone(),
-            validity,
-            uid,
-        );
+        let key = (storage.clone(), folder.clone(), validity, uid);
         if let Some((raw, date)) = CACHE_WRITE_TICKET
             .scope(cache_ticket.clone(), cached_body(&cache, &key))
             .await
         {
-            let mut view = imap::parse_message(&raw, date).map_err(err)?;
-            view.uid_validity = Some(validity);
+            let view = parse_or_cached_view(&cache, &key, &raw, date, validity).map_err(err)?;
             // 请求已读回执的邮件先不查服务器的 $MDNSent（那要再连一次）；用户
             // 点了「发送回执」也会再确认一次，不会因为缓存路径重复发送。
             state.record_sender(&account_id, &folder, uid, &view.from.name, &view.from.addr);
-            let (app, account_id, folder) = (app.clone(), account_id.clone(), folder.clone());
+            let (app, account_id, folder, evict_storage) = (
+                app.clone(),
+                account_id.clone(),
+                folder.clone(),
+                storage.clone(),
+            );
             tauri::async_runtime::spawn(async move {
                 let state = app.state::<AppState>();
+                if state.lanes.reader_busy(&account_id) {
+                    return;
+                }
                 let f = folder.clone();
                 let current = state
-                    .with_reader(&account_id, |c, _| {
-                        Box::pin(async move { select_validity(&mut c.s, &f).await })
+                    .with_cmd_low(&account_id, |c, _| {
+                        Box::pin(async move { c.ensure_selected(&f).await })
                     })
                     .await;
                 let Ok(current) = current else { return };
@@ -3634,11 +4444,11 @@ async fn get_message(
                 if current != validity {
                     eprintln!("文件夹 {folder} 的 UIDVALIDITY 变了，清掉旧的本地原文缓存");
                     state.bodies.lock().unwrap().retain(|((a, f, v, _), _)| {
-                        !(a == &account_id && f == &folder && *v == validity)
+                        !(a == &evict_storage && f == &folder && *v == validity)
                     });
                     if let Some(disk) = state.body_store() {
                         tokio::task::spawn_blocking(move || {
-                            disk.remove(&account_id, &folder, None)
+                            disk.remove(&evict_storage, &folder, None)
                         });
                     }
                 }
@@ -3674,8 +4484,9 @@ async fn get_message(
         return Err("未返回完整邮件，请重试下载".into());
     };
     state.remember_body_validity(&account_id, &folder, validity);
-    let mut view = imap::parse_message(&raw, date).map_err(err)?;
-    view.uid_validity = Some(validity);
+    let view_key = (storage, folder.clone(), validity, uid);
+    let mut view =
+        parse_or_cached_view(&state.bodies, &view_key, &raw, date, validity).map_err(err)?;
     state.record_sender(&account_id, &folder, uid, &view.from.name, &view.from.addr);
     // 请求了已读回执的邮件：看看是不是已经回过（别的客户端也会打 $MDNSent 标记）
     if view.receipt_to.is_some() {
@@ -3757,19 +4568,13 @@ async fn schedule_mail(
     let attachments = resolve_attachments(&state, &draft.attachments)
         .await
         .map_err(err)?;
-    let quote = quote.as_deref().map(Vec::as_slice);
-    let (msg, message_id) = smtp::compose(
+    let composed = smtp::compose_send_and_draft_raw(
         &acct,
         &draft,
-        quote,
-        attachments.clone(),
-        smtp::Purpose::Send,
+        quote.as_deref().map(Vec::as_slice),
+        attachments,
     )
     .map_err(err)?;
-    let recipients: Vec<String> = msg.envelope().to().iter().map(|a| a.to_string()).collect();
-    // 取消定时后转成草稿：草稿要保留密送
-    let (draft_msg, _) =
-        smtp::compose(&acct, &draft, quote, attachments, smtp::Purpose::Draft).map_err(err)?;
     let to = [&draft.to, &draft.cc]
         .into_iter()
         .map(|s| s.trim())
@@ -3783,13 +4588,13 @@ async fn schedule_mail(
         compose_revision,
         subject: draft.subject.clone(),
         to,
-        recipients,
-        message_id,
+        recipients: composed.recipients.clone(),
+        message_id: composed.message_id.clone(),
         ..Default::default()
     };
     let item = state
         .outbox
-        .add(item, &msg.formatted(), &draft_msg.formatted())
+        .add(item, &composed.send_raw, composed.draft_raw())
         .map_err(err)?;
     let tokens: Vec<String> = draft
         .attachments
@@ -3912,6 +4717,7 @@ async fn store_draft(state: &AppState, account_id: &str, raw: Vec<u8>) -> Result
             .ok()
             .flatten()
     };
+    let raw = Arc::new(raw);
     if let Some(folder) = server_folder {
         let (r, f, m, a) = (
             raw.clone(),
@@ -3922,11 +4728,13 @@ async fn store_draft(state: &AppState, account_id: &str, raw: Vec<u8>) -> Result
         let saved = state
             .with_cmd(account_id, |c, acct| {
                 Box::pin(async move {
-                    c.selected = None;
+                    c.clear_selected();
                     let saved =
                         drafts::save_on_server(&mut c.s, &a, acct.receive_epoch, &f, &r, &m, None)
                             .await?;
-                    c.selected = Some(f);
+                    if let Some(v) = saved.uid_validity.filter(|&v| v > 0) {
+                        c.set_selected(f, v);
+                    }
                     Ok(saved)
                 })
             })
@@ -3971,6 +4779,7 @@ async fn outbox_worker(app: AppHandle) {
         Ok(n) => eprintln!("{n} 封定时邮件上次发送时被中断，等待用户确认"),
         Err(e) => eprintln!("检查定时邮件失败：{e:#}"),
     }
+    let mut sys_wake = app.state::<AppState>().wake.subscribe();
     loop {
         let due = app
             .state::<AppState>()
@@ -3981,9 +4790,25 @@ async fn outbox_worker(app: AppHandle) {
             let _ = send_scheduled(&app, &item.account_id, item.id, false).await;
         }
         let state = app.state::<AppState>();
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(15)) => {}
-            _ = state.outbox_wake.notified() => {}
+        match state.outbox.next_wake_duration(now_ms()) {
+            Some(wait) => {
+                let bounded = if wait.is_zero() {
+                    Duration::from_secs(5)
+                } else {
+                    wait.max(Duration::from_millis(100))
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(bounded) => {}
+                    _ = state.outbox_wake.notified() => {}
+                    _ = sys_wake.recv() => {}
+                }
+            }
+            None => {
+                tokio::select! {
+                    _ = state.outbox_wake.notified() => {}
+                    _ = sys_wake.recv() => {}
+                }
+            }
         }
     }
 }
@@ -4084,8 +4909,10 @@ async fn mark_receipt_handled(state: &AppState, source: &mail_ref::MessageRef) {
     let marked = state
         .with_cmd(account_id, |c, acct| {
             Box::pin(async move {
-                c.selected = None;
-                let validity = select_validity(&mut c.s, &folder).await?;
+                let mut validity = c.ensure_selected(&folder).await?;
+                if validity != source.uid_validity {
+                    validity = c.force_select(&folder).await?;
+                }
                 source.validate_current(acct.receive_epoch, validity)?;
                 imap::add_keyword(&mut c.s, uid, imap::MDN_SENT).await
             })
@@ -4161,22 +4988,68 @@ async fn store_flag(
     flag: &'static str,
     value: bool,
 ) -> Result<()> {
+    store_flag_inner(state, account_id, folder, uids, flag, value, false).await
+}
+
+async fn store_flag_low(
+    state: &AppState,
+    account_id: &str,
+    folder: String,
+    uids: &[u32],
+    flag: &'static str,
+    value: bool,
+) -> Result<()> {
+    store_flag_inner(state, account_id, folder, uids, flag, value, true).await
+}
+
+async fn store_flag_inner(
+    state: &AppState,
+    account_id: &str,
+    folder: String,
+    uids: &[u32],
+    flag: &'static str,
+    value: bool,
+    low_priority: bool,
+) -> Result<()> {
     let path = folder.clone();
     let set = imap::uid_set(uids);
-    state
-        .with_cmd(account_id, |c, _| {
-            Box::pin(async move {
-                c.select(&path).await?;
-                let op = format!("{}FLAGS.SILENT ({flag})", if value { "+" } else { "-" });
-                timeout(
-                    OP_TIMEOUT,
-                    download_protocol::checked_command(&mut c.s, &format!("UID STORE {set} {op}")),
-                )
-                .await??;
-                Ok(())
+    if low_priority {
+        state
+            .with_cmd_low(account_id, |c, _| {
+                Box::pin(async move {
+                    c.ensure_selected(&path).await?;
+                    let op = format!("{}FLAGS.SILENT ({flag})", if value { "+" } else { "-" });
+                    timeout(
+                        OP_TIMEOUT,
+                        download_protocol::checked_command(
+                            &mut c.s,
+                            &format!("UID STORE {set} {op}"),
+                        ),
+                    )
+                    .await??;
+                    Ok(())
+                })
             })
-        })
-        .await?;
+            .await?;
+    } else {
+        state
+            .with_cmd(account_id, |c, _| {
+                Box::pin(async move {
+                    c.ensure_selected(&path).await?;
+                    let op = format!("{}FLAGS.SILENT ({flag})", if value { "+" } else { "-" });
+                    timeout(
+                        OP_TIMEOUT,
+                        download_protocol::checked_command(
+                            &mut c.s,
+                            &format!("UID STORE {set} {op}"),
+                        ),
+                    )
+                    .await??;
+                    Ok(())
+                })
+            })
+            .await?;
+    }
     // 列表和搜索结果直接读本地索引，标记变了要马上写回去
     state.index_set_flags(
         account_id,
@@ -4292,10 +5165,11 @@ async fn move_messages(
     // 本地索引里的列表立即去掉移走的邮件（目标文件夹不一定已经建过索引）
     state.index_remove(&account_id, &folder, &uids);
 
+    let storage = state.receive_namespace(&account_id).map_err(err)?;
     let disk = {
         let mut bodies = state.bodies.lock().unwrap();
         bodies.retain(|((account, path, _, uid), _)| {
-            account != &account_id
+            account != &storage
                 || !((imap::mailbox_eq(path, &folder) && uids.contains(uid))
                     || target.as_deref().is_some_and(|t| imap::mailbox_eq(path, t)))
         });
@@ -4303,7 +5177,7 @@ async fn move_messages(
     };
     // 磁盘上按 UIDVALIDITY+UID 存，目标文件夹里原有的不会被新邮件冒用，只删移走的
     if let Some(disk) = disk {
-        disk.remove(&account_id, &folder, Some(&uids));
+        disk.remove(&storage, &folder, Some(&uids));
     }
     let source_inbox = folder.eq_ignore_ascii_case("INBOX");
     let target_inbox = target
@@ -4335,8 +5209,7 @@ async fn refresh_live_inbox(state: &AppState, account_id: &str) {
         let refreshed = state
             .with_cmd(account_id, |c, acct| {
                 Box::pin(async move {
-                    c.selected = None;
-                    let validity = select_validity(&mut c.s, "INBOX").await?;
+                    let validity = c.force_select("INBOX").await?;
                     let uids = imap::page_uids(&mut c.s, None).await?;
                     let mut inbox = if uids.is_empty() {
                         Vec::new()
@@ -4348,7 +5221,7 @@ async fn refresh_live_inbox(state: &AppState, account_id: &str) {
                         m.receive_epoch = acct.receive_epoch;
                         m.uid_validity = validity;
                     }
-                    let unread = imap::unseen_count(&mut c.s).await?;
+                    let unread = imap::inbox_unseen_count(&mut c.s).await?;
                     Ok((inbox, unread, validity))
                 })
             })
@@ -4425,7 +5298,7 @@ async fn thread_messages(
     let hint = hint.filter(|h| !h.message_id.is_empty());
     let index = state.search_index().map_err(err)?.clone();
     let (mails, refused) = state
-        .with_cmd(&account_id, |c, acct| {
+        .with_cmd_low(&account_id, |c, acct| {
             Box::pin(async move {
                 // 界面已经有这封的会话信息时不用再读一遍
                 let open = match hint {
@@ -4439,7 +5312,7 @@ async fn thread_messages(
                         ..Default::default()
                     },
                     None => {
-                        c.select(&folder).await?;
+                        c.ensure_selected(&folder).await?;
                         imap::fetch_summaries(&mut c.s, &uid.to_string(), &acct.id, &folder)
                             .await?
                             .into_iter()
@@ -4448,7 +5321,7 @@ async fn thread_messages(
                     }
                 };
                 // collect 会 EXAMINE 别的文件夹
-                c.selected = None;
+                c.clear_selected();
                 let found = threads::collect_indexed(
                     &mut c.s,
                     &acct.id,
@@ -4575,9 +5448,7 @@ async fn run_rules(
     let report = state
         .with_cmd(&account_id, |c, acct| {
             Box::pin(async move {
-                c.selected = None;
-                let validity = select_validity(&mut c.s, "INBOX").await?;
-                c.selected = Some("INBOX".into());
+                let validity = c.force_select("INBOX").await?;
                 let found = timeout(
                     OP_TIMEOUT * 2,
                     download_protocol::checked_command(&mut c.s, "UID SEARCH UNDELETED"),
@@ -4672,19 +5543,23 @@ async fn run_rules(
     state.index_set_flags(&account_id, "INBOX", &read, Some(true), None);
     state.index_set_flags(&account_id, "INBOX", &flagged, None, Some(true));
     if report.matched > 0 {
-        let disk = {
-            let mut bodies = state.bodies.lock().unwrap();
-            bodies.retain(|((account, folder, _, _), _)| {
-                account != &account_id || !imap::mailbox_eq(folder, "INBOX")
-            });
-            bodies.disk.clone()
-        };
-        if let Some(disk) = disk {
-            disk.remove(
-                &account_id,
-                "INBOX",
-                Some(&moved.iter().map(|m| m.uid).collect::<Vec<_>>()),
-            );
+        let moved_uids: Vec<u32> = moved.iter().map(|m| m.uid).collect();
+        if !moved_uids.is_empty()
+            && let Ok(storage) = state.receive_namespace(&account_id)
+        {
+            let moved_set: std::collections::HashSet<u32> = moved_uids.iter().copied().collect();
+            let disk = {
+                let mut bodies = state.bodies.lock().unwrap();
+                bodies.retain(|((account, folder, _, uid), _)| {
+                    !(account == &storage
+                        && imap::mailbox_eq(folder, "INBOX")
+                        && moved_set.contains(uid))
+                });
+                bodies.disk.clone()
+            };
+            if let Some(disk) = disk {
+                disk.remove(&storage, "INBOX", Some(&moved_uids));
+            }
         }
         refresh_live_inbox(&state, &account_id).await;
     }
@@ -4902,7 +5777,7 @@ fn attachment_received_date(state: &AppState, source: &mail_ref::MessageRef) -> 
     );
     let bodies = state.bodies.lock().unwrap();
     bodies
-        .get(&key)
+        .peek(&key)
         .map(|(_, date)| date)
         .or_else(|| {
             bodies.disk.as_ref()?.received_date(
@@ -5176,15 +6051,82 @@ async fn save_attachment(
     Ok(path.display().to_string())
 }
 
-/// 双击正文图片：写到系统临时目录 `mailbeacon-images/`，再用默认程序打开（与附件双击同链路）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchedMailImage {
+    pub data_url: String,
+    pub mime: String,
+}
+
+const INLINE_IMAGE_MAX_BYTES: usize = 20 * 1024 * 1024;
+
+fn resolve_account_proxy(
+    state: &AppState,
+    account_id: Option<&str>,
+) -> Result<Option<(config::ProxyConfig, Option<String>)>, String> {
+    let Some(id) = account_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let acct = {
+        let store = state.store.lock().unwrap();
+        store.get(id).cloned()
+    };
+    let Some(acct) = acct else {
+        return Ok(None);
+    };
+    if !acct.proxy.enabled {
+        return Ok(None);
+    }
+    let proxy_pass = state
+        .secrets
+        .lock()
+        .unwrap()
+        .get(id)
+        .and_then(|s| s.proxy_password().map(str::to_string));
+    if acct.proxy.has_password && proxy_pass.is_none() {
+        return Err("无法读取该邮箱的代理密码，请在设置中重新保存代理配置".into());
+    }
+    Ok(Some((acct.proxy, proxy_pass)))
+}
+
+/// 经后端按账号独立代理与 SSRF 校验拉取远程邮件图片，返回 dataUrl 与真实 MIME。
+#[tauri::command]
+async fn fetch_mail_image(
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+    url: String,
+) -> CmdResult<FetchedMailImage> {
+    use base64::Engine;
+    let proxy_pair = resolve_account_proxy(&state, account_id.as_deref())?;
+    let proxy_ref = proxy_pair
+        .as_ref()
+        .map(|(cfg, pass)| (cfg, pass.as_deref()));
+    let fetched = remote_image::fetch_image(&url, INLINE_IMAGE_MAX_BYTES, proxy_ref).await?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&fetched.bytes);
+    Ok(FetchedMailImage {
+        data_url: format!("data:{};base64,{encoded}", fetched.mime),
+        mime: fetched.mime,
+    })
+}
+
+/// 打开正文图片：通过 `private_fs` 落到应用私有缓存目录 `inline-images/`（0700/0600、按 SHA-256 去重），再用系统默认程序打开。
 #[tauri::command]
 async fn open_inline_image(
     #[allow(unused_variables)] app: AppHandle,
+    state: State<'_, AppState>,
     src: String,
-) -> CmdResult<String> {
-    let path = tokio::task::spawn_blocking(move || materialize_inline_image(&src))
-        .await
-        .map_err(|e| format!("打开图片失败：{e}"))??;
+    account_id: Option<String>,
+) -> CmdResult<()> {
+    let proxy_pair = resolve_account_proxy(&state, account_id.as_deref())?;
+    let proxy_ref = proxy_pair
+        .as_ref()
+        .map(|(cfg, pass)| (cfg, pass.as_deref()));
+    let (bytes, _mime, ext) = resolve_inline_image_payload(&src, proxy_ref).await?;
+    let store_root = state.store.lock().unwrap().dir().to_path_buf();
+    let path =
+        tokio::task::spawn_blocking(move || materialize_inline_image(&store_root, &ext, &bytes))
+            .await
+            .map_err(|e| format!("打开图片失败：{e}"))??;
     #[cfg(target_os = "macos")]
     {
         let open_path = path.clone();
@@ -5196,99 +6138,173 @@ async fn open_inline_image(
     app.opener()
         .open_path(path.display().to_string(), None::<&str>)
         .map_err(|e| format!("打开图片失败：{e}"))?;
-    Ok(path.display().to_string())
+    Ok(())
 }
 
-const INLINE_IMAGE_TEMP_DIR: &str = "mailbeacon-images";
-const INLINE_IMAGE_MAX_BYTES: usize = 20 * 1024 * 1024;
+/// 将阅读器中的 `data:image/...` 或 `http(s)://...` 图片保存到系统「下载」目录（自动处理同名冲突如 `image (1).png`）。
+#[tauri::command]
+async fn save_inline_image(
+    state: State<'_, AppState>,
+    src: String,
+    account_id: Option<String>,
+    suggested_name: Option<String>,
+) -> CmdResult<String> {
+    let proxy_pair = resolve_account_proxy(&state, account_id.as_deref())?;
+    let proxy_ref = proxy_pair
+        .as_ref()
+        .map(|(cfg, pass)| (cfg, pass.as_deref()));
+    let (bytes, mime, ext) = resolve_inline_image_payload(&src, proxy_ref).await?;
+    let dir = dirs::download_dir()
+        .or_else(dirs::home_dir)
+        .ok_or_else(|| "找不到系统下载文件夹".to_string())?;
+    let src_owned = src.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        save_inline_image_to_dir(
+            &dir,
+            suggested_name.as_deref(),
+            &src_owned,
+            &mime,
+            &ext,
+            &bytes,
+        )
+    })
+    .await
+    .map_err(|e| format!("保存图片失败：{e}"))??;
+    Ok(saved.display().to_string())
+}
 
-/// 把 data: / http(s) 图片落到 `temp_dir()/mailbeacon-images/`。
-fn materialize_inline_image(src: &str) -> Result<PathBuf, String> {
-    let (bytes, ext) = inline_image_bytes(src.trim())?;
+fn materialize_inline_image(
+    store_root: &std::path::Path,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    if bytes.is_empty() {
+        return Err("图片内容为空".into());
+    }
     if bytes.len() > INLINE_IMAGE_MAX_BYTES {
         return Err("图片太大，无法打开".into());
     }
-    let dir = std::env::temp_dir().join(INLINE_IMAGE_TEMP_DIR);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败：{e}"))?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path = dir.join(format!("img-{}-{stamp}.{ext}", std::process::id()));
-    std::fs::write(&path, &bytes).map_err(|e| format!("写入临时图片失败：{e}"))?;
-    Ok(path)
+    cache_cleanup::materialize_private_inline_image(store_root, ext, bytes)
+        .map_err(|e| format!("{e:#}"))
 }
 
-fn inline_image_bytes(src: &str) -> Result<(Vec<u8>, String), String> {
-    if src.len() >= 5 && src[..5].eq_ignore_ascii_case("data:") {
+async fn resolve_inline_image_payload(
+    src: &str,
+    proxy: Option<(&config::ProxyConfig, Option<&str>)>,
+) -> Result<(Vec<u8>, String, String), String> {
+    let trimmed = src.trim();
+    if trimmed.is_empty() {
+        return Err("不支持打开这种图片地址".into());
+    }
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
         let (content_type, data) =
-            html_mail::decode_data_url(src).ok_or_else(|| "无法解析内嵌图片".to_string())?;
-        return Ok((data, image_ext_for(&content_type, src, &[])));
+            html_mail::decode_any_image_data_url(trimmed, INLINE_IMAGE_MAX_BYTES)
+                .ok_or_else(|| "无法解析内嵌图片".to_string())?;
+        let ext = image_ext_for(&content_type, trimmed, &data);
+        return Ok((data, content_type, ext));
     }
-    let Ok(url) = tauri::Url::parse(src) else {
-        return Err("不支持打开这种图片地址".into());
-    };
-    match url.scheme() {
-        "http" | "https" => {}
-        _ => return Err("不支持打开这种图片地址".into()),
-    }
-    if url
-        .host_str()
-        .is_some_and(|h| h.trim_end_matches('.') == "tauri.localhost")
-    {
-        return Err("不支持打开这种图片地址".into());
-    }
-    let bytes = fetch_remote_image(src)?;
-    Ok((bytes.clone(), image_ext_for("", src, &bytes)))
+    let fetched = remote_image::fetch_image(trimmed, INLINE_IMAGE_MAX_BYTES, proxy).await?;
+    let ext = image_ext_for(&fetched.mime, trimmed, &fetched.bytes);
+    Ok((fetched.bytes, fetched.mime, ext))
 }
 
 fn image_ext_for(content_type: &str, src: &str, bytes: &[u8]) -> String {
-    let ct = content_type.to_ascii_lowercase();
-    if ct == "image/jpeg" || ct == "image/jpg" {
-        return "jpg".into();
-    }
-    if ct == "image/png" {
-        return "png".into();
-    }
-    if ct == "image/gif" {
-        return "gif".into();
-    }
-    if ct == "image/webp" {
-        return "webp".into();
-    }
-    if let Some(sub) = ct.strip_prefix("image/") {
-        if !sub.is_empty() && !sub.contains("svg") {
-            return sub.split('+').next().unwrap_or("bin").into();
-        }
-    }
-    let path = src.split('?').next().unwrap_or(src);
-    let lower = path.to_ascii_lowercase();
-    for ext in ["png", "jpg", "jpeg", "gif", "webp"] {
-        if lower.ends_with(&format!(".{ext}")) {
-            return if ext == "jpeg" {
-                "jpg".into()
-            } else {
-                ext.into()
-            };
-        }
-    }
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n']) {
-        return "png".into();
-    }
-    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        return "jpg".into();
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return "gif".into();
-    }
-    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return "webp".into();
-    }
-    "bin".into()
+    let ct_opt = (!content_type.trim().is_empty()).then_some(content_type);
+    remote_image::image_ext_for_mime_or_url(ct_opt, Some(src), bytes).to_string()
 }
 
-fn fetch_remote_image(url: &str) -> Result<Vec<u8>, String> {
-    remote_image::fetch(url, INLINE_IMAGE_MAX_BYTES)
+fn known_image_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "avif" | "svg"
+    )
+}
+
+fn derive_image_base_name(suggested_name: Option<&str>, src: &str, ext: &str) -> String {
+    let candidate = suggested_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            if src.len() >= 5 && src[..5].eq_ignore_ascii_case("data:") {
+                return None;
+            }
+            let normalized = remote_image::normalize_remote_url_input(src)?;
+            let parsed = reqwest::Url::parse(&normalized).ok()?;
+            let seg = parsed
+                .path_segments()?
+                .rev()
+                .find(|s| !s.trim().is_empty())?;
+            let cleaned = safe_file_name(seg);
+            (cleaned != "附件" && !cleaned.is_empty()).then_some(cleaned)
+        })
+        .unwrap_or_else(|| "image".into());
+
+    let mut clean = safe_file_name(&candidate);
+    if clean.is_empty() || clean == "附件" {
+        clean = "image".into();
+    }
+    let has_valid_ext = clean
+        .rsplit_once('.')
+        .is_some_and(|(stem, e)| !stem.is_empty() && known_image_ext(e));
+    if has_valid_ext {
+        clean
+    } else {
+        format!("{clean}.{ext}")
+    }
+}
+
+fn save_inline_image_to_dir(
+    dir: &std::path::Path,
+    suggested_name: Option<&str>,
+    src: &str,
+    mime: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    use std::io::Write;
+    if bytes.is_empty() {
+        return Err("图片内容为空".into());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建下载目录失败：{e}"))?;
+    let final_ext = if ext.trim().is_empty() {
+        image_ext_for(mime, src, bytes)
+    } else {
+        ext.to_string()
+    };
+    let file_name = derive_image_base_name(suggested_name, src, &final_ext);
+    let (stem, dot_ext) = match file_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (file_name.clone(), String::new()),
+    };
+
+    for attempt in 0..10_000u32 {
+        let candidate_name = if attempt == 0 {
+            file_name.clone()
+        } else {
+            format!("{stem} ({attempt}){dot_ext}")
+        };
+        let candidate_path = dir.join(&candidate_name);
+        if std::fs::symlink_metadata(&candidate_path).is_ok() {
+            continue;
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate_path)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes) {
+                    let _ = std::fs::remove_file(&candidate_path);
+                    return Err(format!("写入图片文件失败：{err}"));
+                }
+                return Ok(candidate_path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("保存图片失败：{err}")),
+        }
+    }
+    Err("下载目录同名图片过多，无法保存".into())
 }
 
 #[tauri::command]
@@ -5570,9 +6586,8 @@ async fn remove_one_draft(state: &AppState, draft: &drafts::DraftRef) -> Result<
     state
         .with_cmd(&draft.account_id, |c, acct| {
             Box::pin(async move {
-                c.selected = None;
+                c.clear_selected();
                 drafts::delete_on_server(&mut c.s, &target, acct.receive_epoch).await?;
-                c.selected = Some(target.folder.clone());
                 Ok(())
             })
         })
@@ -5829,7 +6844,7 @@ async fn save_draft(
         smtp::Purpose::Draft,
     )
     .map_err(err)?;
-    let raw = msg.formatted();
+    let raw = Arc::new(msg.formatted());
     // 切换了发件账号：旧账号里的上一版在新版本存好后删掉。
     let (same_account, other_account) = match previous {
         Some(p) if p.account_id == acct.id => (Some(p), None),
@@ -5853,7 +6868,7 @@ async fn save_draft(
         match state
             .with_cmd(&acct.id, |c, current| {
                 Box::pin(async move {
-                    c.selected = None;
+                    c.clear_selected();
                     let r = drafts::save_on_server(
                         &mut c.s,
                         &account_id,
@@ -5864,7 +6879,9 @@ async fn save_draft(
                         previous.as_ref(),
                     )
                     .await?;
-                    c.selected = Some(folder);
+                    if let Some(v) = r.uid_validity.filter(|&v| v > 0) {
+                        c.set_selected(folder, v);
+                    }
                     Ok(r)
                 })
             })
@@ -5926,17 +6943,54 @@ async fn save_to_sent(state: &AppState, id: &str, message_id: &str, raw: Vec<u8>
     let Some(sent) = state.folder_by_role(id, "sent").await? else {
         bail!("没有已发送文件夹")
     };
+    let raw = Arc::new(raw);
+    let raw_for_cmd = raw.clone();
+    let sent_for_cmd = sent.clone();
     let mid = message_id.to_string();
-    state
-        .with_cmd(id, |c, _| {
+    let located = state
+        .with_cmd(id, |c, acct| {
             Box::pin(async move {
-                c.select(&sent).await?;
-                imap::ensure_saved(&mut c.s, &sent, &mid, &raw)
-                    .await
-                    .map(|_| ())
+                let selected_validity = c.ensure_selected(&sent_for_cmd).await?;
+                let (_, uid_info) =
+                    imap::ensure_saved_with_uid(&mut c.s, &sent_for_cmd, &mid, &raw_for_cmd)
+                        .await?;
+                let resolved = uid_info.map(|(v, uid)| {
+                    (
+                        mail_ref::namespace(&acct.id, acct.receive_epoch),
+                        if v > 0 { v } else { selected_validity },
+                        uid,
+                    )
+                });
+                Ok(resolved)
             })
         })
-        .await
+        .await?;
+    // 若拿到了 APPENDUID 或既有邮件 UID，立即预热本地内存与磁盘缓存，点击已发送免重复下载。
+    if let Some((storage, validity, uid)) = located.filter(|(_, v, u)| *v > 0 && *u > 0) {
+        let now = now_ms();
+        let disk = state.body_store();
+        let ticket = body_write_ticket(
+            disk.as_ref(),
+            &storage,
+            body_store::CacheOrigin::Interactive,
+        );
+        if let (Some(disk), Some(ticket)) = (disk.clone(), ticket.clone()) {
+            let folder = sent.clone();
+            let raw_disk = raw.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = disk.put_with_ticket(&ticket, &folder, validity, uid, &raw_disk, now);
+            });
+        }
+        let mut bodies = state.bodies.lock().unwrap();
+        if disk
+            .as_ref()
+            .zip(ticket.as_ref())
+            .is_none_or(|(disk, ticket)| disk.ticket_valid(ticket, now))
+        {
+            bodies.insert((storage, sent, validity, uid), raw, now);
+        }
+    }
+    Ok(())
 }
 
 /// Dock 图标上的未读数，同时更新托盘图标的提示文字。
@@ -6054,7 +7108,7 @@ fn build_tray(app: &AppHandle, enabled: bool) -> tauri::Result<()> {
                 show_main_window(app);
                 let _ = app.emit("tray-compose", ());
             }
-            "tray-quit" => app.exit(0),
+            "tray-quit" => request_graceful_exit(app, 0),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -6306,7 +7360,12 @@ pub fn run() {
             };
             let (wake, _) = broadcast::channel(4);
             let (download_wake, _) = broadcast::channel(64);
-            sync::spawn_wake_detector(wake.clone());
+            let wake_handle = app.handle().clone();
+            sync::spawn_wake_detector(wake.clone(), move || {
+                if let Some(st) = wake_handle.try_state::<AppState>() {
+                    st.lanes.bump_network_epoch();
+                }
+            });
 
             let mut account_secrets = HashMap::new();
             let mut live = HashMap::new();
@@ -6373,6 +7432,7 @@ pub fn run() {
                 no_text_first: Mutex::default(),
                 bodies: Arc::new(Mutex::new(BodyCache {
                     archives: Some(archives),
+                    search_index: search_index.as_ref().ok().cloned(),
                     ..BodyCache::with_disk(Arc::new(body_store))
                 })),
                 pop3: Mutex::default(),
@@ -6523,6 +7583,8 @@ pub fn run() {
             get_previews,
             get_message,
             prefetch_message,
+            prefetch_message_view,
+            notify_network_change,
             set_body_cache,
             cache_policy::preview_body_cache_cleanup,
             cache_policy::clear_body_cache,
@@ -6539,11 +7601,14 @@ pub fn run() {
             notification_ready,
             reveal_attachment,
             open_link,
+            fetch_mail_image,
             open_inline_image,
+            save_inline_image,
             sending::enqueue_send,
             sending::cancel_buffered_send,
             sending::send_buffered_now,
             sending::restore_buffered_send,
+            sending::verify_unknown_send,
             sending::check_mail_reminders,
             sending::cancel_mail_reminder_scan,
             sending::list_mail_reminders,
@@ -6627,19 +7692,71 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("启动 MailBeacon 失败")
-        .run(|app, event| {
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested { api, code, .. } => {
+                if !EXIT_FLUSHED.load(Ordering::Acquire)
+                    && app
+                        .try_state::<AppState>()
+                        .is_some_and(|st| has_in_flight_or_due_sends(&st))
+                {
+                    api.prevent_exit();
+                    request_graceful_exit(app, code.unwrap_or(0));
+                }
+            }
             // 点 Dock 图标时把隐藏的主窗口找回来。
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen {
+            tauri::RunEvent::Reopen {
                 has_visible_windows: false,
                 ..
-            } = event
-            {
+            } => {
                 show_main_window(app);
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = (app, event);
+            _ => {}
         });
+}
+
+static EXIT_FLUSHING: AtomicBool = AtomicBool::new(false);
+static EXIT_FLUSHED: AtomicBool = AtomicBool::new(false);
+
+fn has_in_flight_or_due_sends(state: &AppState) -> bool {
+    let now = now_ms();
+    let store_busy = state.sending().ok().is_some_and(|store| {
+        store
+            .pending_buffers()
+            .map(|rows| rows.iter().any(|r| r.deadline.unwrap_or(i64::MAX) <= now))
+            .unwrap_or(false)
+            || store
+                .active_sends()
+                .map(|rows| {
+                    rows.iter()
+                        .any(|r| r.status == send_records::Status::Submitting)
+                })
+                .unwrap_or(false)
+    });
+    store_busy
+        || state
+            .outbox
+            .list(None)
+            .map(|items| items.iter().any(|i| i.sending))
+            .unwrap_or(false)
+}
+
+fn request_graceful_exit(app: &AppHandle, code: i32) {
+    if EXIT_FLUSHED.load(Ordering::Acquire) {
+        app.exit(code);
+        return;
+    }
+    if EXIT_FLUSHING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(state) = handle.try_state::<AppState>() {
+            sending::flush_due_sends_for_exit(&state, Duration::from_secs(3)).await;
+        }
+        EXIT_FLUSHED.store(true, Ordering::Release);
+        handle.exit(code);
+    });
 }
 
 /// 关闭主窗口时是否只隐藏：要有托盘图标或 Dock 图标能把窗口找回来。
@@ -7549,6 +8666,42 @@ mod command_tests {
         assert_eq!(cache.bytes, 0);
     }
 
+    #[test]
+    fn body_cache_promotes_hits_as_true_lru_and_caches_parsed_views() {
+        let cache = Mutex::new(BodyCache::default());
+        let key = |uid: u32| ("a".to_string(), "INBOX".to_string(), 7, uid);
+        let raw = Arc::new(
+            b"From: Alice <alice@example.com>\r\nSubject: Hot View\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nhello instant view".to_vec(),
+        );
+        {
+            let mut guard = cache.lock().unwrap();
+            for uid in 1..=BODY_CACHE_MAX_ENTRIES as u32 {
+                guard.insert(key(uid), raw.clone(), 12345);
+            }
+            // Touch uid 1 so it becomes MRU; inserting uid 31 must evict uid 2 instead of uid 1!
+            assert!(guard.get(&key(1)).is_some());
+            guard.insert(key(31), raw.clone(), 12345);
+            assert!(
+                guard.get(&key(1)).is_some(),
+                "recently read uid 1 must stay in LRU"
+            );
+            assert!(
+                guard.get(&key(2)).is_none(),
+                "coldest uid 2 must be evicted instead"
+            );
+        }
+        let first = parse_or_cached_view(&cache, &key(1), &raw, 12345, 7).unwrap();
+        assert_eq!(first.subject, "Hot View");
+        assert_eq!(first.uid_validity, Some(7));
+        assert!(
+            cache.lock().unwrap().get_view(&key(1)).is_some(),
+            "parsed MessageView must be cached for <1ms second open"
+        );
+        // Evicting raw entry must synchronously evict its parsed view.
+        cache.lock().unwrap().retain(|(k, _)| k.3 != 1);
+        assert!(cache.lock().unwrap().get_view(&key(1)).is_none());
+    }
+
     fn folder(path: &str, role: &str) -> Folder {
         Folder {
             path: path.into(),
@@ -7727,20 +8880,115 @@ mod command_tests {
     }
 
     #[test]
-    fn inline_data_image_lands_under_mailbeacon_images_temp() {
-        let tiny = "data:image/png;base64,iVBORw0KGgo=";
-        let path = materialize_inline_image(tiny).expect("write temp image");
-        assert!(path.starts_with(std::env::temp_dir().join("mailbeacon-images")));
-        assert!(path.extension().is_some_and(|e| e == "png"));
-        assert!(std::fs::metadata(&path).unwrap().len() > 0);
-        let _ = std::fs::remove_file(&path);
+    fn inline_data_image_lands_in_private_deduped_store_and_cleans_up() {
+        let root = tempfile::tempdir().unwrap();
+        let bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let path1 =
+            materialize_inline_image(root.path(), "png", bytes).expect("write private image");
+        let path2 =
+            materialize_inline_image(root.path(), "png", bytes).expect("dedup private image");
+        assert_eq!(path1, path2, "SHA-256 content-addressed deduplication");
+        assert!(path1.starts_with(root.path().join("inline-images")));
+        assert!(path1.extension().is_some_and(|e| e == "png"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(root.path().join("inline-images"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = std::fs::metadata(&path1).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+        let report = cache_cleanup::cleanup_inline_images(root.path(), None);
+        assert_eq!(report.removed_count, 1);
+        assert!(!path1.exists());
     }
 
-    #[test]
-    fn inline_image_rejects_unsupported_schemes() {
-        assert!(inline_image_bytes("javascript:alert(1)").is_err());
-        assert!(inline_image_bytes("file:///etc/passwd").is_err());
-        assert!(inline_image_bytes("").is_err());
+    #[tokio::test]
+    async fn inline_image_payload_and_save_handle_collisions_extensions_and_bad_schemes() {
+        for bad in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "",
+            "http://127.0.0.1/a.png",
+        ] {
+            assert!(
+                resolve_inline_image_payload(bad, None).await.is_err(),
+                "must reject {bad}"
+            );
+        }
+        assert_eq!(
+            image_ext_for(
+                "image/jpeg; charset=utf-8",
+                "https://example.com/img",
+                b"raw"
+            ),
+            "jpg"
+        );
+        assert_eq!(
+            image_ext_for(
+                "application/octet-stream",
+                "https://mmbiz.qpic.cn/mmbiz/x/640?wx_fmt=webp",
+                b"raw"
+            ),
+            "webp"
+        );
+        assert_eq!(
+            image_ext_for("image/avif", "https://example.com/a", b"raw"),
+            "avif"
+        );
+        assert_eq!(
+            image_ext_for(
+                "image/svg+xml; charset=utf-8",
+                "https://example.com/a",
+                b"<svg></svg>"
+            ),
+            "svg"
+        );
+
+        let dl = tempfile::tempdir().unwrap();
+        let png = b"\x89PNG\r\n\x1a\n";
+        let first = save_inline_image_to_dir(
+            dl.path(),
+            None,
+            "data:image/png;base64,iVBORw0KGgo=",
+            "image/png",
+            "png",
+            png,
+        )
+        .unwrap();
+        let second = save_inline_image_to_dir(
+            dl.path(),
+            None,
+            "data:image/png;base64,iVBORw0KGgo=",
+            "image/png",
+            "png",
+            png,
+        )
+        .unwrap();
+        let third = save_inline_image_to_dir(
+            dl.path(),
+            Some("发票二维码"),
+            "https://example.com/qr",
+            "image/png",
+            "png",
+            png,
+        )
+        .unwrap();
+        assert_eq!(first.file_name().unwrap().to_str(), Some("image.png"));
+        assert_eq!(second.file_name().unwrap().to_str(), Some("image (1).png"));
+        assert_eq!(third.file_name().unwrap().to_str(), Some("发票二维码.png"));
+
+        let dto = FetchedMailImage {
+            data_url: "data:image/png;base64,iVBORw0KGgo=".into(),
+            mime: "image/png".into(),
+        };
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["dataUrl"], "data:image/png;base64,iVBORw0KGgo=");
+        assert_eq!(json["mime"], "image/png");
     }
 
     /// 下载目录里存着 UID 1、2 的缓存（内存和磁盘缓存都是空的）
@@ -8115,5 +9363,127 @@ mod local_preview_tests {
             assert!(found.is_empty());
             assert_eq!(missing, vec![42]);
         }
+    }
+
+    #[tokio::test]
+    async fn cross_slice_prefix_previews_weighted_lru_and_singleflight_join() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(body_store::BodyStore::new(
+            dir.path().join("bodies"),
+            10 * 1024 * 1024,
+        ));
+        let index = Arc::new(search_index::SearchIndex::in_memory().unwrap());
+        let storage = mail_ref::namespace("acct1", 1);
+
+        // 1. 16 KiB read_prefix extracts preview from large disk body without polluting memory BodyCache
+        let mut big_eml =
+            b"Subject: Large Prefix\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nFast prefix summary\r\n"
+                .to_vec();
+        big_eml.extend(std::iter::repeat_n(b'X', 256 * 1024));
+        disk.put(&storage, "INBOX", 9, 101, &big_eml, 1_700_000_000_000);
+
+        let cache = Mutex::new(BodyCache {
+            search_index: Some(index.clone()),
+            ..BodyCache::with_disk(disk.clone())
+        });
+        let (previews, missing) =
+            cached_list_previews(&cache, &storage, "INBOX", 9, &[101, 102]).await;
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].uid, 101);
+        assert!(previews[0].text.starts_with("Fast prefix summary"));
+        assert_eq!(missing, vec![102]);
+        assert!(
+            cache.lock().unwrap().entries.is_empty(),
+            "list preview prefix read must not load full bodies into memory BodyCache"
+        );
+
+        // 2. SearchIndex::important_flags_by_folder_hash + BodyStore::prune_weighted protects starred & unread
+        let mk_summary = |uid: u32, seen: bool, flagged: bool| Summary {
+            account_id: "acct1".into(),
+            receive_epoch: 1,
+            folder: "INBOX".into(),
+            uid,
+            uid_validity: 9,
+            subject: format!("M{uid}"),
+            from_name: "Alice".into(),
+            from_addr: "alice@example.com".into(),
+            to: "bob@example.com".into(),
+            recipients: vec!["bob@example.com".into()],
+            date: 1_700_000_000_000,
+            seen,
+            flagged,
+            attachment: false,
+            message_id: format!("<m{uid}@example.com>"),
+            in_reply_to: String::new(),
+            references: Vec::new(),
+        };
+        index.record_snapshot(&storage, "INBOX", 9).unwrap();
+        index
+            .upsert_summaries(
+                &storage,
+                "INBOX",
+                9,
+                &[
+                    mk_summary(1, false, true),  // Starred (oldest mtime) -> must survive
+                    mk_summary(2, true, false),  // Read -> evicted first
+                    mk_summary(3, false, false), // Unread -> protected above read
+                ],
+            )
+            .unwrap();
+        let payload = vec![b'A'; 4096];
+        disk.put_aged(&storage, "INBOX", 9, 1, &payload, 1_000);
+        disk.put_aged(&storage, "INBOX", 9, 2, &payload, 2_000);
+        disk.put_aged(&storage, "INBOX", 9, 3, &payload, 1_500);
+        let flags_map = index.important_flags_by_folder_hash(&storage);
+        disk.prune_weighted(&storage, None, 9_000, |fh, v, u| {
+            flags_map
+                .get(&(fh.to_string(), v, u))
+                .copied()
+                .unwrap_or((true, false))
+        });
+        assert!(disk.contains(&storage, "INBOX", 9, 1), "starred preserved");
+        assert!(disk.contains(&storage, "INBOX", 9, 3), "unread preserved");
+        assert!(
+            !disk.contains(&storage, "INBOX", 9, 2),
+            "read evicted first"
+        );
+
+        // 3. BodySingleflight::join_if_in_flight promotes background leader and streams resumed progress
+        assert!(
+            disk.singleflight()
+                .join_if_in_flight(&storage, "INBOX", 9, 777, true)
+                .is_none()
+        );
+        let body_download::FlightRole::Leader(leader) = disk
+            .singleflight()
+            .acquire(&storage, "INBOX", 9, 777, false)
+        else {
+            panic!("expected leader");
+        };
+        assert!(!leader.is_promoted());
+        leader.report_progress(65_536, Some(131_072), 65_536);
+        let follower = disk
+            .singleflight()
+            .join_if_in_flight(&storage, "INBOX", 9, 777, true)
+            .expect("join active flight");
+        assert!(
+            leader.is_promoted(),
+            "interactive join promotes background flight"
+        );
+        let finish_handle = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            leader
+                .finish(Ok((b"Subject: Joined\r\n\r\nJoined body".to_vec(), 42_000)))
+                .unwrap()
+        });
+        let mut observed_resumed = 0;
+        let (joined_raw, joined_date) = follower
+            .wait_with_progress(|p| observed_resumed = p.resumed)
+            .await
+            .unwrap();
+        let _ = finish_handle.await.unwrap();
+        assert_eq!(observed_resumed, 65_536);
+        assert_eq!(joined_date, 42_000);
+        assert!(joined_raw.starts_with(b"Subject: Joined"));
     }
 }

@@ -219,8 +219,8 @@ fn enrich_local_bodies(state: &AppState, app: &AppHandle, targets: Vec<SearchTar
                 );
                 if let Some((raw, _)) = cached_body(&cache, &key).await {
                     updated |= index.index_full_body(&source, &raw).is_ok();
+                    let _ = index.mark_local_checked(&source);
                 }
-                let _ = index.mark_local_checked(&source);
             }
         }
         if updated {
@@ -298,24 +298,74 @@ pub async fn get_message_ref(
         .await
         .map_err(err);
     }
+    let namespace = mail_ref::namespace(&source.account_id, source.receive_epoch);
     let flag_index = state.search_index().ok().cloned();
-    let read_revision = flag_index.as_ref().map(|index| {
-        index.flags_revision(
-            &mail_ref::namespace(&source.account_id, source.receive_epoch),
-            &source.folder,
-        )
-    });
+    let read_revision = flag_index
+        .as_ref()
+        .map(|index| index.flags_revision(&namespace, &source.folder));
+    let already_seen = flag_index
+        .as_ref()
+        .and_then(|index| index.snapshot_summary(&source).ok())
+        .is_some_and(|summary| summary.seen);
+    let already_full = flag_index
+        .as_ref()
+        .and_then(|index| index.snapshot_reference(&source).ok())
+        .is_some_and(|(_, full)| full);
+    let cache_ticket = state
+        .body_store()
+        .map(|disk| disk.begin_write(&namespace, body_store::CacheOrigin::Interactive));
+
+    // 免锁快路径：本地内存/磁盘/归档已命中完整原文时直接返回已解析视图，
+    // 绝不排队等待 `with_reader` 或 `with_cmd`；全文索引与自动标已读异步投递到后台低优通道。
+    let local_key = (
+        namespace.clone(),
+        source.folder.clone(),
+        source.uid_validity,
+        source.uid,
+    );
+    if let Some((raw, date)) = CACHE_WRITE_TICKET
+        .scope(cache_ticket.clone(), cached_body(&state.bodies, &local_key))
+        .await
+    {
+        if offline::validate_cached_body(&raw).is_ok() {
+            source
+                .validate_current(
+                    state
+                        .configured_account(&source.account_id)
+                        .map_err(err)?
+                        .receive_epoch,
+                    source.uid_validity,
+                )
+                .map_err(err)?;
+            state.remember_body_validity(&source.account_id, &source.folder, source.uid_validity);
+            let message = crate::parse_or_cached_view(
+                &state.bodies,
+                &local_key,
+                &raw,
+                date,
+                source.uid_validity,
+            )
+            .map_err(err)?;
+            spawn_post_read_tasks(
+                &app,
+                flag_index,
+                source.clone(),
+                raw,
+                read_revision,
+                already_seen,
+                already_full,
+            );
+            return Ok(completed_read(message, source, Ok(true)));
+        }
+        forget_corrupt_body(&state.bodies, &local_key, raw).await;
+    }
+
     let open = Opening {
         turn: state.turns.next(&source.account_id),
-        app,
+        app: app.clone(),
         expected_validity: Some(source.uid_validity),
         download_full: download_full.unwrap_or(false),
-        cache_ticket: state.body_store().map(|disk| {
-            disk.begin_write(
-                &mail_ref::namespace(&source.account_id, source.receive_epoch),
-                body_store::CacheOrigin::Interactive,
-            )
-        }),
+        cache_ticket,
     };
     let text_first = !state
         .no_text_first
@@ -386,29 +436,72 @@ pub async fn get_message_ref(
         )
         .map_err(err)?;
     state.remember_body_validity(&source.account_id, &source.folder, validity);
-    let _ = state
-        .search_index()
-        .and_then(|i| i.index_full_body(&source, &raw));
-    let mut message = imap::parse_message(&raw, date).map_err(err)?;
-    message.uid_validity = Some(validity);
-    // Marking read re-selects the exact source; failure never turns a local snapshot into a write.
-    let marking = source.clone();
-    let seen = state
-        .with_cmd(&source.account_id, |c, acct| {
-            Box::pin(async move {
-                c.selected = None;
-                automatic_read(
-                    &mut c.s,
-                    flag_index.as_deref(),
-                    &marking,
-                    acct.receive_epoch,
-                    read_revision,
-                )
-                .await
+    let view_key = (namespace, source.folder.clone(), validity, source.uid);
+    let message =
+        crate::parse_or_cached_view(&state.bodies, &view_key, &raw, date, validity).map_err(err)?;
+    spawn_post_read_tasks(
+        &app,
+        flag_index,
+        source.clone(),
+        raw,
+        read_revision,
+        already_seen,
+        already_full,
+    );
+    Ok(completed_read(message, source, Ok(true)))
+}
+
+fn spawn_post_read_tasks(
+    app: &AppHandle,
+    flag_index: Option<Arc<search_index::SearchIndex>>,
+    source: MessageRef,
+    raw: Arc<Vec<u8>>,
+    read_revision: Option<u64>,
+    already_seen: bool,
+    already_full: bool,
+) {
+    if !already_full && let Some(index) = flag_index.clone() {
+        let src = source.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = index.index_full_body(&src, &raw);
+        });
+    }
+    if already_seen {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
+        let account_id = source.account_id.clone();
+        let _ = state
+            .with_cmd_low(&account_id, move |c, acct| {
+                Box::pin(async move {
+                    let cached_selected = c
+                        .selected
+                        .as_ref()
+                        .filter(|sel| imap::mailbox_eq(&sel.folder, &source.folder))
+                        .map(|sel| sel.uid_validity);
+                    let (marked, selected_validity) = automatic_read_selected(
+                        &mut c.s,
+                        flag_index.as_deref(),
+                        &source,
+                        acct.receive_epoch,
+                        read_revision,
+                        cached_selected,
+                    )
+                    .await?;
+                    if let Some(v) = selected_validity {
+                        c.set_selected(source.folder.clone(), v);
+                    } else {
+                        c.clear_selected();
+                    }
+                    Ok(marked)
+                })
             })
-        })
-        .await;
-    Ok(completed_read(message, source, seen))
+            .await;
+    });
 }
 
 /// A deferred body is readable, but has neither a complete cache nor a read receipt.
@@ -426,6 +519,7 @@ fn deferred_read(mut message: MessageView, source: MessageRef) -> offline::Snaps
     }
 }
 
+#[cfg(test)]
 async fn automatic_read<T: crate::lanes::Stream>(
     session: &mut async_imap::Session<T>,
     index: Option<&search_index::SearchIndex>,
@@ -433,26 +527,43 @@ async fn automatic_read<T: crate::lanes::Stream>(
     epoch: u64,
     revision: Option<u64>,
 ) -> Result<bool> {
+    automatic_read_selected(session, index, source, epoch, revision, None)
+        .await
+        .map(|(marked, _)| marked)
+}
+
+async fn automatic_read_selected<T: crate::lanes::Stream>(
+    session: &mut async_imap::Session<T>,
+    index: Option<&search_index::SearchIndex>,
+    source: &MessageRef,
+    epoch: u64,
+    revision: Option<u64>,
+    cached_selected_validity: Option<u32>,
+) -> Result<(bool, Option<u32>)> {
     // Called while the command lane is locked: a user mutation cannot pass this
     // check and then race the STORE or the corresponding index confirmation.
-    // Conservatively skip if any operation invalidated this folder during the read.
+    // Conservatively skip if any operation mutated flags during the read.
     if let Some(index) = index {
         let current = index.flags_revision(
             &mail_ref::namespace(&source.account_id, source.receive_epoch),
             &source.folder,
         );
         if revision != Some(current) {
-            return Ok(false);
+            return Ok((false, cached_selected_validity));
         }
     }
-    let validity = select_validity(session, &source.folder).await?;
+    let validity = match cached_selected_validity {
+        Some(v) if v == source.uid_validity => v,
+        _ => select_validity(session, &source.folder).await?,
+    };
     source.validate_current(epoch, validity)?;
-    if !imap::fetch_flags(session, &source.uid.to_string())
-        .await?
-        .iter()
-        .any(|m| m.uid == source.uid)
-    {
+    let flags = imap::fetch_flags(session, &source.uid.to_string()).await?;
+    let Some(found) = flags.iter().find(|m| m.uid == source.uid) else {
         bail!("原邮件已删除，未标记其他邮件");
+    };
+    // 服务器上已经是 \Seen 时跳过冗余 UID STORE 与索引版本递增。
+    if found.seen {
+        return Ok((false, Some(validity)));
     }
     timeout(
         OP_TIMEOUT,
@@ -467,7 +578,7 @@ async fn automatic_read<T: crate::lanes::Stream>(
             eprintln!("更新自动已读索引失败：{error:#}");
         }
     }
-    Ok(true)
+    Ok((true, Some(validity)))
 }
 
 fn completed_read(
@@ -704,6 +815,49 @@ mod tests {
         assert_eq!(
             scoped_folders("folder", "__drafts", false, &folders).unwrap(),
             vec!["Work"]
+        );
+    }
+
+    #[tokio::test]
+    async fn already_seen_message_skips_redundant_uid_store_and_reuses_selected_mailbox() {
+        let index = search_index::SearchIndex::in_memory().unwrap();
+        let source = MessageRef {
+            account_id: "a".into(),
+            receive_epoch: 1,
+            folder: "INBOX".into(),
+            uid_validity: 7,
+            uid: 1,
+        };
+        let account = mail_ref::namespace(&source.account_id, source.receive_epoch);
+        let server = crate::test_imap::state("IMAP4rev1", &[("INBOX", 7)]);
+        server
+            .lock()
+            .unwrap()
+            .add("INBOX", "Subject: already read\r\n\r\nbody", &["\\Seen"]);
+        let mut session = crate::test_imap::session(server.clone()).await;
+        session.select("INBOX").await.unwrap();
+        server.lock().unwrap().commands.clear();
+
+        let revision = index.flags_revision(&account, "INBOX");
+        let (marked, sel) = automatic_read_selected(
+            &mut session,
+            Some(&index),
+            &source,
+            1,
+            Some(revision),
+            Some(7),
+        )
+        .await
+        .unwrap();
+        assert!(!marked);
+        assert_eq!(sel, Some(7));
+        assert_eq!(index.flags_revision(&account, "INBOX"), revision);
+        let commands = server.lock().unwrap().commands.clone();
+        assert!(
+            !commands
+                .iter()
+                .any(|c| c.starts_with("SELECT") || c.starts_with("UID STORE")),
+            "already-selected + already-seen message must take 1 FETCH and 0 SELECT/STORE: {commands:?}"
         );
     }
 }

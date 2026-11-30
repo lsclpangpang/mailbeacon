@@ -3,12 +3,32 @@
 // application's MAILPULSE_EXTRA_CA environment, never in the system store.
 import tls from 'node:tls';
 import { randomBytes } from 'node:crypto';
-import { readFileSync, writeFileSync, renameSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync, rmSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const certificateDirectory = new URL('../tests/fixtures/windows-mail-tls/', import.meta.url);
 const capabilities = 'IMAP4rev1 IDLE ID';
+const retryPauseBuffer = new Int32Array(new SharedArrayBuffer(4));
+let tempFileSeq = 0;
+
+export function atomicWriteJson(targetPath, value, { writeOptions = { mode: 0o600 }, rename = renameSync, maxRetries = 40 } = {}) {
+  const tempPath = `${targetPath}.${process.pid}.${++tempFileSeq}.tmp`;
+  writeFileSync(tempPath, JSON.stringify(value, null, 2) + '\n', writeOptions);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      rename(tempPath, targetPath);
+      return;
+    } catch (error) {
+      if (attempt < maxRetries && ['EPERM', 'EACCES', 'EBUSY'].includes(error?.code)) {
+        Atomics.wait(retryPauseBuffer, 0, 0, 5);
+        continue;
+      }
+      try { rmSync(tempPath, { force: true }); } catch {}
+      throw error;
+    }
+  }
+}
 
 function loginWords(text) {
   const parts = text.match(/"(?:[^"\\]|\\.)*"|[^\s]+/g) || [];
@@ -27,8 +47,7 @@ export async function startMailFixture({ reportPath }) {
   const record = (command, stage) => {
     if (command) state.commands[command] = (state.commands[command] || 0) + 1;
     if (stage && !state.stages.includes(stage)) state.stages.push(stage);
-    writeFileSync(reportPath + '.tmp', JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
-    renameSync(reportPath + '.tmp', reportPath);
+    atomicWriteJson(reportPath, state);
   };
   const connections = new Set();
   const server = tls.createServer({
@@ -136,8 +155,7 @@ async function main() {
   if (Object.keys(options).length !== 3 || new Set(Object.values(options)).size !== 3) throw new Error('Fixture requires three distinct output/control paths.');
   if (existsSync(options['--config']) || existsSync(options['--stop'])) throw new Error('Fixture paths must be new.');
   const fixture = await startMailFixture({ reportPath: options['--report'] });
-  writeFileSync(options['--config'] + '.tmp', JSON.stringify(fixture.config, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
-  renameSync(options['--config'] + '.tmp', options['--config']);
+  atomicWriteJson(options['--config'], fixture.config, { writeOptions: { flag: 'wx', mode: 0o600 } });
   console.log('Loopback mail fixture ready.');
   let closing = false;
   const finish = async () => { if (closing) return; closing = true; clearInterval(timer); await fixture.close(); };

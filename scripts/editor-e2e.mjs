@@ -1,27 +1,48 @@
 // 在真实 Chrome 里端到端检查富文本写信（用 ui/mock.js 的假数据，不连邮箱）。
 // 用法：npm run test:e2e   （需要本机安装 google-chrome；不依赖 npm 包，直接走 DevTools 协议）
 import { spawn } from "node:child_process";
-import { writeFileSync, mkdtempSync } from "node:fs";
+import { existsSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-
+import { delimiter, join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { dirname, resolve } from "node:path";
+
+function chromePath() {
+  const candidates = [
+    process.env.CHROME_BIN,
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    ...String(process.env.PATH || "").split(delimiter).flatMap((dir) =>
+      ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"].map((name) => join(dir, name))),
+  ];
+  const found = candidates.find((p) => p && existsSync(p));
+  if (!found) throw new Error("Chrome was not found; set CHROME_BIN to its executable path.");
+  return found;
+}
+
 const here = dirname(fileURLToPath(import.meta.url));
 const UI = process.argv[2] || resolve(here, "../ui");
 const OUT = process.argv[3] || join(tmpdir(), "mailbeacon-compose.png");
-const port = 9333;
+const port = Number(process.env.EDITOR_CDP_PORT || 9333);
 const profile = mkdtempSync(join(tmpdir(), "mb-chrome-"));
-const chrome = spawn("google-chrome", [
-  "--headless=new", "--no-sandbox", "--disable-gpu", `--remote-debugging-port=${port}`,
+const chrome = spawn(chromePath(), [
+  "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--no-default-browser-check", `--remote-debugging-port=${port}`,
   `--user-data-dir=${profile}`, "--window-size=1280,900", "about:blank",
 ], { stdio: "ignore" });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let target;
-for (let i = 0; i < 50 && !target; i++) {
-  await sleep(200);
-  try { target = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json(); } catch {}
+for (let i = 0; i < 80 && !target; i++) {
+  await sleep(150);
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT", signal: AbortSignal.timeout(800) });
+    if (res.ok) {
+      const body = await res.json();
+      if (body?.webSocketDebuggerUrl) target = body;
+    }
+  } catch {}
+}
+if (!target?.webSocketDebuggerUrl) {
+  chrome.kill();
+  throw new Error("Chrome debugging endpoint did not start.");
 }
 const ws = new WebSocket(target.webSocketDebuggerUrl);
 await new Promise((r) => (ws.onopen = r));
@@ -42,7 +63,7 @@ await send("Page.addScriptToEvaluateOnNewDocument", { source: `
   let tauri;
   Object.defineProperty(window, "__TAURI__", { configurable: true, get: () => tauri, set: (v) => {
     const orig = v.core.invoke;
-    v.core.invoke = async (cmd, args) => { if (cmd === "send_mail") window.__sent.push(structuredClone(args)); return orig(cmd, args); };
+    v.core.invoke = async (cmd, args) => { if (cmd === "send_mail" || cmd === "enqueue_send") window.__sent.push(structuredClone(args)); return orig(cmd, args); };
     tauri = v;
   } });
 ` });

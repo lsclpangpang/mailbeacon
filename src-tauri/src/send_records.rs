@@ -27,7 +27,21 @@ pub enum CopyStatus {
     Pending,
     Saved,
     Failed,
+    #[serde(alias = "skipped", alias = "not_applicable")]
+    NotApplicable,
 }
+
+fn default_true() -> bool {
+    true
+}
+
+pub const COPY_BACKOFF_MS: [i64; 5] = [15_000, 60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000];
+
+pub fn copy_backoff_ms(attempts: u32) -> i64 {
+    let idx = (attempts.saturating_sub(1) as usize).min(COPY_BACKOFF_MS.len() - 1);
+    COPY_BACKOFF_MS[idx]
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Record {
@@ -53,6 +67,14 @@ pub struct Record {
     pub accepted_at: Option<i64>,
     #[serde(default)]
     pub deadline: Option<i64>,
+    #[serde(default)]
+    pub copy_attempts: u32,
+    #[serde(default)]
+    pub next_copy_at: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub draft_refs: Vec<crate::drafts::DraftRef>,
+    #[serde(default = "default_true")]
+    pub drafts_cleaned: bool,
 }
 /// 调用方先组好实际 SMTP 原文，再将原文与信封一起持久化。
 pub struct NewRecord {
@@ -148,7 +170,7 @@ impl Store {
                 record.accepted_at = Some(at);
                 record.error = None;
             }
-            Err(SendError::Rejected(e)) => {
+            Err(SendError::Rejected(e) | SendError::Transient(e)) => {
                 record.status = Status::Rejected;
                 record.error = Some(e);
             }
@@ -162,6 +184,37 @@ impl Store {
         write_record(&tx, &record)?;
         reminders::activate_followup(&tx, &record)?;
         tx.commit()?;
+        if record.status == Status::Accepted {
+            // 已确认接受的邮件不可再撤销，立即释放冗余草稿原文文件。
+            let _ = std::fs::remove_file(self.dir.join(format!("{id}.draft")));
+        }
+        Ok(record)
+    }
+    /// 服务端已发送文件夹核对命中 Message-ID 后，将 Unknown 记录原子晋升为 Accepted + Saved。
+    pub(crate) fn confirm_unknown_as_accepted(&self, id: &str, at: i64) -> Result<Record> {
+        let mut conn = self.conn.lock().map_err(|_| anyhow!("发送记录锁不可用"))?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut record = read_record(&tx, id)?.ok_or_else(|| anyhow!("发送记录不存在"))?;
+        if record.status == Status::Accepted {
+            return Ok(record);
+        }
+        if record.status != Status::Unknown {
+            bail!("仅待确认状态的记录可标记为已送达");
+        }
+        record.status = Status::Accepted;
+        if record.accepted_at.is_none() {
+            record.accepted_at = Some(at);
+        }
+        record.error = None;
+        record.copy_status = CopyStatus::Saved;
+        record.copy_error = None;
+        record.next_copy_at = 0;
+        record.updated_at = at;
+        record.version += 1;
+        write_record(&tx, &record)?;
+        reminders::activate_followup(&tx, &record)?;
+        tx.commit()?;
+        let _ = std::fs::remove_file(self.dir.join(format!("{id}.draft")));
         Ok(record)
     }
     /// 与联系人共用 local.db，但不接管其 user_version。仅在启动时恢复中断状态。
@@ -173,7 +226,12 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(10))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS send_records (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, created_at INTEGER NOT NULL, previous_id TEXT UNIQUE, record TEXT NOT NULL); CREATE INDEX IF NOT EXISTS send_records_account ON send_records(account_id, created_at DESC);")?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS send_records (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, created_at INTEGER NOT NULL, previous_id TEXT UNIQUE, record TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS send_records_account ON send_records(account_id, created_at DESC);
+             CREATE INDEX IF NOT EXISTS send_records_status ON send_records(json_extract(record, '$.status'));
+             CREATE INDEX IF NOT EXISTS send_records_copy_status ON send_records(json_extract(record, '$.copyStatus')) WHERE json_extract(record, '$.status') = 'accepted';",
+        )?;
         {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             buffer::init(&tx)?;
@@ -184,7 +242,16 @@ impl Store {
             conn: Mutex::new(conn),
             dir,
         };
-        for record in store.list(None)? {
+        let interrupted: Vec<Record> = {
+            let c = store.conn.lock().map_err(|_| anyhow!("发送记录锁不可用"))?;
+            let mut stmt = c.prepare(
+                "SELECT record FROM send_records WHERE json_extract(record, '$.status') IN ('buffered', 'submitting')",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.map(|r| Ok(serde_json::from_str(&r?)?))
+                .collect::<Result<Vec<_>>>()?
+        };
+        for record in interrupted {
             if record.status == Status::Buffered {
                 store.update(&record.id, |r| {
                     r.status = Status::Paused;
@@ -255,19 +322,94 @@ impl Store {
             version: 1,
             accepted_at: None,
             deadline: None,
+            copy_attempts: 0,
+            next_copy_at: 0,
+            draft_refs: Vec::new(),
+            drafts_cleaned: true,
         };
         conn.execute("INSERT INTO send_records(id,account_id,created_at,previous_id,record) VALUES(?1,?2,?3,?4,?5)", params![record.id, record.account_id, record.created_at, record.previous_id, serde_json::to_string(&record)?])?;
         Ok(record)
+    }
+    pub fn attach_draft_refs(
+        &self,
+        id: &str,
+        draft_refs: Vec<crate::drafts::DraftRef>,
+    ) -> Result<Record> {
+        if draft_refs.is_empty() {
+            return self.get(id)?.ok_or_else(|| anyhow!("发送记录不存在"));
+        }
+        self.update(id, |r| {
+            if r.draft_refs.is_empty() {
+                r.draft_refs = draft_refs;
+                r.drafts_cleaned = false;
+            }
+            Ok(())
+        })
+    }
+    pub fn mark_drafts_cleaned(&self, id: &str) -> Result<Record> {
+        self.update(id, |r| {
+            r.drafts_cleaned = true;
+            Ok(())
+        })
     }
     pub fn get(&self, id: &str) -> Result<Option<Record>> {
         valid_id(id)?;
         let conn = self.conn.lock().map_err(|_| anyhow!("发送记录锁不可用"))?;
         read_record(&conn, id)
     }
+    pub fn find_by_previous_id(&self, previous_id: &str) -> Result<Option<Record>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("发送记录锁不可用"))?;
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT record FROM send_records WHERE previous_id=?1",
+                [previous_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        json.map(|v| serde_json::from_str(&v).map_err(Into::into))
+            .transpose()
+    }
+    pub fn scheduled_records(
+        &self,
+        account: &str,
+        scheduled_id: u32,
+        legacy_key: &str,
+    ) -> Result<Vec<Record>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("发送记录锁不可用"))?;
+        let mut stmt = conn.prepare(
+            "SELECT record FROM send_records
+             WHERE account_id=?1
+               AND (id=?2 OR json_extract(record, '$.scheduledId')=?3)
+             ORDER BY created_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map(params![account, legacy_key, scheduled_id], |r| {
+            r.get::<_, String>(0)
+        })?;
+        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+    }
+    #[allow(dead_code)]
     pub fn list(&self, account: Option<&str>) -> Result<Vec<Record>> {
         let conn = self.conn.lock().map_err(|_| anyhow!("发送记录锁不可用"))?;
         let mut stmt = conn.prepare("SELECT record FROM send_records WHERE (?1 IS NULL OR account_id=?1) ORDER BY created_at DESC,id DESC")?;
         let rows = stmt.query_map([account], |r| r.get::<_, String>(0))?;
+        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+    }
+    pub fn list_page(
+        &self,
+        account: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<Record>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("发送记录锁不可用"))?;
+        let mut stmt = conn.prepare(
+            "SELECT record FROM send_records
+             WHERE (?1 IS NULL OR account_id=?1)
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt.query_map(params![account, limit as i64, offset as i64], |r| {
+            r.get::<_, String>(0)
+        })?;
         rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
     }
     pub fn count(&self, account: &str) -> Result<u64> {
@@ -323,14 +465,78 @@ impl Store {
         write_record(&conn, &record)?;
         Ok(!replacement)
     }
+    #[allow(dead_code)]
     pub fn pending_copies(&self) -> Result<Vec<Record>> {
-        Ok(self
-            .list(None)?
-            .into_iter()
-            .filter(|r| r.status == Status::Accepted && r.copy_status != CopyStatus::Saved)
-            .collect())
+        let conn = self.conn.lock().map_err(|_| anyhow!("发送记录锁不可用"))?;
+        let mut stmt = conn.prepare(
+            "SELECT record FROM send_records
+             WHERE json_extract(record, '$.status') = 'accepted'
+               AND (
+                   json_extract(record, '$.copyStatus') NOT IN ('saved', 'notApplicable')
+                   OR COALESCE(json_extract(record, '$.draftsCleaned'), 1) = 0
+               )
+             ORDER BY created_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
     }
+    pub fn due_copies(&self, now_ms: i64) -> Result<Vec<Record>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("发送记录锁不可用"))?;
+        let mut stmt = conn.prepare(
+            "SELECT record FROM send_records
+             WHERE json_extract(record, '$.status') = 'accepted'
+               AND (
+                   json_extract(record, '$.copyStatus') NOT IN ('saved', 'notApplicable')
+                   OR COALESCE(json_extract(record, '$.draftsCleaned'), 1) = 0
+               )
+               AND COALESCE(json_extract(record, '$.nextCopyAt'), 0) <= ?1
+             ORDER BY created_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([now_ms], |r| r.get::<_, String>(0))?;
+        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+    }
+    pub fn next_copy_wake_duration(&self, now_ms: i64) -> Result<Option<Duration>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("发送记录锁不可用"))?;
+        let earliest: Option<i64> = conn.query_row(
+            "SELECT MIN(COALESCE(json_extract(record, '$.nextCopyAt'), 0))
+             FROM send_records
+             WHERE json_extract(record, '$.status') = 'accepted'
+               AND (
+                   json_extract(record, '$.copyStatus') NOT IN ('saved', 'notApplicable')
+                   OR COALESCE(json_extract(record, '$.draftsCleaned'), 1) = 0
+               )",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(earliest.map(|target| {
+            if target <= now_ms {
+                Duration::ZERO
+            } else {
+                Duration::from_millis((target - now_ms) as u64)
+            }
+        }))
+    }
+    pub fn copy_not_applicable(&self, id: &str, reason: Option<String>) -> Result<Record> {
+        self.update(id, |r| {
+            if r.status != Status::Accepted {
+                bail!("只有服务器确认接受的邮件可以更新副本状态");
+            }
+            r.copy_status = CopyStatus::NotApplicable;
+            r.copy_error = reason;
+            r.next_copy_at = 0;
+            Ok(())
+        })
+    }
+    #[allow(dead_code)]
     pub fn copy_result(&self, id: &str, result: std::result::Result<(), String>) -> Result<Record> {
+        self.copy_result_at(id, result, now())
+    }
+    pub fn copy_result_at(
+        &self,
+        id: &str,
+        result: std::result::Result<(), String>,
+        at: i64,
+    ) -> Result<Record> {
         self.update(id, |r| {
             if r.status != Status::Accepted {
                 bail!("只有服务器确认接受的邮件可以补存");
@@ -339,19 +545,23 @@ impl Store {
                 Ok(()) => {
                     r.copy_status = CopyStatus::Saved;
                     r.copy_error = None;
+                    r.next_copy_at = 0;
                 }
                 Err(e) => {
                     r.copy_status = CopyStatus::Failed;
                     r.copy_error = Some(e);
+                    r.copy_attempts = r.copy_attempts.saturating_add(1);
+                    r.next_copy_at = at + copy_backoff_ms(r.copy_attempts);
                 }
             }
             Ok(())
         })
     }
 }
-/// 明确未接受才是 Rejected；传输中断等不确定错误必须保留 Unknown。
+/// 明确未接受分为永久拒绝（Rejected）与瞬态未接受（Transient）；传输中断等不确定错误必须保留 Unknown。
 pub enum SendError {
     Rejected(String),
+    Transient(String),
     Unknown(String),
 }
 /// 原子领取本机提交；网络调用仅发生在原文完整、提交状态已持久化之后。

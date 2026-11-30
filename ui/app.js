@@ -56,10 +56,15 @@ const ICON = {
   file: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>',
   unread: '<path d="M21.2 8.4c.5.38.8.97.8 1.6v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V10a2 2 0 0 1 .8-1.6l8-6a2 2 0 0 1 2.4 0z"/><path d="m22 10-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 10"/>',
   plus: '<path d="M5 12h14M12 5v14"/>',
+  minus: '<path d="M5 12h14"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
   checkAll: '<path d="M18 6 7 17l-5-5M22 10l-7.5 7.5L13 16"/>',
   refresh: '<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>',
   download: '<path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>',
+  copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+  help: '<circle cx="12" cy="12" r="9.5"/><path d="M9.3 9.2a2.8 2.8 0 0 1 5.4.9c0 1.8-2.7 2.4-2.7 4"/><path d="M12 17.2h.01"/>',
+  shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
+  userPlus: '<path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><path d="M20 8v6M23 11h-6"/>',
 };
 const icon = (name, cls = "") => `<svg class="i ${cls}" viewBox="0 0 24 24">${ICON[name]}</svg>`;
 
@@ -150,9 +155,12 @@ const S = {
   msgLoading: false,
   msgProgress: 0,      // 正在下载的原文已收到的字节数
   msgTotal: null,      // 整封大小（后端查到才有）
+  msgResumed: false,   // 当前进度是否包含断点续传字节
   msgError: "",
   readerHintUntil: 0,  // 本次打开的快捷键提示截止时间；普通重绘不重新计时
   showImages: new Set(),
+  remoteImageStates: new Map(), // messageKey → { state: 'loading'|'loaded'|'error', failed, pending }
+  attachmentPreviewMail: null,  // 附件中心联动预览的只读邮件摘要（不改动原列表未读状态）
   searching: false,
   searchComposing: false, // 中文/日文输入法组字期间不要重建输入框
   searchSeq: 0,
@@ -204,7 +212,7 @@ const avatar = (label, seed, cls = "") => `<div class="avatar ${cls}" style="bac
 
 // 账户色独立于联系人头像；先用差异较大的色相，并为每个账户记住色槽。
 const ACCOUNT_PALETTE = [
-  "#2f6fe4", "#c47710", "#168b55", "#8d5bd6", "#d34d75", "#148ba6",
+  "#8d5bd6", "#c47710", "#168b55", "#4f5bd5", "#d34d75", "#148ba6",
   "#dc1818", "#809210", "#e119b3", "#12a012", "#b419e4", "#c77258",
   "#846d2c", "#6788cc", "#cb64b6", "#f15c4b",
 ];
@@ -319,8 +327,20 @@ function folderByRole(accountId, role) {
 
 let sidebarCountsTimer = null, sidebarCountsSeq = 0;
 const sidebarRemoteRequests = new Map();
+const sidebarRemoteFolders = new Map();
 const sidebarRemoteRunning = new Set();
 const sidebarAccountScope = () => JSON.stringify(S.accounts.map(a => [a.id, a.receiveEpoch ?? 1, a.connectionRevision ?? 1]));
+function mergeRequestedSidebarFolders(map, accountId, folders) {
+  if (Array.isArray(folders) && folders.length) {
+    if (!map.has(accountId)) map.set(accountId, new Set(folders.filter(Boolean)));
+    else {
+      const cur = map.get(accountId);
+      if (cur instanceof Set) for (const f of folders) if (f) cur.add(f);
+    }
+  } else {
+    map.set(accountId, null);
+  }
+}
 function applySidebarCounts(snapshot) {
   for (const [id, row] of S.sidebarCounts) {
     const a = account(id);
@@ -347,14 +367,16 @@ function updateSidebarCountBadges() {
     }
     badge.textContent = model.text;
     badge.classList.toggle('partial', model.partial);
+    badge.classList.toggle('is-zero', model.text === '0' || model.text === '—');
     badge.setAttribute('title', model.title);
     badge.setAttribute('aria-label', model.ariaLabel);
   }
 }
-function scheduleSidebarCounts({ accountId = null, remote = false, force = false } = {}) {
+function scheduleSidebarCounts({ accountId = null, remote = false, force = false, folders = null } = {}) {
   if (!window.MailBeaconSidebarCounts) return;
   if (remote) for (const a of S.accounts.filter(a => !accountId || a.id === accountId)) {
     sidebarRemoteRequests.set(a.id, force || sidebarRemoteRequests.get(a.id) || false);
+    mergeRequestedSidebarFolders(sidebarRemoteFolders, a.id, folders);
   }
   ++sidebarCountsSeq;
   clearTimeout(sidebarCountsTimer);
@@ -364,6 +386,7 @@ async function refreshSidebarCounts() {
   if (!window.MailBeaconSidebarCounts) return;
   const seq = ++sidebarCountsSeq, scope = sidebarAccountScope();
   const requested = [...sidebarRemoteRequests]; sidebarRemoteRequests.clear();
+  const requestedFolders = new Map(sidebarRemoteFolders); sidebarRemoteFolders.clear();
   const current = () => seq === sidebarCountsSeq && scope === sidebarAccountScope();
   try {
     const snapshot = await invoke('get_sidebar_counts', { accountId: null });
@@ -372,18 +395,23 @@ async function refreshSidebarCounts() {
   if (scope !== sidebarAccountScope()) {
     for (const [id, force] of requested) if (account(id)) {
       sidebarRemoteRequests.set(id, force || sidebarRemoteRequests.get(id) || false);
+      const folderSet = requestedFolders.get(id);
+      mergeRequestedSidebarFolders(sidebarRemoteFolders, id, folderSet instanceof Set ? [...folderSet] : null);
     }
     if (sidebarRemoteRequests.size) scheduleSidebarCounts();
     return;
   }
   await Promise.allSettled(requested.filter(([id]) => account(id)).map(async ([accountId, force]) => {
+    const folderSet = requestedFolders.get(accountId);
     if (sidebarRemoteRunning.has(accountId)) {
       sidebarRemoteRequests.set(accountId, force || sidebarRemoteRequests.get(accountId) || false);
+      mergeRequestedSidebarFolders(sidebarRemoteFolders, accountId, folderSet instanceof Set ? [...folderSet] : null);
       return;
     }
     sidebarRemoteRunning.add(accountId);
     try {
-      const snapshot = await invoke('refresh_sidebar_counts', { accountId, force });
+      const folderList = folderSet instanceof Set && folderSet.size ? [...folderSet] : null;
+      const snapshot = await invoke('refresh_sidebar_counts', folderList ? { accountId, force, folders: folderList } : { accountId, force });
       if (current()) applySidebarCounts(snapshot);
     } catch (error) { console.warn('核对邮件数量失败', error); }
     finally {
@@ -463,6 +491,9 @@ function findMsg(sel) {
     const m = list.find((x) => sameMsg(x, sel.accountId, sel.folder, sel.uid) && (!sel.receiveEpoch || !x.receiveEpoch || x.receiveEpoch === sel.receiveEpoch) && (!sel.uidValidity || !x.uidValidity || x.uidValidity === sel.uidValidity));
     if (m) return m;
   }
+  if (S.attachmentPreviewMail && sameMsg(S.attachmentPreviewMail, sel.accountId, sel.folder, sel.uid)) {
+    return S.attachmentPreviewMail;
+  }
   return null;
 }
 
@@ -473,6 +504,7 @@ function patchMsg(accountId, folder, uid, patch, source = null) {
   }
 }
 function dropMsg(accountId, folder, uid) {
+  viewCache.deleteMessage(accountId, folder, uid);
   // 会话里删掉、移走的邮件不再显示，下次打开时重新查
   if (S.thread) {
     S.thread.items = S.thread.items.filter((m) => !sameMsg(m, accountId, folder, uid));
@@ -539,6 +571,15 @@ function mergeListRows(previous, incoming) {
   return [...merged.values()].sort((a, b) => b.date - a.date || b.uid - a.uid);
 }
 
+function isFolderVisibleInView(accountId, realFolder) {
+  if (!(S.acct === "all" || S.acct === accountId)) return false;
+  if (S.folder === realFolder) return true;
+  if (window.MailBeaconViews?.isVirtual(S.folder)) {
+    return listSources(accountId, S.folder).some((src) => src.folder === realFolder);
+  }
+  return false;
+}
+
 function listSources(accountId, folder) {
   return window.MailBeaconViews.isVirtual(folder)
     ? window.MailBeaconViews.sources(folder, S.folders[accountId] || [])
@@ -568,7 +609,8 @@ async function loadList(accountId, folder, { more = false, force = false, forceR
       if (S.listSeq.get(k) !== seq || (account(accountId)?.receiveEpoch ?? 1) !== epoch) return;
       if (Array.isArray(folders) && folders.length) S.folders[accountId] = folders;
     }
-    if (!more && !indexComplete && account(accountId)?.receiveProtocol !== "pop3" && (virtual || !folder.startsWith("__"))) {
+    const alreadyCompleteInMemory = !forceRefresh && S.exhausted.has(k) && (S.lists.get(k)?.length > 0) && !S.localSnapshots.has(k);
+    if (!more && !indexComplete && !alreadyCompleteInMemory && account(accountId)?.receiveProtocol !== "pop3" && (virtual || !folder.startsWith("__"))) {
       const saved = await loadSavedPage(accountId, folder).catch(() => null);
       if (S.listSeq.get(k) !== seq || (account(accountId)?.receiveEpoch ?? 1) !== epoch) return;
       if (saved) {
@@ -634,7 +676,9 @@ async function loadList(accountId, folder, { more = false, force = false, forceR
       S.exhausted.delete(k);
       S.morePages.delete(k);
     }
-    for (const [real, msgs] of byFolder) loadPreviews(accountId, real, msgs);
+    for (const [real, msgs] of byFolder) {
+      if (isFolderVisibleInView(accountId, real)) loadPreviews(accountId, real, msgs);
+    }
   } catch (e) {
     if (S.listSeq.get(k) !== seq || (account(accountId)?.receiveEpoch ?? 1) !== epoch) return;
     S.listErrors.set(k, String(e));
@@ -695,14 +739,90 @@ function requestServerSearch({ more = false } = {}) {
   }, 180);
 }
 
+function extractSearchSyntaxCompat(rawQuery, currentFilters = {}) {
+  if (window.MailBeaconSearch?.extractSearchSyntax) {
+    const res = window.MailBeaconSearch.extractSearchSyntax(rawQuery, currentFilters);
+    if (res && res.filters) {
+      const f = { ...(currentFilters || {}), ...res.filters };
+      if (res.filters.starredOnly !== undefined && res.filters.flaggedOnly === undefined) f.flaggedOnly = !!res.filters.starredOnly;
+      if (res.filters.hasAttachment !== undefined && res.filters.attachmentOnly === undefined) f.attachmentOnly = !!res.filters.hasAttachment;
+      if (res.filters.days !== undefined && res.filters.relativeDays === undefined) f.relativeDays = res.filters.days;
+      return { ...res, filters: f };
+    }
+    return res;
+  }
+  const filters = { ...(currentFilters || {}) };
+  let extracted = false;
+  const kept = [];
+  const tokens = String(rawQuery || "").match(/(?:[^\s"]+|"[^"]*")+/g) || [];
+  for (const token of tokens) {
+    const fromMatch = /^(?:from|发件人):(.+)$/i.exec(token);
+    if (fromMatch) {
+      const sender = fromMatch[1].replace(/^"|"$/g, "").trim();
+      if (sender) { filters.sender = sender; extracted = true; continue; }
+    }
+    if (/^is:unread$/i.test(token)) { filters.unreadOnly = true; extracted = true; continue; }
+    if (/^is:(?:starred|flagged)$/i.test(token)) { filters.flaggedOnly = true; extracted = true; continue; }
+    if (/^has:attachment$/i.test(token)) { filters.attachmentOnly = true; extracted = true; continue; }
+    const daysMatch = /^days:(\d+)$/i.exec(token);
+    if (daysMatch) {
+      const days = Number(daysMatch[1]);
+      if (days > 0 && days <= 3650) {
+        const d = new Date(Date.now() - (days - 1) * 86400000);
+        const pad = (n) => String(n).padStart(2, "0");
+        filters.after = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+        filters.relativeDays = days;
+        extracted = true;
+        continue;
+      }
+    }
+    kept.push(token);
+  }
+  return { query: extracted ? kept.join(" ").trim() : String(rawQuery || ""), filters, extracted };
+}
+
+function buildActiveFilterChipsCompat(filters = {}, options = {}) {
+  if (window.MailBeaconSearch?.buildActiveFilterChips) {
+    return window.MailBeaconSearch.buildActiveFilterChips(filters, options);
+  }
+  const chips = [];
+  if (filters.sender) chips.push({ key: "sender", label: `发件人: ${filters.sender}`, clearPatch: { sender: "" } });
+  if (filters.unreadOnly) chips.push({ key: "unreadOnly", label: "未读", clearPatch: { unreadOnly: false } });
+  if (filters.flaggedOnly) chips.push({ key: "flaggedOnly", label: "星标", clearPatch: { flaggedOnly: false } });
+  if (filters.attachmentOnly) chips.push({ key: "attachmentOnly", label: "有附件", clearPatch: { attachmentOnly: false } });
+  if (filters.after || filters.before) {
+    const label = filters.after && filters.before ? `${filters.after} ~ ${filters.before}` : filters.after ? `${filters.after} 起` : `至 ${filters.before}`;
+    chips.push({ key: "dateRange", label: `日期: ${label}`, clearPatch: { after: "", before: "", relativeDays: null } });
+  } else if (filters.relativeDays) {
+    chips.push({ key: "days", label: `最近 ${filters.relativeDays} 天`, clearPatch: { relativeDays: null, after: "" } });
+  }
+  if (options.includeExcluded) chips.push({ key: "includeExcluded", label: "含垃圾箱/已删除", clearPatch: { includeExcluded: false } });
+  return chips;
+}
+
+function searchChipOptions() {
+  return {
+    scope: S.searchScope,
+    includeExcluded: S.searchIncludeExcluded,
+    lockedScope: !!S.activeSavedView,
+    accountLabel: S.acct !== "all" ? account(S.acct)?.email : "",
+  };
+}
+
 function searchControls() {
   if (!S.searching) return "";
   const f = S.searchFilters;
+  const activeChips = buildActiveFilterChipsCompat(f, searchChipOptions()) || [];
+  const chipBar = activeChips.length
+    ? `<div class="search-chip-bar" role="group" aria-label="已生效筛选条件">${activeChips.map((chip, idx) => `<button class="search-filter-chip" type="button" data-action="clear-search-chip" data-chip-index="${idx}" title="移除条件：${esc(chip.label)}"><span>${esc(chip.label)}</span><span aria-hidden="true">×</span></button>`).join("")}<button class="link" type="button" data-action="clear-search-filters">清空条件</button></div>`
+    : !S.query.trim()
+      ? `<div class="search-quick-chips" role="group" aria-label="快捷搜索条件"><button class="search-quick-chip" type="button" data-action="quick-search-chip" data-chip="attachment">有附件</button><button class="search-quick-chip" type="button" data-action="quick-search-chip" data-chip="unread">未读</button><button class="search-quick-chip" type="button" data-action="quick-search-chip" data-chip="starred">星标</button><button class="search-quick-chip" type="button" data-action="quick-search-chip" data-chip="days7">最近 7 天</button><button class="search-quick-chip" type="button" data-action="quick-search-chip" data-chip="sender">发件人:</button></div>`
+      : "";
   return `<div class="search-controls" role="group" aria-label="搜索范围与条件">
     <select id="search-scope" aria-label="搜索范围" ${S.activeSavedView ? "disabled" : ""}><option value="folder" ${S.searchScope === "folder" ? "selected" : ""}>${String(S.folder).startsWith("__") ? "当前聚合视图" : "当前文件夹"}</option><option value="account" ${S.searchScope === "account" ? "selected" : ""} ${S.acct === "all" ? "disabled" : ""}>当前账户</option><option value="all" ${S.searchScope === "all" ? "selected" : ""}>全部账户</option></select>
     ${[["unreadOnly","未读"],["flaggedOnly","星标"],["attachmentOnly","有附件"]].map(([name,label])=>`<label><input type="checkbox" data-search-filter="${name}" ${f[name] ? "checked" : ""}>${label}</label>`).join("")}
     <details><summary>更多条件</summary><div class="search-advanced"><input aria-label="发件人" placeholder="发件人" data-search-filter="sender" value="${esc(f.sender || "")}"><label>从 <input type="date" aria-label="开始日期" data-search-filter="after" value="${esc(f.after || "")}"></label><label>至 <input type="date" aria-label="结束日期" data-search-filter="before" value="${esc(f.before || "")}"></label><label><input id="search-include-excluded" type="checkbox" ${S.searchIncludeExcluded ? "checked" : ""}>跨文件夹时包含垃圾邮件和垃圾篓</label></div></details>
-  </div><div class="saved-search-name">${S.activeSavedView ? `<strong>${esc(S.savedViews.find(v=>v.id===S.activeSavedView)?.name||'智能文件夹')}</strong><span>临时修改条件不会覆盖保存定义</span>` : ''}<button class="link search-save" data-action="save-search">${S.activeSavedView?'编辑保存的条件':'保存为智能文件夹'}</button></div>`;
+  </div>${chipBar}<div class="saved-search-name">${S.activeSavedView ? `<strong>${esc(S.savedViews.find(v=>v.id===S.activeSavedView)?.name||'智能文件夹')}</strong><span>临时修改条件不会覆盖保存定义</span>` : ''}<button class="link search-save" data-action="save-search">${S.activeSavedView?'编辑保存的条件':'保存为智能文件夹'}</button></div>`;
 }
 
 function localReadOnly(m) { return !!m && (!!m.localOnly || (isSel(m) && !!S.msg?.localOnly)); }
@@ -831,7 +951,8 @@ function searchNotice() {
     const page = S.searchPage;
     const times = (page.coverage || []).map(c => c.snapshotAt).filter(Boolean);
     const stamp = times.length ? `最近同步 ${fmtDate(Math.min(...times), true)}` : "尚无同步记录";
-    return `<div class="list-note search-coverage" role="status">${esc(window.MailBeaconSearch.coverageText(page.coverage, page.catalogIncomplete))}<br>${esc(stamp)}</div>` + (S.searchErrors || []).map(e => `<div class="list-note">${esc(e.message)} <button data-action="search-refresh">刷新搜索</button></div>`).join("");
+    const hasCoverageErr = (page.coverage || []).some(c => c.error) || (page.catalogIncomplete || []).length > 0;
+    return `<div class="list-note search-coverage${hasCoverageErr ? " err" : ""}" role="status">${esc(window.MailBeaconSearch.coverageText(page.coverage, page.catalogIncomplete))}<br>${esc(stamp)}</div>` + (S.searchErrors || []).map(e => `<div class="list-note err">${esc(e.message)} <button class="link" data-action="search-refresh">刷新搜索</button></div>`).join("");
   }
   const ids = S.acct === "all" ? S.accounts.map((a) => a.id) : [S.acct];
   const failed = [];
@@ -846,7 +967,7 @@ function searchNotice() {
   const notes = [];
   if (failed.length) {
     const detail = failed.map((e) => `${esc(e.email)}：${esc(e.error)}`).join("；");
-    notes.push(`<div class="list-note">本地索引建立失败（${detail}），下面只列出已索引邮件中的匹配。</div>`);
+    notes.push(`<div class="list-note err">本地索引建立失败（${detail}），下面只列出已索引邮件中的匹配。</div>`);
   }
   if (running.length) {
     const detail = running.map(({ email, state }) => {
@@ -867,7 +988,7 @@ function searchNotice() {
   const errors = (S.searchErrors || []).filter((e) => e.query === query);
   if (errors.length) {
     const detail = errors.map((e) => `${e.email}：${e.message}`).join("；");
-    notes.push(`<div class="list-note">搜索暂不可用（${esc(detail)}），无法确认完整结果。请重试或检查账户连接。</div>`);
+    notes.push(`<div class="list-note err">搜索暂不可用（${esc(detail)}），无法确认完整结果。请重试或检查账户连接。</div>`);
   }
   return notes.join("");
 }
@@ -900,7 +1021,53 @@ const PREVIEW_BATCH = 20;
 const PREVIEW_EAGER = 120;
 // 正在下载的邮件正文 { accountId, done }：同一账号的摘要批次先等它（最多几秒），不和读信抢带宽
 let opening = null;
+let prefetchViewTimer = null;
 const PREVIEW_YIELD_MS = 5000;
+const MAX_PREVIEW_CACHE_ENTRIES = 2000;
+
+function createFallbackViewCache() {
+  const entries = new Map();
+  let totalBytes = 0;
+  const maxEntries = 24, maxBytes = 32 * 1024 * 1024, maxSingleBytes = 8 * 1024 * 1024;
+  const keyOf = (s) => s?.accountId && s?.folder && s?.uid != null
+    ? `${s.accountId}|${Number.isSafeInteger(s.receiveEpoch) && s.receiveEpoch > 0 ? s.receiveEpoch : 1}|${s.folder}|${Number.isSafeInteger(s.uidValidity) && s.uidValidity > 0 ? s.uidValidity : 0}|${s.uid}`
+    : null;
+  const removeKey = (k) => { const e = entries.get(k); if (!e) return false; entries.delete(k); totalBytes = Math.max(0, totalBytes - e.bytes); return true; };
+  return {
+    get(s) { const k = keyOf(s), hit = k && entries.get(k); if (!hit) return null; entries.delete(k); entries.set(k, hit); return { ...hit.view, source: { ...hit.source } }; },
+    has(s) { const k = keyOf(s); return !!k && entries.has(k); },
+    put(s, v) {
+      const k = keyOf(s);
+      if (!k || !v || v.partial || v.downloadDeferred || v.localOnly || v.syncError || v.downloadError) return false;
+      const bytes = ((v.html?.length || 0) + (v.text?.length || 0) + (v.replyHtml?.length || 0) + (v.subject?.length || 0)) * 2 + 1024;
+      if (bytes > maxSingleBytes || bytes > maxBytes) { removeKey(k); return false; }
+      removeKey(k);
+      const src = { accountId: s.accountId, receiveEpoch: s.receiveEpoch || 1, folder: s.folder, uidValidity: s.uidValidity || 0, uid: s.uid };
+      entries.set(k, { source: src, view: { ...v, source: src }, bytes });
+      totalBytes += bytes;
+      for (const oldKey of entries.keys()) { if (entries.size <= maxEntries && totalBytes <= maxBytes) break; removeKey(oldKey); }
+      return true;
+    },
+    deleteMessage(accountId, folder, uid) { for (const [k, e] of [...entries]) if (e.source.accountId === accountId && e.source.folder === folder && e.source.uid === uid) removeKey(k); },
+    invalidateFolderGeneration(accountId, folder, keepUidValidity = null) { for (const [k, e] of [...entries]) if (e.source.accountId === accountId && e.source.folder === folder && (keepUidValidity == null || e.source.uidValidity !== keepUidValidity)) removeKey(k); },
+    invalidateAccount(accountId, keepEpoch = null) { for (const [k, e] of [...entries]) if (e.source.accountId === accountId && (keepEpoch == null || e.source.receiveEpoch !== keepEpoch)) removeKey(k); },
+    clear() { entries.clear(); totalBytes = 0; },
+    stats() { return { size: entries.size, totalBytes, maxEntries, maxBytes, maxSingleBytes }; },
+  };
+}
+const viewCache = window.MailBeaconBodyCache?.createViewCache?.() || createFallbackViewCache();
+S.viewCache = viewCache;
+
+function setPreviewCached(k, text) {
+  if (S.previews.has(k)) S.previews.delete(k);
+  S.previews.set(k, text);
+  if (S.previews.size > MAX_PREVIEW_CACHE_ENTRIES) {
+    for (const oldest of S.previews.keys()) {
+      S.previews.delete(oldest);
+      if (S.previews.size <= MAX_PREVIEW_CACHE_ENTRIES) break;
+    }
+  }
+}
 
 const previewKey = (accountId, folder, uid, epoch = 1, validity = 0) => `${key(key(accountId, folder), uid)}${validity ? `|${epoch}|${validity}` : ''}`;
 const messagePreviewKey = m => previewKey(m.accountId, m.folder, m.uid, m.receiveEpoch ?? 1, m.uidValidity || 0);
@@ -910,8 +1077,10 @@ async function loadPreviews(accountId, folder, msgs) {
   const folderKey = key(accountId, folder), generation = S.listSeq.get(folderKey) || 0;
   const validity = S.mailboxGenerations.get(folderKey) || msgs.find(m => m.uidValidity)?.uidValidity || 0;
   if (validity && !S.mailboxGenerations.has(folderKey)) S.mailboxGenerations.set(folderKey, validity);
+  const wasVisibleAtStart = isFolderVisibleInView(accountId, folder);
   const stale = () => (account(accountId)?.receiveEpoch ?? 1) !== epoch || (S.listSeq.get(folderKey) || 0) !== generation
-    || (validity && S.mailboxGenerations.get(folderKey) !== validity);
+    || (validity && S.mailboxGenerations.get(folderKey) !== validity)
+    || (wasVisibleAtStart && !isFolderVisibleInView(accountId, folder));
   const cacheKey = uid => previewKey(accountId, folder, uid, epoch, validity);
   const queuedKey = uid => `${epoch}|${generation}|${cacheKey(uid)}`;
   const need = msgs
@@ -936,7 +1105,7 @@ async function loadPreviews(accountId, folder, msgs) {
         const texts = new Map(got.map((p) => [p.uid, p.text]));
         // 服务器没给摘要的（有的服务器不支持这段部分 FETCH）记成空串，
         // 免得每次重画列表都再请求一遍
-        for (const uid of chunk) S.previews.set(cacheKey(uid), texts.get(uid) || "");
+        for (const uid of chunk) setPreviewCached(cacheKey(uid), texts.get(uid) || "");
         paintPreviews();
       } catch (e) {
         console.warn("摘要加载失败", e);
@@ -1074,6 +1243,7 @@ function invalidateInboxGeneration(accountId, messages, folder = 'INBOX', reques
     S.localLoading.delete(k); S.morePages.delete(k); S.exhausted.delete(k); S.indexing.delete(k); S.listErrors.delete(k);
   }
   const prefix = key(accountId, folder) + '|';
+  viewCache.invalidateFolderGeneration(accountId, folder, validity);
   for (const k of [...S.previews.keys()]) if (k.startsWith(prefix)) S.previews.delete(k);
   for (const [id, arrived] of S.listArrivals) if (arrived.accountId === accountId && arrived.folder === folder && arrived.uidValidity !== validity) S.listArrivals.delete(id);
   for (const set of [S.removed, S.showImages]) for (const k of [...set]) if (k.startsWith(prefix)) set.delete(k);
@@ -1191,7 +1361,8 @@ function onMailEvent(ev) {
       if (previous) S.results.set("__search", { ...previous, hasMore: false, nextCursor: null });
       scheduleSearchRefresh();
     }
-    scheduleSidebarCounts({ accountId: a, remote: true, force: true });
+    viewCache.invalidateFolderGeneration(a, folder);
+    scheduleSidebarCounts({ accountId: a, remote: true, force: true, folders: [folder] });
     attachmentCenter?.scheduleRefresh();
     if (selected && affected.has(S.folder) && !S.activeSavedView) {
       refreshChangedFolder(a, S.folder);
@@ -1209,8 +1380,9 @@ function onMailEvent(ev) {
     if (!opened) return;
     S.msgProgress = ev.received;
     S.msgTotal = ev.total ?? null;
+    if (ev.resumed === true) S.msgResumed = true;
     const el = $(".dl-progress");
-    if (el) el.textContent = progressText(S.msgProgress, S.msgTotal);
+    if (el) el.textContent = progressText(S.msgProgress, S.msgTotal, S.msgResumed);
     return;
   }
   // 大邮件先出的文字版：整封还没到时先显示
@@ -1246,9 +1418,10 @@ function onMailEvent(ev) {
     return;
   }
   if (ev.type === "bulkDownload") {
+    const prevState = S.bulkDownloads[a]?.state;
     S.bulkEventSeq.set(a, (S.bulkEventSeq.get(a) || 0) + 1);
     S.bulkDownloads[a] = ev;
-    renderBulkDownloadStatus(a);
+    renderBulkDownloadStatus(a, { syncAccounts: prevState !== ev.state });
     // 全量下载开始时目录会被记成缓存来源：设置页上已经列着的话刷新一下
     if (ev.state === "preparing" && S.archives[a]) loadArchives(a);
     return;
@@ -1314,6 +1487,7 @@ function onMailEvent(ev) {
       if (ev.state === "online" && !S.folders[a]) loadFolders(a);
       break;
     case "inbox": {
+      if (Number.isSafeInteger(ev.flagsRevision)) live.unreadRevision = Math.max(live.unreadRevision || 0, ev.flagsRevision);
       // 首屏只有最新 100 封（服务器分页的第一页）：保留已经从本地索引导入的
       // 更早邮件，重连后不要把用户翻出来的列表打回第一页
       const k = key(a, "INBOX");
@@ -1324,10 +1498,11 @@ function onMailEvent(ev) {
       const older = current.filter((m) => !started.has(m.uid)
         && (m.uid < minUid || olderFlagsSnapshot(m, ev.flagsRevision)));
       S.lists.set(k, fresh.concat(older));
-      loadPreviews(a, "INBOX", fresh);
+      if (isFolderVisibleInView(a, "INBOX")) loadPreviews(a, "INBOX", fresh);
       break;
     }
     case "newMail": {
+      if (Number.isSafeInteger(ev.flagsRevision)) live.unreadRevision = Math.max(live.unreadRevision || 0, ev.flagsRevision);
       if (S.thread) S.thread.stale = true;
       const list = S.lists.get(key(a, "INBOX")) || [];
       const fresh = keepPresent(ev.messages).map(m => mergeConfirmedFlags(m, m, ev.flagsRevision));
@@ -1348,10 +1523,11 @@ function onMailEvent(ev) {
       visibleListSnapshot?.markNew(fresh);
       // During a drag keep pointer targets fixed; release adds the arrivals.
       if (batchDrag) currentList();
-      loadPreviews(a, "INBOX", fresh);
+      if (isFolderVisibleInView(a, "INBOX")) loadPreviews(a, "INBOX", fresh);
       break;
     }
     case "flags": {
+      if (Number.isSafeInteger(ev.flagsRevision)) live.unreadRevision = Math.max(live.unreadRevision || 0, ev.flagsRevision);
       const byUid = new Map(ev.items.map((f) => [f.uid, f]));
       const list = S.lists.get(key(a, "INBOX")) || [];
       const kept = [];
@@ -1368,13 +1544,19 @@ function onMailEvent(ev) {
         }
       }
       S.lists.set(key(a, "INBOX"), kept);
-      // 搜索结果里的同一封邮件也同步已读和星标
-      for (const m of S.results.get(key(a, "INBOX"))?.items || []) {
-        const raw = flagsEventMatches(ev, m) && byUid.get(m.uid);
-        const f = raw && mergeConfirmedFlags(m, raw, ev.flagsRevision);
-        if (f) Object.assign(m, { seen: f.seen, flagged: f.flagged });
+      // 搜索结果里的同一封邮件也同步已读和星标（覆盖旧 POP3 搜索与现代 IMAP __search）
+      for (const resKey of [key(a, "INBOX"), "__search"]) {
+        const res = S.results.get(resKey);
+        if (!res?.items) continue;
+        res.items = res.items.filter((m) => {
+          if (m.accountId !== a || m.folder !== "INBOX" || !flagsEventMatches(ev, m)) return true;
+          const raw = byUid.get(m.uid);
+          const f = raw && mergeConfirmedFlags(m, raw, ev.flagsRevision);
+          if (f) Object.assign(m, { seen: f.seen, flagged: f.flagged });
+          return !!f || m.uid < ev.minUid || isSel(m) || olderFlagsSnapshot(m, ev.flagsRevision);
+        });
       }
-      // 聚合视图里收件箱的邮件同样同步；在别处删除的移出
+      // 聚合视图里收件箱的邮件同样同步；不再符合视图条件或在别处删除的移出（正在阅读的除外）
       for (const view of ["__unread", "__starred"]) {
         const k = key(a, view);
         const virtual = S.lists.get(k);
@@ -1383,16 +1565,26 @@ function onMailEvent(ev) {
           if (m.folder !== "INBOX" || !flagsEventMatches(ev, m)) return true;
           const raw = byUid.get(m.uid);
           const f = raw && mergeConfirmedFlags(m, raw, ev.flagsRevision);
-          if (f) Object.assign(m, { seen: f.seen, flagged: f.flagged });
-          return f || m.uid < ev.minUid || isSel(m) || olderFlagsSnapshot(m, ev.flagsRevision);
+          if (f) {
+            Object.assign(m, { seen: f.seen, flagged: f.flagged });
+            const matchesView = view === "__unread" ? !f.seen : !!f.flagged;
+            return matchesView || isSel(m);
+          }
+          return m.uid < ev.minUid || isSel(m) || olderFlagsSnapshot(m, ev.flagsRevision);
         }));
       }
       break;
     }
-    case "unread":
+    case "unread": {
+      const unreadRev = ev.flagsRevision ?? ev.flags_revision;
+      if (Number.isSafeInteger(unreadRev)) {
+        if (Number.isSafeInteger(live.unreadRevision) && unreadRev < live.unreadRevision) break;
+        live.unreadRevision = unreadRev;
+      }
       live.unread = ev.count;
       updateBadge();
       break;
+    }
     case "ruleError": {
       // 目标文件夹被删了时每封新邮件都会失败一次；十分钟内同样的错误只提示一次
       const text = `${account(ev.accountId)?.email || ""}：${ev.detail}`;
@@ -1434,8 +1626,9 @@ function syncSummary() {
 function navItem(label, iconName, active, attrs, count) {
   const badge = count && typeof count === 'object' ? window.MailBeaconSidebarCounts?.badge(count, attrs.match(/data-go="([^"]+)"/)?.[1] || attrs.match(/data-action="([^"]+)"/)?.[1])
     : count !== undefined && count !== null && count !== '' ? { text: String(count) } : null;
+  const isZero = !!badge && (badge.text === '0' || badge.text === '—');
   return `<button class="nav-item ${active ? "active" : ""}" ${attrs}>
-    ${icon(iconName)}<span class="label">${esc(label)}</span>${badge ? `<span class="count${badge.partial ? ' partial' : ''}"${badge.title ? ` title="${esc(badge.title)}" aria-label="${esc(badge.ariaLabel)}"` : ''}>${esc(badge.text)}</span>` : ""}
+    ${icon(iconName)}<span class="label">${esc(label)}</span>${badge ? `<span class="count${badge.partial ? ' partial' : ''}${isZero ? ' is-zero' : ''}"${badge.title ? ` title="${esc(badge.title)}" aria-label="${esc(badge.ariaLabel)}"` : ''}>${esc(badge.text)}</span>` : ""}
   </button>`;
 }
 
@@ -1501,6 +1694,7 @@ function renderSidebar() {
     </div>
     <div class="side-bottom">
       ${navItem("设置", "sliders", false, 'data-action="settings"')}
+      <button class="icon-btn side-shortcuts-btn" type="button" data-action="shortcuts" title="键盘快捷键 (?)" aria-label="键盘快捷键 (?)">${icon("help")}</button>
       <div class="side-foot" ${sync.cls === "error" || sync.cls === "offline" ? 'role="button" tabindex="0" data-action="repair-account" aria-label="修复账户连接"' : ''} title="${esc([sync.text, ...S.accounts.map((x) => `${x.email}：${S.live[x.id]?.detail || S.live[x.id]?.state || ""}`)].join("\n"))}">
         <span class="dot ${sync.cls}"></span><span class="sync-text">${esc(sync.text)}</span>
       </div>
@@ -1556,10 +1750,13 @@ function saveUiPrefs() {
 function applyLayout() {
   const app = document.querySelector(".app");
   if (!app) return;
-  app.style.setProperty("--list-w", `${clampListWidth(S.ui.listWidth)}px`);
+  const listW = `${clampListWidth(S.ui.listWidth)}px`;
+  app.style.setProperty("--list-w", listW);
+  document.documentElement?.style?.setProperty("--list-w", listW);
   app.classList.toggle("rail-collapsed", S.ui.collapsed);
   if (!S.ui.collapsed) app.classList.remove("rail-peek");
   document.body.classList.toggle("rail-collapsed", !!S.ui.collapsed);
+  updateDockedReplyPad();
 }
 
 function setRailPeek(on) {
@@ -1616,6 +1813,22 @@ function searchText(text) {
   return window.MailBeaconSearch?.highlightText(text, searchActive() ? S.query : "") ?? esc(text);
 }
 
+function rowActionsHtml(m, g, unread) {
+  if (S.batchMode || !m || m.folder === "__outbox" || m.folder === "__local_drafts") return "";
+  const role = folderInfo(m.accountId, m.folder)?.role || (m.folder === "INBOX" ? "inbox" : "other");
+  const moving = S.moving.has(messageKey(m));
+  const readOnly = localReadOnly(m);
+  const canArchive = !moving && !readOnly && !!(folderByRole(m.accountId, "archive") || folderByRole(m.accountId, "all")) && role !== "archive" && role !== "all";
+  const canTrash = !moving && !readOnly && role !== "trash" && role !== "local-drafts" && !!folderByRole(m.accountId, "trash");
+  const canFlag = !moving && account(m.accountId)?.receiveProtocol !== "pop3";
+  const btns = [];
+  if (canArchive) btns.push(`<span class="row-action-btn" role="button" data-row-action="archive" title="归档" aria-label="归档">${icon("archive")}</span>`);
+  if (canTrash) btns.push(`<span class="row-action-btn" role="button" data-row-action="trash" title="删除" aria-label="删除">${icon("trash")}</span>`);
+  if (!moving) btns.push(`<span class="row-action-btn" role="button" data-row-action="toggle-seen" title="${unread ? "标为已读" : "标为未读"}" aria-label="${unread ? "标为已读" : "标为未读"}">${icon(unread ? "mail" : "unread")}</span>`);
+  if (canFlag) btns.push(`<span class="row-action-btn${g.flagged ? " on" : ""}" role="button" data-row-action="toggle-flagged" title="${g.flagged ? "取消星标" : "加星标"}" aria-label="${g.flagged ? "取消星标" : "加星标"}">${icon("star")}</span>`);
+  return btns.length ? `<span class="row-actions" role="group" aria-label="邮件快捷操作">${btns.join("")}</span>` : "";
+}
+
 function rowHtml(g, grouped, multi) {
   const m = g.latest;
   const sentView = S.folder !== "INBOX" && ["sent", "outbox"].includes(folderInfo(m.accountId, m.folder)?.role || (m.folder === "__outbox" ? "outbox" : ""));
@@ -1627,12 +1840,15 @@ function rowHtml(g, grouped, multi) {
   const checked = MS().state(g,S.batch);
   const snooze=window.MailBeaconProductivity?.snoozeFor(m,S.mailReminders);
   const pendingFlag = (g.items || [m]).map(item => S.flagOperations.get(MS().key(item))).find(Boolean);
-  return `<div class="mail-row ${S.batchMode?"selectable":""} ${checked!=="none"?"batch-selected":""}">${S.batchMode ? `<button class="mail-checkbox" role="checkbox" aria-checked="${checked==="mixed"?"mixed":checked==="all"}" aria-label="选择 ${esc(m.subject||"无主题")}" data-select-mail="${esc(MS().key(m))}">${checked==="all"?"✓":checked==="mixed"?"−":""}</button>` : ""}<button class="row ${unread ? "unread" : ""} ${sel ? "sel" : ""}" data-open="${esc(m.accountId)}|${m.uid}|${esc(m.folder)}"${S.batchMode ? ` aria-pressed="${checked!=="none"}"` : ""}${g.count > 1 ? ` aria-label="${esc(`${who}，${m.subject || "(无主题)"}，会话共 ${g.count} 封${unread ? `，${g.unread} 封未读` : ""}`)}"` : ""}>
-    ${unread ? '<span class="unread-dot"></span>' : ""}
+  const displayUnread = pendingFlag?.action === "seen" ? !pendingFlag.value : unread;
+  const displayFlagged = pendingFlag?.action === "flagged" ? !!pendingFlag.value : !!g.flagged;
+  const isMoving = S.moving.has(messageKey(m));
+  return `<div class="mail-row ${S.batchMode?"selectable":""} ${checked!=="none"?"batch-selected":""} ${isMoving?"is-moving":""}">${S.batchMode ? `<button class="mail-checkbox" role="checkbox" aria-checked="${checked==="mixed"?"mixed":checked==="all"}" aria-label="选择 ${esc(m.subject||"无主题")}" data-select-mail="${esc(MS().key(m))}">${checked==="all"?icon("check"):checked==="mixed"?icon("minus"):""}</button>` : ""}<button class="row ${displayUnread ? "unread" : ""} ${sel ? "sel" : ""}" data-open="${esc(m.accountId)}|${m.uid}|${esc(m.folder)}"${S.batchMode ? ` aria-pressed="${checked!=="none"}"` : ""}${g.count > 1 ? ` aria-label="${esc(`${who}，${m.subject || "(无主题)"}，会话共 ${g.count} 封${displayUnread ? `，${g.unread} 封未读` : ""}`)}"` : ""}>
+    ${displayUnread ? '<span class="unread-dot"></span>' : ""}
     <div class="l1"><span class="from">${searchText(who)}${g.count > 1 ? `<span class="thread-count" aria-hidden="true">${g.count}</span>` : ""}</span><span class="date">
-      ${snooze ? `<span class="snooze-badge" title="稍后处理：${esc(fmtDate(snooze.dueAt,true))}" aria-label="稍后处理：${esc(fmtDate(snooze.dueAt,true))}">◷ ${esc(fmtDate(snooze.dueAt))}</span>` : ""}${pendingFlag ? `<span class="flag-saving" role="status" aria-label="${flagProgressLabel(pendingFlag)}" title="${flagProgressLabel(pendingFlag)}">${icon("refresh")}</span>` : ""}${g.flagged ? icon("star", "star") : ""}${g.attachment ? icon("clip") : ""}
+      ${snooze ? `<span class="snooze-badge" title="稍后处理：${esc(fmtDate(snooze.dueAt,true))}" aria-label="稍后处理：${esc(fmtDate(snooze.dueAt,true))}">◷ ${esc(fmtDate(snooze.dueAt))}</span>` : ""}${pendingFlag ? `<span class="flag-saving" role="status" aria-label="${flagProgressLabel(pendingFlag)}" title="${flagProgressLabel(pendingFlag)}">${icon("refresh")}</span>` : ""}${displayFlagged ? icon("star", "star") : ""}${g.attachment ? icon("clip") : ""}
       ${multi ? `<span class="acct-dot" style="background:${accountColor(account(m.accountId))}" title="${esc(account(m.accountId)?.email || "")}"></span>` : ""}${esc(fmtDate(m.date))}</span></div>
-    <div class="l2"><span class="subj">${searchText(m.subject || "(无主题)")}</span><span class="prev">${searchText(prev)}</span></div>
+    <div class="l2"><span class="subj">${searchText(m.subject || "(无主题)")}</span><span class="prev">${searchText(prev)}</span></div>${rowActionsHtml(m, g, displayUnread)}
   </button></div>`;
 }
 
@@ -1657,10 +1873,12 @@ function renderList() {
   const activeQuery = document.activeElement?.id === "q" ? document.activeElement.value : null;
   const queryValue = activeQuery ?? S.query;
   const head = S.searching
-    ? `<div class="search-box">${icon("search")}<input id="q" placeholder="搜索发件人、主题、内容" value="${esc(queryValue)}" autocomplete="off" spellcheck="false"></div>
+    ? `<div class="search-box">${icon("search")}<input id="q" placeholder="搜索发件人、主题、内容（支持 from: / has:attachment / is:unread）" value="${esc(queryValue)}" autocomplete="off" spellcheck="false"></div>
+       <button class="icon-btn${S.batchMode ? " active" : ""}" data-action="toggle-batch" title="${S.batchMode ? "退出多选" : "多选邮件"}" aria-label="${S.batchMode ? "退出多选" : "多选邮件"}" aria-pressed="${!!S.batchMode}">${icon("checkAll")}</button>
        <button class="icon-btn" data-action="search-close" title="取消">${icon("x")}</button>
        <button class="icon-btn" data-action="list-menu" title="更多">${icon("more")}</button>`
     : `<h1 data-tauri-drag-region>${esc(folderTitle())}</h1>
+       <button class="icon-btn${S.batchMode ? " active" : ""}" data-action="toggle-batch" title="${S.batchMode ? "退出多选" : "多选邮件"}" aria-label="${S.batchMode ? "退出多选" : "多选邮件"}" aria-pressed="${!!S.batchMode}">${icon("checkAll")}</button>
        <button class="icon-btn${S.checking ? " spin" : ""}" data-action="check-mail" title="收取新邮件 (${primaryShortcut('N', { shift: true })})"${S.checking ? " disabled" : ""}>${icon("refresh")}</button>
        <button class="icon-btn" data-action="list-menu" title="更多">${icon("more")}</button>`;
   const filters = S.searching ? "" : filterBar();
@@ -1777,7 +1995,7 @@ function saveReceiptPrefs() {
 function receiptBar(v, m, role) {
   if (!X().offerReceipt(v, role, account(m.accountId)?.email, S.receiptsHandled.has(receiptKey(m, v)))) return "";
   return `<div class="img-bar receipt-bar" role="group" aria-label="已读回执">发件人请求已读回执${esc(X().receiptNote(v))}
-    <button data-action="receipt-send">发送回执</button><button data-action="receipt-ignore" style="background:none;padding:0">不发送</button></div>`;
+    <button data-action="receipt-send">发送回执</button><button class="link" data-action="receipt-ignore">不发送</button></div>`;
 }
 
 async function answerReceipt(send) {
@@ -1810,7 +2028,7 @@ function outboxBar(m, role) {
     ? `<div class="outbox-error">发送需要处理：${esc(item.lastError)}${item.attempts >= 5 ? '（已停止自动重试）<button class="secondary" data-action="send-records">查看发送记录</button>' : "（稍后重试）"}</div>` : "";
   const editing = S.outboxEditing === `${m.accountId}|${m.uid}`;
   return `<div class="img-bar outbox-bar">${icon("clock")}<span>将于 ${esc(when)} 发送${item.sendAt < Date.now() && !item.lastError ? "（MailBeacon 运行时到点发出）" : ""}</span>
-    ${editing ? `<input type="datetime-local" id="outbox-send-at" value="${X().toLocalInput(item.sendAt)}" aria-label="新的发送时间"><button data-action="outbox-reschedule-ok">确定</button><button data-action="outbox-reschedule-cancel" style="background:none;padding:0">取消</button>` : ""}
+    ${editing ? `<input type="datetime-local" id="outbox-send-at" value="${X().toLocalInput(item.sendAt)}" aria-label="新的发送时间"><button data-action="outbox-reschedule-ok">确定</button><button class="link" data-action="outbox-reschedule-cancel">取消</button>` : ""}
     ${problem}</div>`;
 }
 
@@ -1984,19 +2202,224 @@ function updateReaderAroundBody(reader, markup) {
   return true;
 }
 
+let readerImageAbort = null;
+let readerImageHideTimer = null;
+
+function senderImageTrustKey(addr) {
+  const trimmed = String(addr || "").trim().toLowerCase();
+  return trimmed ? `from:${trimmed}` : "";
+}
+
+function isSenderImageTrusted(addr) {
+  const k = senderImageTrustKey(addr);
+  return !!k && S.showImages.has(k);
+}
+
+function canShowRemoteImages(m, v) {
+  if (!m || !v) return false;
+  const imgKey = key(key(m.accountId, m.folder), m.uid);
+  return S.showImages.has(imgKey) || isSenderImageTrusted(v.from?.addr);
+}
+
+function revokeSenderImageTrust(addr) {
+  const trustKey = senderImageTrustKey(addr);
+  if (!trustKey || !S.showImages.has(trustKey)) return;
+  S.showImages.delete(trustKey);
+  if (S.sel) S.remoteImageStates.delete(messageKey(S.sel));
+  saveImagePrefs();
+  toast(`已取消始终显示 ${String(addr).trim()} 的图片`);
+  renderReader();
+}
+
+function remoteImageBarMarkup(v, m, showImg) {
+  if (!v?.html || !v.hasRemote) return "";
+  const imgKey = key(key(m.accountId, m.folder), m.uid);
+  if (!showImg) {
+    const canTrustSender = !!senderImageTrustKey(v.from?.addr);
+    return `<div class="img-bar" data-remote-img-bar="${esc(imgKey)}" role="region" aria-label="外部图片隐私保护"><span class="img-bar-text">${icon("shield")}<span>为保护隐私，已拦截外部图片</span></span><span class="img-bar-actions"><button data-action="show-images">本次显示</button>${canTrustSender ? '<button class="link" data-action="always-images">信任此发件人</button>' : ""}</span></div>`;
+  }
+  const st = S.remoteImageStates.get(imgKey);
+  if (st?.state === "loading") {
+    return `<div class="img-bar is-loading" data-remote-img-bar="${esc(imgKey)}" role="status"><span class="img-bar-text">正在加载外部图片…</span></div>`;
+  }
+  if (st?.state === "error" && st.failed > 0) {
+    return `<div class="img-bar is-error" data-remote-img-bar="${esc(imgKey)}" role="status"><span class="img-bar-text">${st.failed} 张图片加载失败</span><span class="img-bar-actions"><button class="link" type="button" data-action="retry-images">重试</button></span></div>`;
+  }
+  return "";
+}
+
+function syncRemoteImageBarDom(imgKey) {
+  const reader = $("#reader");
+  if (!reader || !S.sel || messageKey(S.sel) !== imgKey || !S.msg) return;
+  const m = findMsg(S.sel);
+  if (!m) return;
+  const showImg = canShowRemoteImages(m, S.msg);
+  const nextHtml = remoteImageBarMarkup(S.msg, m, showImg);
+  const existing = $('[data-remote-img-bar]', reader);
+  if (!nextHtml) {
+    existing?.remove?.();
+    return;
+  }
+  if (existing) {
+    const tmp = document.createElement("div");
+    tmp.innerHTML = nextHtml;
+    const replacement = tmp.children?.[0] || tmp.firstChild;
+    if (replacement && existing.parentNode) {
+      existing.parentNode.insertBefore(replacement, existing);
+      existing.remove();
+    }
+    return;
+  }
+  const head = $(".mail-card .mail-head", reader);
+  if (head?.parentNode) {
+    const tmp = document.createElement("div");
+    tmp.innerHTML = nextHtml;
+    const node = tmp.children?.[0] || tmp.firstChild;
+    if (node) head.parentNode.insertBefore(node, head.nextSibling || null);
+  }
+}
+
+function hideReaderLinkPreview() {
+  const reader = $("#reader");
+  const bar = reader && $(".reader-link-preview", reader);
+  bar?.remove?.();
+}
+
+function inspectMailLinkCompat(href, visibleText) {
+  if (window.MailBeaconReaderNav?.inspectMailLink) {
+    return window.MailBeaconReaderNav.inspectMailLink(href, visibleText);
+  }
+  const raw = String(href || "").trim();
+  if (!raw || raw.startsWith("#") || /^(?:cid|javascript|vbscript|about|data):/i.test(raw)) {
+    return { show: false };
+  }
+  if (/^(?:mailto|tel):/i.test(raw)) {
+    let decoded = raw;
+    try { decoded = decodeURIComponent(raw); } catch {}
+    const domain = raw.toLowerCase().startsWith("mailto:") ? decoded.slice(7).split("?")[0] : decoded.slice(4);
+    return { show: true, href: raw, domain, displayUrl: decoded, suspicious: false, warning: "" };
+  }
+  let parsed;
+  try { parsed = new URL(raw); } catch { return { show: false }; }
+  if (!/^https?:$/i.test(parsed.protocol)) return { show: false };
+  const host = parsed.hostname.toLowerCase();
+  const baseDomain = (h) => {
+    const parts = h.replace(/\.$/, "").split(".").filter(Boolean);
+    if (parts.length <= 2) return parts.join(".");
+    const twoLevel = /^(?:co|com|org|net|edu|gov|ac)\.[a-z]{2}$/i.test(parts.slice(-2).join("."));
+    return parts.slice(twoLevel ? -3 : -2).join(".");
+  };
+  const isIp = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(":");
+  const punycode = host.includes("xn--");
+  const textTrim = String(visibleText || "").trim();
+  let textHost = "";
+  const urlLike = /^(?:https?:\/\/)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?:[/:?#]|$)/i.exec(textTrim);
+  if (urlLike && !textTrim.includes("@")) textHost = urlLike[1].toLowerCase();
+  const mismatch = !!textHost && baseDomain(textHost) !== baseDomain(host);
+  const suspicious = mismatch || punycode || (!!textHost && isIp);
+  let decodedUrl = parsed.href;
+  try { decodedUrl = decodeURIComponent(parsed.href); } catch {}
+  const displayUrl = decodedUrl.length > 96 ? `${decodedUrl.slice(0, 62)}…${decodedUrl.slice(-26)}` : decodedUrl;
+  return {
+    show: true,
+    href: parsed.href,
+    domain: host,
+    displayUrl,
+    suspicious,
+    warning: suspicious ? `实际跳转至 ${host}` : "",
+  };
+}
+
+function showReaderLinkPreview(linkEl) {
+  const reader = $("#reader");
+  if (!reader || !linkEl) return;
+  const rawAttr = linkEl.getAttribute?.("href") || linkEl.dataset?.link || linkEl.href || "";
+  if (!rawAttr || String(rawAttr).trim().startsWith("#")) return hideReaderLinkPreview();
+  const href = linkEl.dataset?.link || linkEl.href || rawAttr;
+  const info = inspectMailLinkCompat(href, linkEl.textContent || "");
+  if (!info?.show) return hideReaderLinkPreview();
+  let bar = $(".reader-link-preview", reader);
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.className = "reader-link-preview";
+    bar.setAttribute("role", "status");
+    reader.appendChild(bar);
+  }
+  bar.classList.toggle("is-warn", !!info.suspicious);
+  const rest = info.domain && info.displayUrl ? info.displayUrl.replace(info.domain, `\0${info.domain}\0`) : info.displayUrl || info.href;
+  const parts = String(rest).split("\0");
+  const urlHtml = parts.length === 3
+    ? `${esc(parts[0])}<strong class="reader-link-domain">${esc(parts[1])}</strong>${esc(parts[2])}`
+    : `<strong class="reader-link-domain">${esc(info.domain || "")}</strong> ${esc(info.displayUrl || info.href)}`;
+  bar.innerHTML = info.suspicious
+    ? `<span class="reader-link-warn">⚠ ${esc(info.warning || `实际跳转至 ${info.domain}`)}</span> · <span class="reader-link-url">${urlHtml}</span>`
+    : `<span class="reader-link-url">${urlHtml}</span>`;
+}
+
+function bindLinkPreviewEvents(docOrRoot) {
+  if (!docOrRoot?.addEventListener) return;
+  docOrRoot.addEventListener("mouseover", (e) => {
+    const a = e.target?.closest?.("a[href], [data-link]");
+    if (a) showReaderLinkPreview(a);
+  });
+  docOrRoot.addEventListener("mouseout", (e) => {
+    const a = e.target?.closest?.("a[href], [data-link]");
+    if (a && (!e.relatedTarget || !a.contains?.(e.relatedTarget))) hideReaderLinkPreview();
+  });
+  docOrRoot.addEventListener("focusin", (e) => {
+    const a = e.target?.closest?.("a[href], [data-link]");
+    if (a) showReaderLinkPreview(a);
+  });
+  docOrRoot.addEventListener("focusout", (e) => {
+    if (e.target?.closest?.("a[href], [data-link]")) hideReaderLinkPreview();
+  });
+}
+
+function updateReaderFloatNav() {
+  const reader = $("#reader");
+  const scroll = reader && $(".read-scroll", reader);
+  if (!reader || !scroll) return;
+  const existing = $(".reader-float-nav", reader);
+  if (!S.sel || !S.msg || (scroll.scrollTop || 0) <= 420) {
+    existing?.remove?.();
+    return;
+  }
+  const attCount = S.msg.attachments?.length || 0;
+  let showAttBtn = attCount > 0;
+  const attsEl = $(".atts", scroll);
+  if (showAttBtn && attsEl?.getBoundingClientRect && scroll.getBoundingClientRect) {
+    showAttBtn = attsEl.getBoundingClientRect().bottom < scroll.getBoundingClientRect().top + 12;
+  }
+  let nav = existing;
+  if (!nav) {
+    nav = document.createElement("div");
+    nav.className = "reader-float-nav";
+    nav.setAttribute("role", "toolbar");
+    nav.setAttribute("aria-label", "阅读快速定位");
+    reader.appendChild(nav);
+  }
+  const html = `<button class="reader-float-btn" type="button" tabindex="-1" data-action="reader-scroll-top" title="回到顶部">↑ 顶部</button>${showAttBtn ? `<button class="reader-float-btn" type="button" tabindex="-1" data-action="reader-scroll-atts" title="跳至附件区">${icon("clip")}<span>附件(${attCount})</span></button>` : ""}`;
+  if (nav.innerHTML !== html) nav.innerHTML = html;
+}
+
 function renderReader() {
   syncNativeMenu();
   const r = $("#reader");
   const m = findMsg(S.sel);
   if (!S.sel || !m) {
+    readerImageAbort?.abort();
+    readerImageAbort = null;
+    clearTimeout(readerImageHideTimer);
+    hideReaderLinkPreview();
     cancelReaderScroll();
     r.dataset.sig = "";
     r._bodyView = null;
     r.innerHTML = `<div class="toolbar" data-tauri-drag-region></div>
-      <div class="reader-empty"><div>${icon("mail", "big")}<div>没有选中邮件</div></div></div>`;
+      <div class="reader-empty"><div><div class="reader-empty-icon">${icon("mail", "big")}</div><div>没有选中邮件</div><p class="reader-empty-sub">选择左侧邮件阅读，或使用快捷键快速处理</p><div class="reader-empty-tips"><span><kbd>J</kbd> / <kbd>K</kbd> 切换</span><span><kbd>Space</kbd> 翻页读未读</span><button class="link" type="button" data-action="compose"><kbd>${esc(primaryShortcut("N"))}</kbd> 写新邮件</button><button class="link" type="button" data-action="shortcuts"><kbd>?</kbd> 快捷键</button></div></div></div>`;
     if (!S.sel || readerHintOpening?.seq !== openSeq || readerHintOpening.key !== messageKey(S.sel)) {
       hideReaderHint({ immediate: true });
     }
+    syncDockedComposeLayout();
     return;
   }
   const { items, index: idx } = listEntries();
@@ -2040,33 +2463,37 @@ function renderReader() {
     card = `<div class="mail-card"><div class="mail-head">${avatar(m.fromName || m.fromAddr, m.fromAddr)}
       <div class="who"><div class="line1"><span class="name">${esc(m.fromName || m.fromAddr)}</span><span class="addr">${esc(m.fromAddr)}</span></div></div>
       <div class="when">${esc(fmtDate(m.date, true))}</div></div>
-      <div class="mail-body"><div class="dl-progress" role="status">${esc(progressText(S.msgProgress, S.msgTotal))}</div><div class="skeleton" style="border:0;padding:0 26px 24px"><i style="width:80%"></i><i style="width:92%"></i><i style="width:64%"></i></div></div></div>`;
+      <div class="mail-body"><div class="dl-progress" role="status">${esc(progressText(S.msgProgress, S.msgTotal, S.msgResumed))}</div><div class="skeleton" style="border:0;padding:0 26px 24px"><i style="width:80%"></i><i style="width:92%"></i><i style="width:64%"></i></div></div></div>`;
   } else {
     const me = account(m.accountId)?.email.toLowerCase();
     const toLine = [
-      v.to.length ? `收件人：${recipientChips(v.to, me)}` : "",
-      v.cc.length ? `抄送：${recipientChips(v.cc, me)}` : "",
+      v.to?.length ? `收件人：${recipientChips(v.to, me)}` : "",
+      v.cc?.length ? `抄送：${recipientChips(v.cc, me)}` : "",
       v.bcc?.length ? `密送：${recipientChips(v.bcc, me)}` : "",
     ].filter(Boolean).join("　");
-    const imgKey = key(key(m.accountId, m.folder), m.uid);
-    const showImg = S.showImages.has(imgKey) || S.showImages.has("from:" + v.from.addr.toLowerCase());
-    const imgBar = (v.html && v.hasRemote && !showImg
-      ? `<div class="img-bar"><button data-action="show-images">显示图片</button><button data-action="always-images" style="background:none;padding:0">始终显示此发件人的图片</button></div>` : "")
+    const showImg = canShowRemoteImages(m, v);
+    const imgBar = remoteImageBarMarkup(v, m, showImg)
       + (v.localOnly && !v.syncing ? `<div class="img-bar offline-bar" role="status" title="${esc(v.syncError || "连接邮箱后可同步邮件状态")}；删除、移动暂不可用，仍可尝试同步标记、回复并保存草稿"><span>邮件状态未同步</span><button data-action="retry">重新连接</button></div>` : "")
       + (v.partial || v.localOnly ? "" : receiptBar(v, m, role)) + outboxBar(m, role)
       + (v.partial ? `<div class="partial-bar" role="status"${v.downloadError ? ` title="${esc(v.downloadError)}"` : ""}>${icon("clock")}${v.downloadError
         ? '<span>图片和附件下载失败，正文仍可阅读</span><button class="secondary" data-action="download-full">重试下载</button>'
         : v.downloadDeferred
           ? `<span>正文已加载</span><button class="secondary" data-action="download-full">下载图片和附件${v.size ? `（${esc(fmtBytes(v.size))}）` : ""}</button>`
-          : `<span>图片和附件还在下载</span><span class="dl-progress">${esc(progressText(S.msgProgress, S.msgTotal ?? v.size))}</span>`}</div>` : "");
-    const atts = v.attachments.length
-      ? `<div class="atts">${v.attachments.map((x) => `<button class="att" data-att="${x.index}" data-attachment-source="${esc(JSON.stringify({ ...selectionOf(m), receiveEpoch: m.receiveEpoch ?? v.receiveEpoch ?? 1, uidValidity: v.uidValidity, localOnly: !!v.localOnly, index: x.index }))}" title="双击打开，右键显示更多">${icon("file")}<span class="n">${esc(x.name)}</span><span class="s">${fmtSize(x.size)}</span></button>`).join("")}</div>` : "";
+          : `<span>图片和附件还在下载</span><span class="dl-progress">${esc(progressText(S.msgProgress, S.msgTotal ?? v.size, S.msgResumed))}</span>`}</div>` : "");
+    const attList = v.attachments || [];
+    const atts = attList.length
+      ? `<div class="atts">${attList.map((x) => `<button class="att" data-att="${x.index}" data-attachment-source="${esc(JSON.stringify({ ...selectionOf(m), receiveEpoch: m.receiveEpoch ?? v.receiveEpoch ?? 1, uidValidity: v.uidValidity, localOnly: !!v.localOnly, index: x.index }))}" title="单击预览，双击打开，右键显示更多">${icon("file")}<span class="n">${esc(x.name)}</span><span class="s">${fmtSize(x.size)}</span></button>`).join("")}${attList.length >= 2 ? `<button class="secondary att-save-all" type="button" data-action="save-all-attachments" title="将全部附件保存到下载文件夹">${icon("download")}<span>全部保存</span></button>` : ""}</div>` : "";
     const body = v.html
-      ? `<iframe id="mail-frame" sandbox="allow-same-origin allow-popups" referrerpolicy="no-referrer"></iframe>`
+      ? `<iframe id="mail-frame" sandbox="allow-same-origin allow-popups allow-scripts" referrerpolicy="no-referrer"></iframe>`
       : `<div class="plain">${linkify(v.text)}</div>`;
+    const fromAddr = String(v.from?.addr || "").trim();
+    const fromName = String(v.from?.name || "").trim();
+    const senderLine = fromAddr
+      ? `<button class="person sender-chip" type="button" data-action="show-person" data-name="${esc(fromName)}" data-addr="${esc(fromAddr)}" title="${esc(fromName ? `${fromName} <${fromAddr}>` : fromAddr)}"><span class="name">${esc(fromName || fromAddr)}</span>${fromName ? `<span class="addr">${esc(fromAddr)}</span>` : ""}</button><button class="icon-btn copy-addr-btn" type="button" data-action="copy-addr" data-addr="${esc(fromAddr)}" title="复制发件人邮箱 (${esc(fromAddr)})" aria-label="复制发件人邮箱">${icon("copy")}</button>`
+      : `<span class="name">${esc(fromName || "(未知发件人)")}</span>`;
     card = `<div class="mail-card">
-      <div class="mail-head">${avatar(v.from.name || v.from.addr, v.from.addr)}
-        <div class="who"><div class="line1"><span class="name">${esc(v.from.name || v.from.addr)}</span><span class="addr">${esc(v.from.name ? v.from.addr : "")}</span></div>
+      <div class="mail-head">${avatar(fromName || fromAddr, fromAddr)}
+        <div class="who"><div class="line1">${senderLine}</div>
         <div class="to">${toLine}</div></div>
         <div class="when">${esc(fmtDate(v.date || m.date, true))}</div>
       </div>${imgBar}${atts}
@@ -2089,11 +2516,12 @@ function renderReader() {
     if (archiveButton) archiveButton.disabled = !canArchive;
     highlightReaderSearch();
     renderReaderHint();
+    syncDockedComposeLayout();
     return;
   }
   const bodyView = v && !S.msgError
     ? { source: window.MailBeaconSearch.source(m, v), html: v.html, text: v.text, partial: !!v.partial,
-        remoteAllowed: S.showImages.has(key(key(m.accountId, m.folder), m.uid)) || S.showImages.has("from:" + v.from.addr.toLowerCase()) } : null;
+        remoteAllowed: canShowRemoteImages(m, v) } : null;
   const previousBody = r._bodyView;
   const markup = `${toolbar}<div class="read-scroll">
     <div class="subject-line"><h2>${esc(subject)}</h2>
@@ -2108,16 +2536,24 @@ function renderReader() {
   r.dataset.sig = sig;
   r._bodyView = bodyView;
   if (!keptBody) {
+    hideReaderLinkPreview();
     cancelReaderScroll();
     r.innerHTML = markup;
+    const scrollEl = $(".read-scroll", r);
+    scrollEl?.addEventListener?.("scroll", updateReaderFloatNav, { passive: true });
     if (readerEntry?.seq === openSeq && readerEntry.key === messageKey(m)) {
       readerEntry.startedAt ??= Date.now();
-      applyReaderEntry($(".read-scroll", r), readerEntry.startedAt, 200);
+      applyReaderEntry(scrollEl, readerEntry.startedAt, 200);
     }
     if (v?.html) mountFrame(v, m);
+    else { readerImageAbort?.abort(); readerImageAbort = null; }
+  } else {
+    $(".read-scroll", r)?.addEventListener?.("scroll", updateReaderFloatNav, { passive: true });
   }
   highlightReaderSearch();
   renderReaderHint();
+  updateReaderFloatNav();
+  syncDockedComposeLayout();
 }
 
 function highlightReaderSearch() {
@@ -2178,53 +2614,295 @@ function keepMailFragment(e, link) {
 }
 
 
-function openMailImage(e) {
-  const img = e.target.closest?.("img");
+function suggestedImageName(src, fallback = "image.png") {
+  if (!src) return fallback;
+  if (/^data:image\/([a-z0-9.+-]+)/i.test(src)) {
+    const ext = RegExp.$1.toLowerCase().replace("jpeg", "jpg").replace("svg+xml", "svg").replace("x-icon", "ico");
+    return `inline-image.${ext}`;
+  }
+  try {
+    const u = new URL(src);
+    const tail = decodeURIComponent(u.pathname.split("/").pop() || "").trim();
+    if (tail) return tail;
+  } catch {}
+  return fallback;
+}
+
+function collectFrameImages(doc) {
+  const out = [];
+  for (const img of doc?.querySelectorAll?.("img") || []) {
+    const src = String(img.currentSrc || img.src || "").trim();
+    if (!src || /^cid:/i.test(src)) continue;
+    out.push({ el: img, src, alt: img.alt || "", name: img.alt || suggestedImageName(src) });
+  }
+  return out;
+}
+
+function openImageViewer(img, doc, accountId = null, returnFocusEl = null) {
+  if (!img) return false;
+  const src = String(img.currentSrc || img.src || "").trim();
+  if (!src || /^cid:/i.test(src)) return false;
+  if (window.MailImageLightbox?.open) {
+    const list = collectFrameImages(doc);
+    const idx = Math.max(0, list.findIndex((item) => item.el === img || item.src === src));
+    window.MailImageLightbox.open({
+      images: list.length ? list.map(({ src: s, alt, name }) => ({ src: s, alt, name })) : [{ src, alt: img.alt || "", name: suggestedImageName(src) }],
+      index: idx,
+      accountId: accountId || null,
+      invoke,
+      toast,
+      returnFocusEl,
+    });
+    return true;
+  }
+  invoke("open_inline_image", accountId ? { src, accountId } : { src }).catch(fail);
+  return true;
+}
+
+function openMailImage(e, doc = null, accountId = null, returnFocusEl = null) {
+  const img = e.target?.closest?.("img");
   if (!img) return;
-  const src = (img.currentSrc || img.src || "").trim();
-  if (!src) return;
+  const src = String(img.currentSrc || img.src || "").trim();
+  if (!src || /^cid:/i.test(src)) return;
   e.preventDefault();
-  invoke("open_inline_image", { src }).catch(fail);
+  openImageViewer(img, doc || img.ownerDocument, accountId, returnFocusEl);
+}
+
+function normalizeRemoteImageUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (s.startsWith("//") && s.length > 4) return `https:${s}`;
+  if (/^https?:\/\//i.test(s)) return s;
+  return "";
+}
+
+async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, forceRetry = false } = {}) {
+  if (!doc?.querySelectorAll) return;
+  const imgs = [...(doc.querySelectorAll("img") || [])];
+  const useProxy = !!account(accountId)?.proxy?.enabled;
+  const remoteEntries = [];
+  for (const img of imgs) {
+    const getAttr = (name) => typeof img.getAttribute === "function" ? (img.getAttribute(name) || "") : "";
+    const curSrc = String(getAttr("src") || img.src || "").trim();
+    const lazyCandidate = normalizeRemoteImageUrl(
+      img.dataset?.mpOriginalSrc || getAttr("data-mp-remote-src") || getAttr("data-src") || getAttr("data-original")
+    );
+    let url = normalizeRemoteImageUrl(curSrc);
+    if (!url && lazyCandidate && (!curSrc || curSrc.startsWith("about:") || (curSrc.startsWith("data:") && curSrc.length < 200))) {
+      url = lazyCandidate;
+      if (!useProxy && !/^http:\/\//i.test(url) && !forceRetry) {
+        try { img.src = url; } catch {}
+      }
+    } else if (curSrc.startsWith("//")) {
+      url = normalizeRemoteImageUrl(curSrc);
+      if (url && !useProxy && !forceRetry) {
+        try { img.src = url; } catch {}
+      }
+    }
+    if (!url) continue;
+    if (img.dataset) {
+      img.dataset.mpOriginalSrc ||= url;
+      if (forceRetry) delete img.dataset.mpFailed;
+    }
+    remoteEntries.push({ img, url });
+  }
+  if (!remoteEntries.length) {
+    onStatus?.({ state: "loaded", failed: 0, pending: 0 });
+    return;
+  }
+
+  let pendingDirect = 0;
+  let failedCount = 0;
+  const fetchQueue = [];
+  const report = () => {
+    if (signal?.aborted) return;
+    const totalPending = pendingDirect + fetchRunning + fetchQueue.length;
+    onStatus?.({
+      state: totalPending > 0 ? "loading" : failedCount > 0 ? "error" : "loaded",
+      failed: failedCount,
+      pending: totalPending,
+    });
+  };
+
+  let fetchRunning = 0;
+  const fetchViaBackend = async (img, url) => {
+    if (signal?.aborted) return;
+    try {
+      const res = await invoke("fetch_mail_image", { accountId: accountId || null, url });
+      if (signal?.aborted) return;
+      if (res?.dataUrl) {
+        img.src = res.dataUrl;
+        if (img.dataset) { img.dataset.mpHydrated = "1"; delete img.dataset.mpFailed; }
+      } else {
+        failedCount++;
+        if (img.dataset) img.dataset.mpFailed = "1";
+      }
+    } catch {
+      if (signal?.aborted) return;
+      failedCount++;
+      if (img.dataset) img.dataset.mpFailed = "1";
+    }
+  };
+
+  for (const { img, url } of remoteEntries) {
+    if (useProxy || /^http:\/\//i.test(url) || forceRetry) {
+      fetchQueue.push({ img, url });
+    } else if (img.complete) {
+      if (!(img.naturalWidth > 0)) fetchQueue.push({ img, url });
+    } else if (typeof img.addEventListener === "function") {
+      pendingDirect++;
+      const onLoad = () => {
+        cleanup();
+        pendingDirect = Math.max(0, pendingDirect - 1);
+        report();
+      };
+      const onError = () => {
+        cleanup();
+        pendingDirect = Math.max(0, pendingDirect - 1);
+        if (signal?.aborted) return;
+        fetchRunning++;
+        report();
+        fetchViaBackend(img, url).finally(() => {
+          fetchRunning = Math.max(0, fetchRunning - 1);
+          report();
+        });
+      };
+      const cleanup = () => {
+        img.removeEventListener?.("load", onLoad);
+        img.removeEventListener?.("error", onError);
+      };
+      img.addEventListener("load", onLoad, { once: true });
+      img.addEventListener("error", onError, { once: true });
+    }
+  }
+
+  report();
+  if (!fetchQueue.length) return;
+  const concurrency = Math.min(6, fetchQueue.length);
+  const workers = Array.from({ length: concurrency }, async () => {
+    while (fetchQueue.length && !signal?.aborted) {
+      const next = fetchQueue.shift();
+      if (!next) break;
+      fetchRunning++;
+      report();
+      try {
+        await fetchViaBackend(next.img, next.url);
+      } finally {
+        fetchRunning = Math.max(0, fetchRunning - 1);
+        report();
+      }
+    }
+  });
+  await Promise.all(workers);
+}
+
+function attachFrameLinkAndImageHandlers(frame, doc, accountId, { isReader = false, v = null } = {}) {
+  doc.addEventListener("click", (e) => {
+    if (isReader && v?.partial && v?.downloadDeferred) {
+      const cidImg = e.target?.closest?.('img[src^="cid:" i]');
+      if (cidImg) {
+        e.preventDefault();
+        openMessage(S.sel, { forceOnline: true, downloadFull: true });
+        return;
+      }
+    }
+    const a = e.target?.closest?.("a[href]");
+    const img = e.target?.closest?.("img");
+    if (a) {
+      if (keepMailFragment(e, a)) return;
+      e.preventDefault();
+      if (img) {
+        clearTimeout(frame._linkClickTimer);
+        if (e.detail && e.detail > 1) return;
+        const url = a.href;
+        frame._linkClickTimer = setTimeout(() => {
+          frame._linkClickTimer = null;
+          invoke("open_link", { url }).catch(fail);
+        }, 220);
+        return;
+      }
+      invoke("open_link", { url: a.href }).catch(fail);
+      return;
+    }
+    if (img && window.MailImageLightbox?.open) {
+      const src = String(img.currentSrc || img.src || "").trim();
+      if (src && !/^cid:/i.test(src)) {
+        e.preventDefault();
+        openImageViewer(img, doc, accountId, frame);
+      }
+    }
+  });
+  doc.addEventListener("dblclick", (e) => {
+    clearTimeout(frame._linkClickTimer);
+    frame._linkClickTimer = null;
+    openMailImage(e, doc, accountId, frame);
+  });
 }
 
 function mountFrame(v, m) {
   const frame = $("#mail-frame");
+  if (!frame) return;
+  readerImageAbort?.abort();
+  readerImageAbort = typeof AbortController === "function" ? new AbortController() : { signal: { aborted: false }, abort() { this.signal.aborted = true; } };
+  const activeAbort = readerImageAbort;
   const imgKey = key(key(m.accountId, m.folder), m.uid);
-  const remote = S.showImages.has(imgKey) || S.showImages.has("from:" + v.from.addr.toLowerCase());
-  // 默认拦截远程图片（防止追踪像素），点「显示图片」后放开
-  // macOS ATS blocks HTTP even after consent; request its HTTPS equivalent.
-  const upgrade = remote && window.MailBeaconPlatform?.isMac ? "; upgrade-insecure-requests" : "";
-  const csp = `default-src 'none'; style-src 'unsafe-inline' data:${remote ? " https: http:" : ""}; font-src data:${remote ? " https: http:" : ""}; img-src data: cid:${remote ? " https: http:" : ""}${upgrade}`;
+  const remote = canShowRemoteImages(m, v);
+  // 默认拦截远程图片（防止追踪像素），点「显示图片」后放开；配合 script-src 'none' 双保险禁绝文档内脚本执行
+  const csp = `default-src 'none'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline' data:${remote ? " https: http:" : ""}; font-src data:${remote ? " https: http:" : ""}; img-src data: cid:${remote ? " https: http:" : ""}`;
+  const partialCidCss = v.partial
+    ? `img[src^="cid:" i]{box-sizing:border-box;display:inline-block;min-width:120px;min-height:42px;max-height:96px;padding:10px 14px;border-radius:8px;border:1px dashed #cbd5e1;background:#f4f5f8;color:#64748b;font-size:12px;opacity:.82${v.downloadDeferred ? ";cursor:pointer" : ""}}`
+    : "";
   // 保留邮件自己的表格宽度；break-word 不会像 anywhere 一样压缩列的最小内容宽度。
   frame.srcdoc = `<!doctype html><html><head><meta charset="utf-8">
     <meta http-equiv="Content-Security-Policy" content="${csp}">
     <base target="_blank">
-    <style>html,body{margin:0;background:#fff;color:#1d1d1f}body{padding:22px 26px;font:14px/1.6 -apple-system,"PingFang SC",sans-serif;overflow-wrap:break-word}
-    img{max-width:100%}img:where([data-mailbeacon-loaded]){height:auto}pre{white-space:pre-wrap}a{color:#2f6fec}${window.MailBeaconSearch?.highlightCss || ""}${v.partial ? 'img[src^="cid:"]{visibility:hidden}' : ""}</style></head><body>${v.html}</body></html>`;
+    <style>html,body{margin:0;background:#fafafc;color:#1d1d1f}body{padding:22px 26px;font:14px/1.65 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Hiragino Sans GB","Segoe UI","Microsoft YaHei",sans-serif;overflow-wrap:break-word}
+    img{max-width:100%}img:where([data-mailbeacon-loaded]){height:auto}img:not(a img){cursor:zoom-in}pre{white-space:pre-wrap}a{color:#2563eb}${window.MailBeaconSearch?.highlightCss || ""}${partialCidCss}</style></head><body>${v.html}</body></html>`;
   frame.onload = () => {
     const doc = frame.contentDocument;
     if (!doc) return;
     window.MailBeaconSearch?.highlight?.(doc.body, searchActive() ? S.query : "");
     const fit = () => fitMailFrame(frame, doc);
     sizeMailImages(doc, fit);
+    if (v.partial) {
+      for (const cidImg of doc.querySelectorAll?.('img[src^="cid:" i]') || []) {
+        const tip = v.downloadDeferred ? "内联图片待加载（点击下载完整邮件）" : "内联图片正在加载…";
+        cidImg.alt ||= tip;
+        cidImg.title = tip;
+      }
+    }
     fit();
     new ResizeObserver(fit).observe(doc.documentElement);
-    // 邮件自带的 target（_self/_top 等）会让 iframe 原地跳转或被沙箱拦下，统一改成新窗口，
-    // 由后端的新窗口处理交给系统浏览器。页内锚点（#xx）不能改成 _self：srcdoc 的基准地址是
-    // 应用自己的页面，会把应用首页加载进正文框；保持 _blank 被后端拒绝，等于点了不动
-    // （能触发点击监听的平台上由 keepMailFragment 负责滚动）
     for (const a of doc.querySelectorAll("a[href], area[href]")) a.target = "_blank";
-    doc.addEventListener("click", (e) => {
-      const a = e.target.closest && e.target.closest("a[href]");
-      if (!a) return;
-      // 邮件内的片段链接留在隔离 iframe 内滚动，外部链接才交给系统打开器。
-      if (keepMailFragment(e, a)) return;
-      e.preventDefault();
-      invoke("open_link", { url: a.href }).catch(fail);
-    });
-    doc.addEventListener("dblclick", openMailImage);
+    attachFrameLinkAndImageHandlers(frame, doc, m.accountId, { isReader: true, v });
+    bindLinkPreviewEvents(doc);
     doc.addEventListener("keydown", (e) => onKey(e));
     watchReaderScrollInput(doc);
+    if (remote) {
+      hydrateRemoteImages(doc, m.accountId, activeAbort.signal, {
+        onStatus: (st) => {
+          if (activeAbort.signal.aborted) return;
+          clearTimeout(readerImageHideTimer);
+          if (st.state === "loaded") {
+            const wasLoading = S.remoteImageStates.get(imgKey)?.state === "loading";
+            if (wasLoading) {
+              readerImageHideTimer = setTimeout(() => {
+                if (activeAbort.signal.aborted) return;
+                S.remoteImageStates.delete(imgKey);
+                syncRemoteImageBarDom(imgKey);
+              }, 600);
+            } else {
+              S.remoteImageStates.delete(imgKey);
+              syncRemoteImageBarDom(imgKey);
+            }
+          } else {
+            S.remoteImageStates.set(imgKey, st);
+            syncRemoteImageBarDom(imgKey);
+          }
+          fit();
+        },
+      });
+    }
   };
 }
 
@@ -2325,23 +3003,47 @@ function fmtBytes(n) {
 }
 
 /** 连接和协议读取也会产生进度字节，不能把等待一律称为下载。 */
-function progressText(received, total) {
+function progressText(received, total, resumed = false) {
   if (!received) return "正在打开邮件…";
   // 收到的字节里还有命令往返和先取的正文，可能略多于整封大小
   if (total) received = Math.min(received, total);
-  return `正在加载 ${fmtBytes(received)}${total ? ` / ${fmtBytes(total)}` : ""}`;
+  const verb = resumed ? "继续加载" : "正在加载";
+  return `${verb} ${fmtBytes(received)}${total ? ` / ${fmtBytes(total)}` : ""}`;
+}
+
+function sameOpenSelection(a, b) {
+  if (!a || !b) return false;
+  if (a.accountId !== b.accountId || a.folder !== b.folder || a.uid !== b.uid || !!a.localOnly !== !!b.localOnly) return false;
+  if ((a.receiveEpoch || 1) !== (b.receiveEpoch || 1)) return false;
+  if ((a.uidValidity || 0) !== (b.uidValidity || 0)) return false;
+  return true;
 }
 
 function openMessage(sel, options) { return guardComposeNavigation(() => openMessageNow(sel, options), sel); }
 async function openMessageNow(sel, { forceOnline = false, focusRow = false, alignRow = "nearest", downloadFull = false } = {}) {
   clearBatch();
+  S.attachmentPreviewMail = null;
   const current = findMsg(sel);
   // A refreshed list is authoritative about offline availability. An old
   // selection must not pin a reconnected message to the local-only path.
   sel = { ...current, ...sel, localOnly: !forceOnline && !!(current ? current.localOnly : sel.localOnly) };
+  // 连点同一封正在打开的邮件时直接复用在途请求，避免自断后端 reader 连接（SYNC-5.2）
+  if (!forceOnline && opening?.inFlight && sameOpenSelection(opening.sel, sel) && (!downloadFull || opening.downloadFull)) {
+    revealSelectedRow({ align: alignRow });
+    if (focusRow) $("#list .row.sel")?.focus({ preventScroll: true });
+    return opening.done;
+  }
+  clearTimeout(prefetchViewTimer);
+  prefetchViewTimer = null;
+  const knownSource = !forceOnline && !downloadFull && !sel.localOnly ? window.MailBeaconSearch?.source(sel) : null;
+  const hotView = knownSource && (account(sel.accountId)?.receiveEpoch ?? 1) === (knownSource.receiveEpoch ?? 1)
+    ? viewCache.get(knownSource) : null;
   const partial = (forceOnline || downloadFull) && S.msg?.partial && !S.msg.localOnly
-    && sameMailSource(S.msg.source, window.MailBeaconSearch.source(sel))
+    && sameMailSource(S.msg.source, window.MailBeaconSearch?.source(sel))
     ? { ...S.msg, downloadDeferred: false, downloadError: undefined } : null;
+  const prewarmed = hotView
+    ? { ...hotView, source: { ...knownSource }, localOnly: true, syncing: true, receiptTo: null }
+    : null;
   cancelReaderScroll();
   hideReaderHint({ immediate: true });
   const seq = ++openSeq;
@@ -2349,24 +3051,27 @@ async function openMessageNow(sel, { forceOnline = false, focusRow = false, alig
   visibleListSnapshot?.acknowledge(sel);
   readerEntry = { key: messageKey(sel), seq, startedAt: null };
   readerHintOpening = { key: messageKey(sel), seq };
-  S.msg = partial;
   S.msgProgress = 0;
   S.msgTotal = null;
+  S.msgResumed = false;
   S.msgError = "";
-  const m = findMsg(sel);
+  S.msg = prewarmed || partial;
   if (S.threads) showListedThread(sel); else S.thread = null;
   render();
   revealSelectedRow({ align: alignRow });
   if (focusRow) $("#list .row.sel")?.focus({ preventScroll: true });
-  const download = { accountId: sel.accountId, done: fetchMessage(sel, seq, { downloadFull }) };
+  const download = { accountId: sel.accountId, sel: { ...sel }, downloadFull: !!downloadFull, inFlight: true, done: null };
+  download.done = fetchMessage(sel, seq, { downloadFull, prewarmedView: prewarmed });
   opening = download;
   try {
     await download.done;
   } finally {
+    download.inFlight = false;
     if (opening === download) opening = null;
     if (seq === openSeq) {
       S.msgProgress = 0;
       S.msgTotal = null;
+      S.msgResumed = false;
     }
   }
 }
@@ -2375,7 +3080,7 @@ function sameMailSource(a, b) {
   return !!a && !!b && ["accountId", "receiveEpoch", "folder", "uidValidity", "uid"].every(k => a[k] === b[k]);
 }
 
-async function fetchMessage(sel, seq, { downloadFull = false } = {}) {
+async function fetchMessage(sel, seq, { downloadFull = false, prewarmedView = null } = {}) {
   const source = window.MailBeaconSearch.source(sel);
   const cacheGeneration = bodyCacheClearedSeq.get(sel.accountId) || 0;
   const seenIntent = S.seenIntents.get(MS().key(sel));
@@ -2396,8 +3101,10 @@ async function fetchMessage(sel, seq, { downloadFull = false } = {}) {
   };
   // A flag validation must not hide an already opened body if its disk copy
   // has since been removed. Reuse only a complete view with this exact source.
-  let cached = !stale() && S.msg?.localOnly && !S.msg.partial && sameMailSource(source, S.msg.source)
-    ? { ...S.msg, receiptTo: null } : null;
+  let cached = prewarmedView
+    ? { ...prewarmedView, receiptTo: null }
+    : (!stale() && S.msg?.localOnly && !S.msg.partial && sameMailSource(source, S.msg.source)
+      ? { ...S.msg, receiptTo: null } : null);
   try {
     const localFolder = ["__local_drafts", "__outbox"].includes(sel.folder);
     const pop3 = account(sel.accountId)?.receiveProtocol === "pop3";
@@ -2412,7 +3119,7 @@ async function fetchMessage(sel, seq, { downloadFull = false } = {}) {
       // must not hold up a body that is already available from the server.
       const localProbe = sel.localOnly ? null : invoke("get_message_ref", { source, localOnly: true })
         .then(result => {
-          if (onlineDone || stale() || (bodyCacheClearedSeq.get(sel.accountId) || 0) !== cacheGeneration) return;
+          if (prewarmedView || onlineDone || stale() || (bodyCacheClearedSeq.get(sel.accountId) || 0) !== cacheGeneration) return;
           cached = { ...snapshotView(result), localOnly: true, syncing: true, receiptTo: null };
           S.msg = cached;
           S.msgError = "";
@@ -2430,6 +3137,8 @@ async function fetchMessage(sel, seq, { downloadFull = false } = {}) {
       } finally { onlineDone = true; }
       if (stale()) return;
       if (result.localOnly && (bodyCacheClearedSeq.get(sel.accountId) || 0) !== cacheGeneration) {
+        cached = null;
+        S.msg = null;
         throw new Error("本机缓存已清理，请重新打开邮件");
       }
       v = { ...snapshotView(result), syncing: false };
@@ -2445,6 +3154,9 @@ async function fetchMessage(sel, seq, { downloadFull = false } = {}) {
       updateBadge();
     }
     patchMsg(sel.accountId, sel.folder, sel.uid, { localOnly: !!v.localOnly }, source);
+    if (!v.localOnly && !v.partial && !v.downloadDeferred && !v.syncError && source) {
+      viewCache.put(source, v);
+    }
     if (!v.localOnly && !v.partial) { if (S.threads) loadThread(sel); prefetchNext(); }
   } catch (e) {
     if (stale()) return;
@@ -2458,12 +3170,52 @@ async function fetchMessage(sel, seq, { downloadFull = false } = {}) {
   if (!stale()) render();
 }
 
-/** 看信时把列表里的下一封先下到本地缓存，按 ↓ 时就不用等。 */
+/** 看信时优先按 Space/J/K 路径把后续未读及相邻邮件预热到本地与前端视图缓存，切换时零延迟。 */
 function prefetchNext() {
-  const { items, index } = listEntries();
-  const next = index >= 0 ? items[index + 1] : null;
-  if (!next) return;
-  invoke("prefetch_message", { accountId: next.accountId, folder: next.folder, uid: next.uid }).catch(() => {});
+  clearTimeout(prefetchViewTimer);
+  prefetchViewTimer = null;
+  const { items, index, entries } = listEntries();
+  if (index < 0) return;
+  const unreadAhead = entries.slice(index + 1).find((e) => e.unread)?.target || null;
+  const primary = unreadAhead || items[index + 1] || null;
+  if (primary) {
+    invoke("prefetch_message", { accountId: primary.accountId, folder: primary.folder, uid: primary.uid }).catch(() => {});
+  }
+  const capturedSeq = openSeq;
+  const seenKeys = new Set();
+  const viewTargets = [];
+  for (const candidate of [unreadAhead, items[index + 1], items[index - 1]]) {
+    if (!candidate || candidate.localOnly) continue;
+    const acct = account(candidate.accountId);
+    if (!acct || acct.receiveProtocol === "pop3") continue;
+    const src = window.MailBeaconSearch?.source(candidate);
+    if (!src || viewCache.has(src)) continue;
+    const k = messageKey(src);
+    if (seenKeys.has(k)) continue;
+    seenKeys.add(k);
+    viewTargets.push(src);
+    if (viewTargets.length >= 2) break;
+  }
+  if (!viewTargets.length) return;
+  prefetchViewTimer = setTimeout(async () => {
+    prefetchViewTimer = null;
+    for (const src of viewTargets) {
+      if (capturedSeq !== openSeq) return;
+      const clearedBefore = bodyCacheClearedSeq.get(src.accountId) || 0;
+      try {
+        const view = await invoke("prefetch_message_view", { source: src });
+        if (capturedSeq !== openSeq) return;
+        if ((bodyCacheClearedSeq.get(src.accountId) || 0) !== clearedBefore) continue;
+        if ((account(src.accountId)?.receiveEpoch ?? 1) !== src.receiveEpoch) continue;
+        if (view && typeof view === "object" && !view.partial && !view.downloadDeferred && !view.localOnly) {
+          viewCache.put(src, { ...view, source: { ...src }, localOnly: false });
+        }
+      } catch {
+        // 后端尚未注册或网络取消时静默跳过，保留原 prefetch_message 保底
+      }
+    }
+  }, 150);
+  prefetchViewTimer?.unref?.();
 }
 
 /** 上一封/下一封按列表里的行走：会话模式下一行是一个会话。 */
@@ -2576,11 +3328,16 @@ function selectMailRow(id, range = false) {
   focusBatchRow(index);
 }
 function bulkBar() {
-  const count = MS().items(selectionGroups(),S.batch).length;
+  const selectedItems = MS().items(selectionGroups(), S.batch);
+  const count = selectedItems.length;
   if (!S.batchMode && !count) return "";
   const busy = S.moving.size > 0 || !count;
+  const allFlagged = count > 0 && selectedItems.every((m) => m.flagged);
+  const actions = [["seen","已读"],["unseen","未读"],["flagged",allFlagged?"取消星标":"星标"],["archive","归档"],["move","移动"]];
+  if (S.accounts.some(a => a.receiveProtocol !== "pop3")) actions.push(["snooze","稍后处理"]);
+  actions.push(["trash","删除"]);
   return `<div class="bulk-bar" role="toolbar" aria-label="批量邮件操作"><div class="bulk-count"><span class="bulk-count-label" aria-live="polite">已选 ${count} 封</span><button data-action="bulk-all">全选已加载</button><button data-action="bulk-clear"${count?"":" disabled"}>清空</button><button class="bulk-done" data-action="bulk-done">完成</button></div><div class="bulk-actions">
-    ${[["seen","已读"],["unseen","未读"],["flagged","星标"],["archive","归档"],["move","移动"],["trash","删除"]].map(([action,label])=>`<button data-action="bulk-${action}" ${busy?'disabled':''}>${label}</button>`).join("")}</div></div>`;
+    ${actions.map(([action,label])=>`<button data-action="bulk-${action}" ${busy?'disabled':''}>${label}</button>`).join("")}</div></div>`;
 }
 // Drag selection keeps capture on the stable scroll container, never a virtual row.
 let batchDrag = null;
@@ -2593,13 +3350,18 @@ function paintBatchSelection() {
     const group = byId.get(checkbox.dataset.selectMail);
     const state = group ? MS().state(group, S.batch) : "none";
     checkbox.setAttribute('aria-checked', state === 'mixed' ? 'mixed' : String(state === 'all'));
-    checkbox.textContent = state === 'all' ? '✓' : state === 'mixed' ? '−' : '';
+    const mark = state === 'all' ? icon('check') : state === 'mixed' ? icon('minus') : '';
+    if ('innerHTML' in checkbox) checkbox.innerHTML = mark;
+    else checkbox.textContent = state === 'all' ? '✓' : state === 'mixed' ? '−' : '';
     checkbox.parentElement.classList.toggle('batch-selected', state !== 'none');
     checkbox.parentElement.querySelector('.row')?.setAttribute('aria-pressed', String(state !== 'none'));
   }
-  const count = MS().items(groups, S.batch).length;
+  const selectedItems = MS().items(groups, S.batch);
+  const count = selectedItems.length;
   const label = $('.bulk-count-label');
   if (label) label.textContent = `已选 ${count} 封`;
+  const flagBtn = $('[data-action="bulk-flagged"]');
+  if (flagBtn) flagBtn.textContent = count > 0 && selectedItems.every((m) => m.flagged) ? '取消星标' : '星标';
   for (const button of document.querySelectorAll?.('.bulk-actions button') || []) button.disabled = !count || S.moving.size > 0;
   const clear = $('[data-action="bulk-clear"]');
   if (clear) clear.disabled = !count;
@@ -2634,6 +3396,7 @@ function tickBatchDrag() {
 function startBatchDrag(e) {
   batchClickUntil = 0;
   if (!S.batchMode || e.button !== 0 || e.isPrimary === false || e.pointerType === 'touch' || $('#overlay')?.innerHTML) return;
+  if (e.target?.closest?.('[data-row-action]')) return;
   const rows = e.target.closest?.('.rows');
   const button = e.target.closest?.('[data-select-mail]');
   const row = e.target.closest?.('.row[data-open]');
@@ -2749,7 +3512,16 @@ function refreshOperationSources(items, target, { action = null, results = [], f
     }
   }
   for (const {id,folder,verify} of folders.values()) loadList(id,folder,{force:true,...(verify ? {forceRefresh:true} : {})});
-  for (const id of new Set([...folders.values()].map(f => f.id))) scheduleSidebarCounts({ accountId: id, remote: !["seen", "flagged"].includes(action), force: true });
+  const realFoldersByAccount = new Map();
+  for (const { id, folder } of folders.values()) {
+    if (!folder || folder.startsWith("__") || window.MailBeaconViews.isVirtual(folder)) continue;
+    if (!realFoldersByAccount.has(id)) realFoldersByAccount.set(id, []);
+    realFoldersByAccount.get(id).push(folder);
+  }
+  for (const id of new Set([...folders.values()].map(f => f.id))) {
+    const affected = realFoldersByAccount.get(id);
+    scheduleSidebarCounts({ accountId: id, remote: !["seen", "flagged"].includes(action), force: true, ...(affected?.length ? { folders: affected } : {}) });
+  }
 }
 function showOperationOutcome(result) {
   S.lastOperation = result;
@@ -2836,7 +3608,7 @@ async function runMailOperation(action, messages, {value=null,target=null,quiet=
     if (flagOperation) S.flagOperations.set(MS().key(m), { action, value, operationId: request.operationId });
     if (action === "seen") S.seenIntents.set(MS().key(m), request.operationId);
   }
-  if (flagOperation) renderList();
+  renderList();
   renderReader();
   const before = currentList();
   const batchOperation = S.batchMode;
@@ -2860,6 +3632,9 @@ async function runMailOperation(action, messages, {value=null,target=null,quiet=
       if (action === "seen" || action === "flagged") {
         const changed = current[action] !== appliedValue;
         patchMsg(source.accountId,source.folder,source.uid,{[action]:appliedValue},source);
+        if (action === "seen" && Number.isSafeInteger(item.flagsRevision) && S.live[source.accountId]) {
+          S.live[source.accountId].unreadRevision = Math.max(S.live[source.accountId].unreadRevision || 0, item.flagsRevision);
+        }
         if (changed && action==="seen" && source.folder==="INBOX" && S.live[source.accountId]) S.live[source.accountId].unread=Math.max(0,S.live[source.accountId].unread+(appliedValue?-1:1));
       } else {
         S.removed.add(messageKey(source));
@@ -2899,6 +3674,24 @@ async function moveCurrent(role,target,source=S.sel) {
 async function bulkAction(action,button) {
   const items = MS().items(selectionGroups(),S.batch);
   if (!items.length) return;
+  if (action==="snooze") {
+    const sources = items.map(m => window.MailBeaconSearch?.source(m)).filter(s => s && account(s.accountId)?.receiveProtocol !== "pop3");
+    if (!sources.length) return toast("所选邮件暂不支持稍后处理", true);
+    menuReturnFocus = document.activeElement;
+    return window.MailBeaconProductivity?.snoozeDialog({
+      overlay: $('#overlay'),
+      title: `批量稍后处理 · 共 ${sources.length} 封`,
+      onClose: closeOverlay,
+      onSave: async dueAt => {
+        const outcomes = await Promise.allSettled(sources.map(source => invoke('set_mail_snooze', { source, dueAt, id: null, expectedVersion: null, anchors: [] })));
+        outcomes.forEach(r => { if (r.status === 'fulfilled') upsertReminder(r.value); });
+        renderSidebar(); renderList();
+        const failed = outcomes.filter(r => r.status === 'rejected');
+        if (failed.length) throw new Error(`已设置 ${outcomes.length - failed.length} 封，失败 ${failed.length} 封：${failed.map(r => r.reason).join('；')}`);
+        toast(`已将 ${sources.length} 封邮件设为稍后处理`);
+      },
+    });
+  }
   if (action==="move") {
     const ids = [...new Set(items.map(m=>m.accountId))];
     const folders = (S.folders[ids[0]]||[]).filter(f=>ids.every(id=>(S.folders[id]||[]).some(other=>other.path===f.path)) && items.every(m=>m.folder!==f.path));
@@ -2909,7 +3702,8 @@ async function bulkAction(action,button) {
     // Permanent deletion is always a separate, explicit batch.
     if (parts.normal.length && parts.permanent.length) return runMailOperation("trash",parts.normal);
   }
-  return runMailOperation(action==="unseen"?"seen":action,items,{value:action==="unseen"?false:["seen","flagged"].includes(action)?true:null});
+  const value = action === "unseen" ? false : action === "seen" ? true : action === "flagged" ? !items.every(m => m.flagged) : null;
+  return runMailOperation(action==="unseen"?"seen":action,items,{value});
 }
 
 async function downloadMessage(source = S.sel) {
@@ -3020,6 +3814,8 @@ async function openApplicationMenu(anchor) {
       const sheet = edit.id === "c-body" && edit.closest(".compose-sheet");
       if (sheet) restoreSelection(sheet);
       else edit.focus({ preventScroll: true });
+    } else if (!document.activeElement || document.activeElement === document.body || document.activeElement === document.documentElement) {
+      anchor.focus?.({ preventScroll: true });
     }
     // Refresh availability before entering the native menu's event loop.
     await invoke("set_native_menu_state", { states: nativeMenuStates() });
@@ -3030,6 +3826,9 @@ async function openApplicationMenu(anchor) {
   } finally {
     applicationMenuOpen = false;
     anchor.setAttribute("aria-expanded", "false");
+    if (!document.activeElement || document.activeElement === document.body || document.activeElement === document.documentElement) {
+      anchor.focus?.({ preventScroll: true });
+    }
   }
 }
 function nativeMenuStates() {
@@ -3131,8 +3930,8 @@ function openShortcuts() {
   hideReaderHint({ immediate: true });
   menuReturnFocus = document.activeElement;
   const groups = [
-    ["常用操作", [[primaryShortcut("N"), "写新邮件"], [primaryShortcut("N", { shift: true }), "收取新邮件"], [`${primaryShortcut("F")} · /`, "搜索邮件"], [primaryShortcut(","), "设置"]]],
-    ["阅读邮件", [["J / ↓ · K / ↑", "下一封 · 上一封"], ["Space", "先滚动正文，到底后优先打开下一封未读"], ["E · S · U", "归档 · 星标 · 切换已读"], ["R · A · F", "回复 · 全部回复 · 转发"], ["Delete / ⌫", "移到已删除；已删除中的邮件需确认后彻底删除"], ["Esc", "关闭弹层、搜索或取消选择"]]],
+    ["常用操作", [[primaryShortcut("N"), "写新邮件"], [primaryShortcut("N", { shift: true }), "收取新邮件"], [`${primaryShortcut("F")} · /`, "搜索邮件"], [primaryShortcut(","), "设置"], ["?", "打开 / 关闭快捷键说明"]]],
+    ["阅读与分拣", [["J / ↓ · K / ↑", "下一封 · 上一封"], ["Space", "先滚动正文，到底后优先打开下一封未读"], ["E · S · U", "归档 · 星标 · 切换已读"], ["R · A · F", "快速回复 · 全部回复 · 转发（加 Shift 打开完整窗口）"], ["Delete / ⌫", "移到已删除；已删除中的邮件需确认后彻底删除"], [`${primaryShortcut("A")}（列表）`, "全选当前已加载邮件并进入多选"], ["Shift + F10", "打开当前焦点邮件快捷菜单"], ["Esc", "关闭弹层、退出多选、搜索或取消选择"]]],
     ["编辑文字", [[`${primaryShortcut("Z")} / ${primaryShortcut("Z", { shift: true })}`, "撤销 / 重做文字编辑"], [["A", "C", "X", "V"].map(key => primaryShortcut(key)).join(" · "), "全选 · 复制 · 剪切 · 粘贴"], [primaryShortcut("Enter"), "发送当前邮件"]]],
   ];
   $("#overlay").innerHTML = `<div class="scrim" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title"><section class="sheet shortcut-sheet">
@@ -3154,8 +3953,23 @@ function openSendRecords() {
   return window.MailBeaconSendRecords?.open({
     overlay: $("#overlay"), invoke, accountId: S.acct === "all" ? null : S.acct,
     onBufferAction: bufferAction,
-    onCheck: async (id) => {
+    onCheck: async (id, record) => {
       try {
+        if (record?.id) {
+          try {
+            const verified = await invoke("verify_unknown_send", { id: record.id, sendId: record.id });
+            if (verified?.id) {
+              onSendRecord(verified);
+              if (verified.status === "accepted") {
+                const msg = "已在服务器「已发送」中核对确认邮件已送达";
+                toast(msg);
+                return msg;
+              }
+            }
+          } catch {
+            // 后端命令未就绪或离线无法直接对账时回退至跳转已发送目录人工核查
+          }
+        }
         await loadFolders(id, { report: true });
         const sent = folderByRole(id, "sent");
         if (!sent) return fail("此账户没有已发送文件夹，可在邮箱网页版核查；发送记录查不到不代表没有发送");
@@ -3163,6 +3977,37 @@ function openSendRecords() {
       } catch (e) { fail(e); }
     },
   });
+}
+
+function hasDirtySettingsForms() {
+  const overlay = $("#overlay");
+  if (!overlay || typeof overlay.querySelectorAll !== "function") return false;
+  return !![...overlay.querySelectorAll(".signature-form, .body-cache-form, .auto-download-form, .account-repair-form")]
+    .some((form) => form.dataset?.dirty === "true");
+}
+
+function markSettingsSubformDirty(form, dirty = true) {
+  if (!form) return;
+  form.dataset.dirty = dirty ? "true" : "false";
+  const badge = $(".unsaved-badge", form);
+  if (badge) badge.hidden = !dirty;
+  if (!dirty && !hasDirtySettingsForms()) {
+    const confirmBox = $("#overlay .settings-unsaved-confirm");
+    if (confirmBox) confirmBox.hidden = true;
+  }
+}
+
+function requestOverlayClose() {
+  const overlay = $("#overlay");
+  if (overlay && hasDirtySettingsForms()) {
+    const confirmBox = $(".settings-unsaved-confirm", overlay);
+    if (confirmBox && confirmBox.hidden) {
+      confirmBox.hidden = false;
+      $('[data-action="settings-stay"]', confirmBox)?.focus();
+      return;
+    }
+  }
+  closeOverlay();
 }
 
 function closeOverlay() {
@@ -3296,16 +4141,68 @@ function showMenu(anchor, entries, point = null) {
   menuCleanup = cleanup;
 }
 
-/** 点收件人/抄送里的名字：菜单第一行显示完整地址，可以复制或直接写邮件。 */
+function searchBySender(addr) {
+  const sender = String(addr || "").trim();
+  if (!sender) return;
+  clearBatch();
+  S.searching = true;
+  S.searchScope = S.acct === "all" ? "all" : "account";
+  S.searchFilters = { ...S.searchFilters, sender };
+  reconcileBatchScope();
+  renderList();
+  requestServerSearch();
+}
+
+async function openContactsWithPrefill(name, addr) {
+  await openContacts();
+  if (!S.contactsUi) return;
+  const lower = String(addr || "").trim().toLowerCase();
+  const existing = (S.contactsUi.all || []).find((c) => (c.emails || []).some((e) => String(e).toLowerCase() === lower));
+  if (existing) {
+    S.contactsUi.detail = { contact: existing.id };
+    renderContactsList();
+    renderContactDetail();
+    return;
+  }
+  S.contactsUi.detail = { contact: null };
+  renderContactsList();
+  renderContactDetail();
+  const nameInput = $("#contact-name");
+  const emailsInput = $("#contact-emails");
+  if (nameInput && name) nameInput.value = name;
+  if (emailsInput && addr) emailsInput.value = addr;
+  (nameInput && !name ? nameInput : emailsInput || nameInput)?.focus?.();
+}
+
+/** 点发件人/收件人/抄送里的名字：菜单第一行显示完整地址，可复制、查往来邮件、写邮件或存通讯录。 */
 function personMenuEntries(name, addr) {
-  if (!addr) return null;
-  const full = name ? `${name} <${addr}>` : addr;
-  return [
+  const cleanAddr = String(addr || "").trim();
+  if (!cleanAddr) return null;
+  const cleanName = String(name || "").trim();
+  const full = cleanName ? `${cleanName} <${cleanAddr}>` : cleanAddr;
+  const entries = [
     { label: full, disabled: true },
     "-",
-    { label: "复制邮箱地址", run: () => copyAddress(addr) },
+    { label: "复制邮箱地址", icon: "copy", run: () => copyAddress(cleanAddr) },
+    ...(cleanName ? [{ label: "复制姓名与地址", icon: "copy", run: () => copyAddress(full) }] : []),
+    { label: "查看往来邮件", icon: "search", run: () => searchBySender(cleanAddr) },
     { label: "写邮件", icon: "pen", run: () => openCompose({ to: full }) },
+    { label: "添加到通讯录…", icon: "userPlus", run: () => openContactsWithPrefill(cleanName, cleanAddr) },
   ];
+  const ruleAcct = (S.sel?.accountId && account(S.sel.accountId)?.receiveProtocol !== "pop3")
+    ? S.sel.accountId
+    : rulesAccounts()[0]?.id;
+  if (ruleAcct && window.MailBeaconRules?.ruleFromMessage) {
+    entries.push({
+      label: "按此发件人新建规则…",
+      icon: "filter",
+      run: () => openRules({ draft: window.MailBeaconRules.ruleFromMessage({ accountId: ruleAcct, fromName: cleanName, fromAddr: cleanAddr }) }),
+    });
+  }
+  if (isSenderImageTrusted(cleanAddr)) {
+    entries.push("-", { label: "取消始终显示此发件人图片", icon: "image", run: () => revokeSenderImageTrust(cleanAddr) });
+  }
+  return entries;
 }
 
 /** 未知类型（例如 .lic）没有系统推荐时，优先列出常见编辑器。 */
@@ -3505,6 +4402,7 @@ function accountMenu(anchor) {
 }
 
 function openCreateFolder(source = null, preferredAccount = null) {
+  hideReaderHint({ immediate: true });
   const moving = source ? { ...MS().source({ ...findMsg(source), ...source }), localOnly: localReadOnly(source) } : null;
   const selectedAccount = moving?.accountId || preferredAccount || (S.acct !== "all" ? S.acct : S.accounts[0]?.id);
   if (!selectedAccount) return;
@@ -3593,7 +4491,7 @@ function draftFor(mode) {
     quotePreviewHtml: v.html,
     quoteSource: { ...selectionOf(m), receiveEpoch: m.receiveEpoch ?? 1, uidValidity: v.uidValidity },
     quoteHasRemote: v.hasRemote,
-    quoteRemoteImages: S.showImages.has(key(key(m.accountId, m.folder), m.uid)) || S.showImages.has("from:" + v.from.addr.toLowerCase()),
+    quoteRemoteImages: canShowRemoteImages(m, v),
   };
   if (mode === "forward") {
     original.quote.header = `---------- 转发的邮件 ----------\n发件人：${fmt(v.from)}\n日期：${fmtDate(v.date, true)}\n主题：${v.subject}\n收件人：${v.to.map(fmt).join(", ")}`;
@@ -3701,6 +4599,61 @@ function composePersistenceBarrier(sheet) {
   return sheet._saveBarrier;
 }
 
+let dockedComposeObserver = null;
+
+function updateDockedReplyPad() {
+  const host = $("#compose-host");
+  const docked = !!host && !host.hidden && !!host.classList?.contains("is-docked");
+  if (!docked) {
+    document.documentElement?.style?.removeProperty("--docked-reply-pad");
+    return;
+  }
+  const height = Math.ceil(host.getBoundingClientRect?.().height || host.offsetHeight || 0);
+  const pad = `${Math.max(220, height + 28)}px`;
+  document.documentElement?.style?.setProperty("--docked-reply-pad", pad);
+}
+
+function syncComposeInlineSummary(sheet = activeCompose()) {
+  if (!sheet) return;
+  const summary = $(".compose-inline-summary", sheet);
+  if (!summary) return;
+  const isInline = sheet.dataset.mode === "inline";
+  summary.hidden = !isInline;
+  if (!isInline) {
+    sheet.classList?.remove("inline-headers-open");
+    return;
+  }
+  const headersOpen = !!sheet.classList?.contains("inline-headers-open");
+  const label = $(".compose-inline-target", summary);
+  const toggleBtn = $('[data-action="compose-toggle-headers"]', summary);
+  if (headersOpen) {
+    if (label) label.textContent = "快速回复信头";
+    if (toggleBtn) toggleBtn.textContent = "收起信头";
+  } else {
+    const toVal = ($("#c-to", sheet)?.value || "").trim() || "(未填写收件人)";
+    const ccVal = ($("#c-cc", sheet)?.value || "").trim();
+    if (label) label.textContent = `回复：${toVal}${ccVal ? ` · 抄送 ${ccVal}` : ""}`;
+    if (toggleBtn) toggleBtn.textContent = "收件人 / 主题";
+  }
+}
+
+function syncDockedComposeLayout() {
+  const host = $("#compose-host");
+  const appEl = $("#app");
+  const sheet = activeCompose();
+  const inlineOpen = !!sheet && sheet.dataset.mode === "inline" && !!host && !host.hidden;
+  const readerOpen = !!S.sel && !!findMsg(S.sel) && !$("#sidebar")?.hidden;
+  const docked = inlineOpen && readerOpen;
+  host?.classList?.toggle("is-docked", docked);
+  appEl?.classList?.toggle("has-docked-reply", docked);
+  if (host && !dockedComposeObserver && typeof ResizeObserver === "function") {
+    dockedComposeObserver = new ResizeObserver(() => updateDockedReplyPad());
+    dockedComposeObserver.observe(host);
+  }
+  if (sheet) syncComposeInlineSummary(sheet);
+  updateDockedReplyPad();
+}
+
 function setComposeMode(sheet, mode) {
   if (!sheet?.isConnected) return;
   const host = $('#compose-host');
@@ -3720,6 +4673,7 @@ function setComposeMode(sheet, mode) {
   sheet.dataset.mode = mode;
   const expand = $('[data-action="compose-expand"]', sheet);
   if (expand) expand.hidden = mode === 'expanded';
+  syncDockedComposeLayout();
   renderComposeDock();
   syncNativeMenu();
 }
@@ -3753,19 +4707,33 @@ function renderComposeDock() {
   const title = sheet && ($('#c-subject', sheet)?.value || '无主题');
   dock.innerHTML = (active ? `<button data-action="compose-restore">${sheet._replySource ? '回复' : '草稿'}：${esc(sheet._sourceSubject || title)} · ${sheet.dataset.saveState === 'error' ? '保存失败' : '已保存'}</button>` : '')
     + records.map(item => `<button data-recover-compose="${esc(item.sessionId)}">恢复草稿：${esc(item.subject || '无主题')}</button>`).join('')
-    + (S.bufferDrafts || []).map((item, index) => `<button data-buffer-draft="${index}">继续编辑已撤销的邮件：${esc(item.subject || '草稿')}</button>`).join('')
+    + (S.bufferDrafts || []).map((item, index) => `<button data-buffer-draft="${index}">${item.options?.status === 'rejected' ? '继续编辑未发出的邮件' : '继续编辑已撤销的邮件'}：${esc(item.subject || '草稿')}</button>`).join('')
     + (S.composeRecoveryError ? `<span class="hint compose-recovery-error" role="status">${esc(S.composeRecoveryError)}</span><button data-action="compose-recovery-retry">重试恢复列表</button>` : '');
   dock.hidden = !dock.innerHTML;
 }
 
-/** A cancelled send is already a durable local draft. Never replace active B. */
+/** A cancelled/rejected send is already a durable local draft. Never replace active compose. */
 function offerBufferedDraft(ref, subject = '', options = {}) {
-  if (!ref || ref.folder !== '__local_drafts') return;
+  if (!ref || ref.folder !== '__local_drafts') return -1;
   S.bufferDrafts ||= [];
-  if (!S.bufferDrafts.some(item => sameDraft(item.ref, ref))) S.bufferDrafts.push({ ref, subject, options });
+  let idx = S.bufferDrafts.findIndex(item => sameDraft(item.ref, ref));
+  if (idx < 0) {
+    S.bufferDrafts.push({ ref, subject, options });
+    idx = S.bufferDrafts.length - 1;
+  } else {
+    S.bufferDrafts[idx] = { ref, subject: subject || S.bufferDrafts[idx].subject, options: { ...S.bufferDrafts[idx].options, ...options } };
+  }
   draftSaved(ref);
   renderComposeDock();
-  toast('已撤销并存入本地草稿，可从下方继续编辑');
+  if (!options.silentToast) {
+    const isRejected = options.status === 'rejected';
+    if (options.hasActiveCompose) {
+      toast(isRejected ? '已恢复为本地草稿，请先保存或关闭当前写信窗口后从下方继续编辑' : '已撤销并存入本地草稿，请先保存或关闭当前写信窗口后从下方继续编辑');
+    } else {
+      toast(isRejected ? '已恢复为本地草稿，可从下方继续编辑' : '已撤销并存入本地草稿，可从下方继续编辑');
+    }
+  }
+  return idx;
 }
 
 async function continueBufferedDraft(index) {
@@ -3834,6 +4802,8 @@ function closeComposeView(sheet) {
   if (!sheet) return;
   clearTimeout(sheet._changeTimer);
   clearTimeout(sheet._suggestTimer);
+  sheet._quoteImageAbort?.abort?.();
+  sheet._quoteImageAbort = null;
   sheet._quoteObserver?.disconnect();
   sheet._autosave?.dispose();
   if (sheet._session && !sheet._session.closed) sheet._session.end().then(refreshComposeRecoveries).catch(error => { S.composeRecoveryError = `草稿清理未完成：${error}`; renderComposeDock(); });
@@ -3842,17 +4812,130 @@ function closeComposeView(sheet) {
   if (sheet.closest('#overlay')) $('#overlay').innerHTML = '';
   else wrapper?.remove();
   if ($('#compose-host')) $('#compose-host').hidden = true;
+  syncDockedComposeLayout();
   renderComposeDock();
   syncNativeMenu();
+}
+
+function inComposeSheet(target, sheet = activeCompose()) {
+  if (!target || !sheet) return false;
+  if (target === sheet || target.closest?.('.compose-sheet') === sheet) return true;
+  const quoteDocument = $('#compose-quote-frame', sheet)?.contentDocument;
+  return !!quoteDocument && (target === quoteDocument || target.ownerDocument === quoteDocument);
 }
 
 function canSendCompose(target = document.activeElement, composing = false) {
   const sheet = activeCompose();
   if (!sheet) return false;
   const blocked = (!!$('#overlay')?.innerHTML && !sheet.closest('#overlay')) || !!sheet._suggest || ['.contact-picker','.compose-popover','.compose-confirm'].some(selector=>{const node=$(selector,sheet);return node && !node.hidden;}) || !!window.MailBeaconAttachments?.previewActive();
-  const quoteDocument = $('#compose-quote-frame', sheet)?.contentDocument;
   return sheet.dataset.mode !== 'collapsed' && sheet.dataset.busy !== 'true' && !blocked && !composing
-    && (target?.closest?.('.compose-sheet') === sheet || (!!quoteDocument && target?.ownerDocument === quoteDocument));
+    && inComposeSheet(target, sheet);
+}
+
+function isValidEmailCompat(tokenOrAddr) {
+  if (window.MailBeaconRecipients?.isValidEmail) {
+    return window.MailBeaconRecipients.isValidEmail(tokenOrAddr);
+  }
+  const R = window.MailBeaconRecipients;
+  const raw = String(tokenOrAddr || "").trim();
+  const addr = R?.emailOf ? R.emailOf(raw) : (/<([^>]+)>/.exec(raw)?.[1] || raw).trim();
+  if (!addr || /[\s\x00-\x1f\x7f]/.test(addr)) return false;
+  const at = addr.lastIndexOf("@");
+  if (at <= 0 || at === addr.length - 1 || addr.indexOf("@") !== at) return false;
+  const local = addr.slice(0, at);
+  const domain = addr.slice(at + 1);
+  if (!local || local.startsWith(".") || local.endsWith(".") || local.includes("..")) return false;
+  if (/^\[IPv6:[0-9a-f:.]+\]$/i.test(domain) || /^\[[0-9a-f:.]+\]$/i.test(domain)) return true;
+  const labels = domain.split(".");
+  return labels.length >= 2 && labels.every((l) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(l) || /^xn--[a-z0-9-]+$/i.test(l));
+}
+
+function splitPastedRecipientsCompat(rawText) {
+  if (window.MailBeaconRecipients?.splitPastedRecipients) {
+    return window.MailBeaconRecipients.splitPastedRecipients(rawText);
+  }
+  const text = String(rawText || "");
+  const parts = [];
+  let cur = "", inQuotes = false, inAngle = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"' && text[i - 1] !== "\\") { inQuotes = !inQuotes; cur += ch; continue; }
+    if (!inQuotes) {
+      if (ch === "<") { inAngle++; cur += ch; continue; }
+      if (ch === ">" && inAngle > 0) { inAngle--; cur += ch; continue; }
+      if (inAngle === 0 && /[\r\n\t,;，；]/.test(ch)) {
+        if (cur.trim()) parts.push(cur.trim());
+        cur = "";
+        continue;
+      }
+      if (inAngle === 0 && /\s/.test(ch) && /@[^\s<>]+$/.test(cur.trim()) && !cur.includes("<")) {
+        const rest = text.slice(i).trimStart();
+        if (rest && !rest.startsWith("<")) {
+          parts.push(cur.trim());
+          cur = "";
+          continue;
+        }
+      }
+    }
+    cur += ch;
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  const seen = new Set();
+  return parts.filter((item) => {
+    const k = (window.MailBeaconRecipients?.emailOf?.(item) || item).toLowerCase();
+    if (!k || seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
+function parseRecipientChipsCompat(value) {
+  if (window.MailBeaconRecipients?.parseRecipientChips) {
+    return window.MailBeaconRecipients.parseRecipientChips(value);
+  }
+  const tokens = splitPastedRecipientsCompat(value);
+  return tokens.map((raw) => {
+    const angleMatch = /^(.*?)\s*<([^>]*)>$/.exec(raw);
+    const name = angleMatch ? angleMatch[1].replace(/^"|"$/g, "").trim() : "";
+    const email = (angleMatch ? angleMatch[2] : raw).trim();
+    const valid = isValidEmailCompat(raw);
+    return { raw, display: name || email || raw, name, email, valid };
+  });
+}
+
+function renderRecipientFieldFeedback(sheet, input, { forceComplete = false } = {}) {
+  if (!sheet || !input || !RECIPIENT_FIELDS.has(input.id)) return;
+  const box = sheet.querySelector(`[data-recipient-chips="${input.id}"]`);
+  const val = String(input.value || "");
+  const focused = !forceComplete && document.activeElement === input;
+  const checkSource = focused && !/[,;，；]\s*$/.test(val)
+    ? val.slice(0, Math.max(0, val.lastIndexOf(",")))
+    : val;
+  const chips = parseRecipientChipsCompat(checkSource);
+  const invalidChips = chips.filter((c) => !c.valid);
+  input.classList?.toggle("is-invalid", invalidChips.length > 0);
+  if (invalidChips.length > 0) input.setAttribute?.("aria-invalid", "true");
+  else input.removeAttribute?.("aria-invalid");
+  if (!box) return;
+  if (!chips.length) {
+    box.hidden = true;
+    box.innerHTML = "";
+    syncComposeInlineSummary(sheet);
+    updateDockedReplyPad();
+    return;
+  }
+  box.hidden = false;
+  box.innerHTML = chips.map((chip, idx) => `<span class="recipient-chip${chip.valid ? "" : " is-invalid"}" title="${esc(chip.valid ? chip.raw : `邮箱格式有误：${chip.raw}`)}"><span>${esc(chip.display)}${chip.valid ? "" : " ⚠"}</span><button class="recipient-chip-remove" type="button" tabindex="-1" data-action="remove-recipient-chip" data-field="${esc(input.id)}" data-chip-raw="${esc(chip.raw)}" aria-label="移除 ${esc(chip.display)}">×</button></span>`).join("");
+  syncComposeInlineSummary(sheet);
+  updateDockedReplyPad();
+}
+
+function refreshAllRecipientChips(sheet) {
+  if (!sheet) return;
+  for (const id of RECIPIENT_FIELDS) {
+    const input = $(`#${id}`, sheet);
+    if (input) renderRecipientFieldFeedback(sheet, input);
+  }
 }
 
 function openCompose(d = {}) {
@@ -3862,6 +4945,7 @@ function openCompose(d = {}) {
     const sheet = existing.closest('.compose-sheet');
     restoreComposeView(sheet);
     if (Object.keys(d).length) {
+      if (sheet._nextCompose?.attachments) releasePickedTokens(sheet._nextCompose.attachments);
       sheet._nextCompose = d;
       const button = $('[data-action="compose-next"]', sheet);
       if (button) button.hidden = false;
@@ -3884,14 +4968,18 @@ function openCompose(d = {}) {
     <div class="compose-quote-head"><span>原邮件</span>${preservedQuote.rich && d.quoteHasRemote && !d.quoteRemoteImages ? '<button class="link" data-action="quote-images">显示引用中的图片</button>' : ""}</div>
     ${preservedQuote.notice ? `<p class="compose-quote-notice" role="status">${esc(preservedQuote.notice)}</p>` : ""}
     <div class="compose-quote-header">${esc(preservedQuote.header)}</div>
-    ${preservedQuote.rich ? '<iframe id="compose-quote-frame" title="保留格式的原邮件" sandbox="allow-same-origin" referrerpolicy="no-referrer"></iframe>' : `<pre class="compose-quote-plain">${esc(preservedQuote.text)}</pre>`}
+    ${preservedQuote.rich ? '<iframe id="compose-quote-frame" title="保留格式的原邮件" sandbox="allow-same-origin allow-scripts" referrerpolicy="no-referrer"></iframe>' : `<pre class="compose-quote-plain">${esc(preservedQuote.text)}</pre>`}
   </section>` : "";
   $("#overlay").innerHTML = `<div class="scrim" role="dialog" aria-modal="true" aria-labelledby="compose-title"><div class="sheet compose-sheet">
-    <div class="sheet-head"><h3 id="compose-title">${esc(d.subject ? d.subject : "新邮件")}</h3><div class="compose-session-tools"><button class="secondary" data-action="compose-next" hidden>保存并开始另一封</button><button class="secondary" data-action="compose-expand" title="展开完整编辑器">展开</button><button class="icon-btn" data-action="compose-collapse" title="折叠写信" aria-label="折叠写信窗口">−</button><button class="icon-btn" data-action="compose-close" title="关闭" aria-label="关闭写信窗口">${icon("x")}</button></div></div>
+    <div class="sheet-head"><h3 id="compose-title">${esc(d.subject ? d.subject : "新邮件")}</h3><div class="compose-session-tools"><button class="secondary" data-action="compose-next" hidden>保存并开始另一封</button><button class="secondary" data-action="compose-expand" title="展开完整编辑器" hidden>展开</button><button class="icon-btn" data-action="compose-collapse" title="折叠写信" aria-label="折叠写信窗口">${icon("minus")}</button><button class="icon-btn" data-action="compose-close" title="关闭" aria-label="关闭写信窗口">${icon("x")}</button></div></div>
+    <div class="compose-inline-summary" hidden><span class="compose-inline-target"></span><button class="link" type="button" data-action="compose-toggle-headers">收件人 / 主题</button></div>
     ${S.accounts.length > 1 ? `<div class="field"><label for="c-from">发件人</label><select id="c-from">${S.accounts.map((a) => `<option value="${esc(a.id)}" ${a.id === from ? "selected" : ""}>${esc(a.name)} &lt;${esc(a.email)}&gt;</option>`).join("")}</select></div>` : ""}
     <div class="field"><label>收件人</label><input id="c-to" value="${esc(d.to || "")}" spellcheck="false" autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="c-suggest" aria-expanded="false"><button class="link" data-action="pick-contacts" title="从通讯录选择">通讯录</button>${showCc ? "" : '<button class="link" data-action="show-cc">抄送 / 密送</button>'}</div>
+    <div class="recipient-chips-box" data-recipient-chips="c-to" hidden></div>
     <div class="field cc-row" ${showCc ? "" : "hidden"}><label>抄送</label><input id="c-cc" value="${esc(d.cc || "")}" spellcheck="false" autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="c-suggest" aria-expanded="false"></div>
+    <div class="recipient-chips-box" data-recipient-chips="c-cc" hidden></div>
     <div class="field cc-row" ${showCc ? "" : "hidden"}><label>密送</label><input id="c-bcc" value="${esc(d.bcc || "")}" spellcheck="false" autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="c-suggest" aria-expanded="false"></div>
+    <div class="recipient-chips-box" data-recipient-chips="c-bcc" hidden></div>
     <div class="recipient-suggest" id="c-suggest" role="listbox" aria-label="联系人建议" hidden></div>
     <div class="contact-picker" hidden></div>
     <div class="field"><label>主题</label><input id="c-subject" value="${esc(d.subject || "")}"></div>
@@ -3904,6 +4992,7 @@ function openCompose(d = {}) {
     <div class="compose-confirm" role="group" aria-label="邮件确认" hidden>
       <p class="compose-confirm-message" role="alert"></p>
       <div class="compose-confirm-actions"><button class="secondary" data-action="compose-continue">继续编辑</button>
+        <button class="secondary" data-action="compose-confirm-add-att" hidden>添加附件</button>
         <button class="danger-link" data-action="compose-discard" hidden>不保存</button>
         <button class="primary" data-action="compose-save-draft" hidden>保存草稿</button>
         <button class="primary" data-action="compose-send-confirm" hidden>仍然发送</button></div>
@@ -3941,13 +5030,25 @@ function openCompose(d = {}) {
   sheet._originalDraft = d.draftRef || null;
   sheet._autosave = window.MailPulseDraft.createAutosaver({
     delay: DRAFT_AUTOSAVE_MS,
+    timers: {
+      setTimeout: (fn, baseDelay) => {
+        const totalAttBytes = (sheet._attachments || []).reduce((sum, a) => sum + (Number(a?.size) || 0), 0);
+        const effectiveDelay = totalAttBytes > LARGE_DRAFT_ATTACHMENT_BYTES ? LARGE_DRAFT_AUTOSAVE_MS : baseDelay;
+        const handle = setTimeout(fn, effectiveDelay);
+        handle?.unref?.();
+        return handle;
+      },
+      clearTimeout: (id) => clearTimeout(id),
+    },
     save: (_snapshot, previous) => invoke("save_draft", { draft: buildDraft(sheet), previous }),
     onSaved: (ref) => { draftSaved(ref); setComposeHint(sheet, `草稿已保存 ${fmtDate(Date.now())}`); if (sheet.isConnected) persistComposeSession(sheet).catch(() => {}); },
     onError: (e) => setComposeHint(sheet, `草稿保存失败：${e}`),
   });
   sheet._autosave.reset(sheet._initialDraft, null);
   initializeComposeSession(sheet, d.recovery);
+  refreshAllRecipientChips(sheet);
   if (d.mode === 'inline' && $('#compose-host')) setComposeMode(sheet, 'inline');
+  else syncDockedComposeLayout();
   const focus = d.to ? $("#c-body") : $("#c-to");
   focus.focus();
 }
@@ -4055,6 +5156,7 @@ function pickSuggestion(sheet, index) {
   input.focus();
   input.setSelectionRange?.(caret, caret);
   hideSuggestions(sheet);
+  renderRecipientFieldFeedback(sheet, input);
   composeChanged(sheet);
 }
 
@@ -4126,6 +5228,7 @@ function addPickedRecipients(sheet, target) {
   field.value = window.MailBeaconRecipients.addRecipients(field.value, addresses);
   if (target !== "to") showCcRows(sheet);
   closeContactPicker(sheet);
+  renderRecipientFieldFeedback(sheet, field, { forceComplete: true });
   composeChanged(sheet);
 }
 
@@ -4140,6 +5243,7 @@ function filterContactPicker(input) {
 // 通讯录管理
 // ---------------------------------------------------------------------------
 async function openContacts() {
+  hideReaderHint({ immediate: true });
   S.contactsUi = { query: "", detail: null };
   $("#overlay").innerHTML = `<div class="scrim" role="dialog" aria-modal="true" aria-labelledby="contacts-title"><div class="sheet contacts-sheet">
     <div class="sheet-head"><h3 id="contacts-title">通讯录</h3><button class="icon-btn" data-action="overlay-close" aria-label="关闭">${icon("x")}</button></div>
@@ -4443,9 +5547,14 @@ async function renderTemplatesPopover(sheet) {
 
 /** 编辑器里用户写的内容（不含签名），存模板用。 */
 function editorContent(sheet) {
-  const copy = $("#c-body", sheet).cloneNode(true);
-  copy.querySelectorAll("[data-mp-signature], .mp-signature").forEach((n) => n.remove());
-  return copy.innerHTML.trim();
+  const editor = $("#c-body", sheet);
+  if (typeof editor?.cloneNode === "function") {
+    const copy = editor.cloneNode(true);
+    copy.querySelectorAll("[data-mp-signature], .mp-signature").forEach((n) => n.remove());
+    return copy.innerHTML.trim();
+  }
+  const raw = String(editor?.innerHTML || "");
+  return raw.replace(/<div[^>]*\b(?:data-mp-signature|mp-signature)\b[^>]*>[\s\S]*?<\/div>/gi, "").trim();
 }
 
 async function saveTemplate(sheet) {
@@ -4572,7 +5681,7 @@ async function insertTransfer(e, data) {
   e.preventDefault();
   const html = data.getData("text/html");
   const onlyImage = /^\s*(<meta[^>]*>\s*)?(<img\b[^>]*>\s*)?$/i.test(html || "");
-  const image = [...(data.files || [])].find((f) => /^image\/(png|jpe?g|gif|webp|bmp)$/i.test(f.type));
+  const image = [...(data.files || [])].find((f) => /^image\/(png|jpe?g|gif|webp|bmp|avif|x-icon|vnd\.microsoft\.icon)$/i.test(f.type));
   if (image && onlyImage) {
     if (image.size > MAX_PASTED_IMAGE) return toast("图片超过 10 MB，请作为附件发送", true);
     const url = await new Promise((resolve, reject) => {
@@ -4600,6 +5709,10 @@ function mountComposeQuote(sheet) {
   const frame = $("#compose-quote-frame", sheet);
   if (!frame) return;
   sheet._quoteObserver?.disconnect();
+  sheet._quoteImageAbort?.abort?.();
+  sheet._quoteImageAbort = typeof AbortController === "function" ? new AbortController() : { signal: { aborted: false }, abort() { this.signal.aborted = true; } };
+  const quoteAbort = sheet._quoteImageAbort;
+  const quoteAccountId = sheet._quoteSource?.accountId || $("#c-from", sheet)?.value || sheet.dataset?.from || null;
   frame.onload = () => {
     if (!frame.isConnected) return;
     const doc = frame.contentDocument;
@@ -4609,21 +5722,21 @@ function mountComposeQuote(sheet) {
     fit();
     sheet._quoteObserver = new ResizeObserver(fit);
     sheet._quoteObserver.observe(doc.documentElement);
-    doc.addEventListener("click", (e) => {
-      const link = e.target.closest?.("a[href]");
-      if (!link) return;
-      // 引用里的目录锚点只影响引用 iframe，不应被当作外部 URL 打开。
-      if (keepMailFragment(e, link)) return;
-      e.preventDefault();
-      invoke("open_link", { url: link.href }).catch(fail);
-    });
-    doc.addEventListener("dblclick", openMailImage);
+    attachFrameLinkAndImageHandlers(frame, doc, quoteAccountId, { isReader: false });
+    bindLinkPreviewEvents(doc);
     doc.addEventListener("keydown", onKey);
+    if (sheet._quoteRemoteImages) {
+      hydrateRemoteImages(doc, quoteAccountId, quoteAbort.signal, { onStatus: () => fit() });
+    }
   };
-  frame.srcdoc = window.MailPulseQuote.previewDocument(sheet._quotePreview, {
+  let docHtml = window.MailPulseQuote.previewDocument(sheet._quotePreview, {
     allowRemoteImages: sheet._quoteRemoteImages,
-    upgradeInsecureRequests: !!window.MailBeaconPlatform?.isMac,
+    upgradeInsecureRequests: false,
   });
+  if (typeof docHtml === "string" && !/script-src\s+'none'/i.test(docHtml)) {
+    docHtml = docHtml.replace(/default-src\s+'none';?/i, "default-src 'none'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';");
+  }
+  frame.srcdoc = docHtml;
 }
 
 function composeValues(sheet, { full = true } = {}) {
@@ -4645,6 +5758,8 @@ function composeValues(sheet, { full = true } = {}) {
 }
 
 const DRAFT_AUTOSAVE_MS = 30000;
+const LARGE_DRAFT_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+const LARGE_DRAFT_AUTOSAVE_MS = 120000;
 const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 
 function setComposeHint(sheet, text) {
@@ -4672,28 +5787,109 @@ function composeChanged(sheet) {
 }
 const COMPOSE_CHANGE_DEBOUNCE_MS = 350;
 
+function dedupeIncomingAttachmentsCompat(existingList, incomingList) {
+  if (window.MailPulseDraft?.dedupeIncomingAttachments) {
+    return window.MailPulseDraft.dedupeIncomingAttachments(existingList, incomingList);
+  }
+  const existing = existingList || [];
+  const accepted = [];
+  const duplicates = [];
+  for (const item of incomingList || []) {
+    const isDup = item?.name && typeof item.size === "number" && (
+      existing.some((x) => x.name === item.name && x.size === item.size) ||
+      accepted.some((x) => x.name === item.name && x.size === item.size)
+    );
+    if (isDup) duplicates.push(item);
+    else accepted.push(item);
+  }
+  return { accepted, duplicates };
+}
+
+function summarizeAttachmentsCompat(list, limitBytes = MAX_ATTACHMENT_BYTES) {
+  if (window.MailPulseDraft?.summarizeAttachments) {
+    return window.MailPulseDraft.summarizeAttachments(list, limitBytes);
+  }
+  const items = list || [];
+  const totalBytes = window.MailPulseDraft.totalSize(items);
+  const nearLimit = totalBytes >= 40 * 1024 * 1024;
+  const overLimit = totalBytes > limitBytes;
+  return {
+    count: items.length,
+    totalBytes,
+    nearLimit,
+    overLimit,
+    label: `共 ${items.length} 个附件 · ${fmtSize(totalBytes)} / ${Math.round(limitBytes / 1024 / 1024)} MB`,
+  };
+}
+
+function hasMissingAttachmentIntentCompat(plainText, attachments) {
+  if (window.MailPulseDraft?.hasMissingAttachmentIntent) {
+    return window.MailPulseDraft.hasMissingAttachmentIntent(plainText, attachments);
+  }
+  if ((attachments || []).length > 0) return false;
+  const cleaned = String(plainText || "")
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*>/.test(line))
+    .join("\n")
+    .split(/\n--\s*\n/)[0];
+  if (!cleaned.trim()) return false;
+  if (/(?:未附|无需附件|不含附件|没有附件|不带附件|no\s+attachment|without\s+attachment)/i.test(cleaned)) return false;
+  return /(?:见附件|详见附件|附上|查收附件|附件中|附件如下|see\s+attached|attached\s+file|find\s+attached)/i.test(cleaned);
+}
+
 function renderComposeAttachments(sheet) {
   const box = $(".compose-atts", sheet);
   if (!box) return;
   const list = sheet._attachments || [];
   box.hidden = !list.length;
-  box.innerHTML = list.map((a) => `<span class="att-chip">${icon("file")}<span class="n">${esc(a.name)}</span><span class="s">${fmtSize(a.size || 0)}</span><button class="icon-btn" data-action="remove-attachment" data-key="${esc(window.MailPulseDraft.attachmentKey(a))}" title="移除附件" aria-label="移除 ${esc(a.name)}">${icon("x")}</button></span>`).join("");
+  if (!list.length) {
+    box.innerHTML = "";
+    updateDockedReplyPad();
+    return;
+  }
+  const summary = summarizeAttachmentsCompat(list, MAX_ATTACHMENT_BYTES);
+  box.innerHTML = `<span class="compose-att-summary${summary.nearLimit || summary.overLimit ? " is-warn" : ""}">${esc(summary.label)}</span>` +
+    list.map((a) => `<span class="att-chip">${icon("file")}<span class="n">${esc(a.name)}</span><span class="s">${fmtSize(a.size || 0)}</span><button class="icon-btn" data-action="remove-attachment" data-key="${esc(window.MailPulseDraft.attachmentKey(a))}" title="移除附件" aria-label="移除 ${esc(a.name)}">${icon("x")}</button></span>`).join("");
+  updateDockedReplyPad();
+}
+
+function releasePickedTokens(list) {
+  const tokens = (list || [])
+    .filter((a) => a && (a.kind === "file" || (!a.kind && a.token)) && a.token)
+    .map((a) => a.token);
+  if (tokens.length) invoke("release_attachments", { tokens }).catch(() => {});
 }
 
 function addComposeAttachments(sheet, picked) {
   if (!picked?.length) return;
-  sheet._attachments = window.MailPulseDraft.addAttachments(sheet._attachments || [], picked);
+  const { accepted, duplicates } = dedupeIncomingAttachmentsCompat(sheet._attachments || [], picked);
+  if (duplicates?.length) {
+    releasePickedTokens(duplicates);
+    toast(`已跳过重复附件「${duplicates.map((d) => d.name).join("、")}」`);
+  }
+  if (!accepted?.length) return;
+  sheet._attachments = window.MailPulseDraft.addAttachments(sheet._attachments || [], accepted);
   renderComposeAttachments(sheet);
+  const confirmBox = $(".compose-confirm", sheet);
+  if (confirmBox && !confirmBox.hidden && confirmBox.dataset.kind === "send-without-attachment") {
+    hideComposeConfirmation(sheet);
+  }
   const limit = window.MailPulseDraft.limitMessage(sheet._attachments, MAX_ATTACHMENT_BYTES);
   if (limit) toast(limit, true);
   composeChanged(sheet);
 }
 
-/** 文件被拖进窗口：写信窗口开着就加为附件。 */
+/** 文件被拖进窗口：仅当前可见展开的写信窗口才加为附件，折叠或遮挡时拒绝并释放令牌。 */
 function onAttachmentsDropped(picked) {
   const sheet = $("#c-body")?.closest(".sheet");
-  if (!sheet || sheet.dataset.busy === "true") {
-    if (picked?.length) toast("先打开写信窗口，再把文件拖进来作为附件");
+  const obscuredByOverlay = !!$("#overlay")?.innerHTML && !sheet?.closest("#overlay");
+  if (!sheet || sheet.dataset.busy === "true" || sheet.dataset.mode === "collapsed" || obscuredByOverlay) {
+    releasePickedTokens(picked);
+    if (picked?.length) {
+      toast(sheet?.dataset.mode === "collapsed"
+        ? "请先展开底栏草稿，再拖入文件作为附件"
+        : "先打开写信窗口，再把文件拖进来作为附件");
+    }
     return;
   }
   addComposeAttachments(sheet, picked);
@@ -4737,10 +5933,13 @@ function buildDraft(sheet) {
 
 const sameDraft = (a, b) => !!a && !!b && a.accountId === b.accountId && (a.receiveEpoch ?? 1) === (b.receiveEpoch ?? 1) && a.folder === b.folder && a.uid === b.uid && a.uidValidity === b.uidValidity && a.messageId === b.messageId;
 
-/** 释放写信窗口登记的本地附件令牌（后端会丢掉暂存的内容）。 */
+/** 释放写信窗口登记的本地附件令牌（含排队的下一封草稿，后端会丢掉暂存的内容）。 */
 function releaseComposeAttachments(sheet) {
-  const tokens = (sheet._attachments || []).filter((a) => a.kind === "file").map((a) => a.token);
-  if (tokens.length) invoke("release_attachments", { tokens }).catch(() => {});
+  releasePickedTokens(sheet?._attachments);
+  if (sheet?._nextCompose?.attachments) {
+    releasePickedTokens(sheet._nextCompose.attachments);
+    sheet._nextCompose.attachments = [];
+  }
 }
 
 /** 旧服务器或重建前草稿箱的引用不能隐藏恰好同 UID 的邮件。 */
@@ -4808,19 +6007,27 @@ function showComposeConfirmation(sheet, kind) {
     sheet._confirmFocus = { input, start: input.selectionStart, end: input.selectionEnd };
   }
   box.dataset.kind = kind;
-  $(".compose-confirm-message", box).textContent = kind === "discard" ? "关闭前保存为草稿？" : "这封邮件没有主题，仍然发送？";
+  $(".compose-confirm-message", box).textContent = kind === "discard"
+    ? "关闭前保存为草稿？"
+    : kind === "send-without-attachment"
+      ? "正文中提到了附件，但当前尚未添加附件，仍然发送？"
+      : "这封邮件没有主题，仍然发送？";
   $('[data-action="compose-discard"]', box).hidden = kind !== "discard";
   $('[data-action="compose-save-draft"]', box).hidden = kind !== "discard";
-  $('[data-action="compose-send-confirm"]', box).hidden = kind !== "send-without-subject";
-  $('[data-action="compose-send-confirm"]', box).textContent = "仍然发送";
+  const addAttBtn = $('[data-action="compose-confirm-add-att"]', box);
+  if (addAttBtn) addAttBtn.hidden = kind !== "send-without-attachment";
+  const sendConfirm = $('[data-action="compose-send-confirm"]', box);
+  sendConfirm.hidden = !["send-without-subject", "send-without-attachment"].includes(kind);
+  sendConfirm.textContent = "仍然发送";
   box.hidden = false;
   $('[data-action="send"]', sheet).disabled = true;
-  $('[data-action="compose-continue"]', box).focus();
+  (kind === "send-without-attachment" && addAttBtn ? addAttBtn : $('[data-action="compose-continue"]', box)).focus();
 }
 
 function hideComposeConfirmation(sheet) {
   $(".compose-confirm", sheet).hidden = true;
   sheet._pendingSendAt = null;
+  sheet._allowEmptySubject = false;
   $('[data-action="send"]', sheet).disabled = false;
   const focus = sheet._confirmFocus;
   delete sheet._confirmFocus;
@@ -4841,7 +6048,7 @@ function requestComposeClose() {
 }
 
 /** 发送；给了 `sendAt` 时改为定时发送。 */
-async function sendCompose({ allowEmptySubject = false, sendAt = null } = {}) {
+async function sendCompose({ allowEmptySubject = false, allowMissingAttachment = false, sendAt = null } = {}) {
   const sheet = $('.compose-sheet');
   const btn = sheet && $('[data-action="send"]', sheet);
   if (!sheet || !btn || sheet.dataset.busy === "true") return;
@@ -4849,9 +6056,16 @@ async function sendCompose({ allowEmptySubject = false, sendAt = null } = {}) {
   const confirmation = $(".compose-confirm", sheet);
   if (!confirmation.hidden) {
     // 确认框开着时只有「仍然发送」能继续；它沿用弹出确认时选的发送时间（可能是定时）
-    if (!allowEmptySubject || confirmation.dataset.kind !== "send-without-subject") return;
-    sendAt = sheet._pendingSendAt ?? null;
-    hideComposeConfirmation(sheet);
+    if (confirmation.dataset.kind === "send-without-subject") {
+      if (!allowEmptySubject) return;
+      sendAt = sheet._pendingSendAt ?? null;
+      hideComposeConfirmation(sheet);
+    } else if (confirmation.dataset.kind === "send-without-attachment") {
+      if (!allowMissingAttachment) return;
+      allowEmptySubject = allowEmptySubject || !!sheet._allowEmptySubject;
+      sendAt = sheet._pendingSendAt ?? null;
+      hideComposeConfirmation(sheet);
+    } else return;
   }
   const draft = buildDraft(sheet);
   if(sendAt && draft.followupSeconds)return fail("定时发送暂不支持未回复提醒，请关闭提醒后再设定时间");
@@ -4868,6 +6082,17 @@ async function sendCompose({ allowEmptySubject = false, sendAt = null } = {}) {
     }
     return;
   }
+  const userPlainText = window.MailPulseEditor.htmlToText(editorContent(sheet));
+  if (!allowMissingAttachment && hasMissingAttachmentIntentCompat(userPlainText, sheet._attachments || [])) {
+    showComposeConfirmation(sheet, "send-without-attachment");
+    sheet._pendingSendAt = sendAt;
+    sheet._allowEmptySubject = allowEmptySubject;
+    if (sendAt) {
+      $(".compose-confirm-message", sheet).textContent = `正文中提到了附件但尚未添加附件，仍然定时发送（${X().fmtSendAt(sendAt)}）？`;
+      $('[data-action="compose-send-confirm"]', sheet).textContent = "仍然定时发送";
+    }
+    return;
+  }
   const source = sheet._quoteSource;
   const controls = [...sheet.querySelectorAll("input,textarea,select,button")].map((control) => ({ control, disabled: control.disabled }));
   const editor = $("#c-body", sheet);
@@ -4879,6 +6104,8 @@ async function sendCompose({ allowEmptySubject = false, sendAt = null } = {}) {
   hint.textContent = sendAt ? "正在保存定时邮件…" : "正在保存到发送队列…";
   btn.innerHTML = sendAt ? `${icon("clock")}保存中…` : `${icon("sent")}发送中…`;
   let settingsReady = !!sendAt;
+  const hadSendIdBeforeAttempt = !!sheet._sendId;
+  let enqueuedPersisted = false;
   try {
     const undoSeconds = sendAt ? null : await confirmedSendBufferSeconds();
     settingsReady = true;
@@ -4891,7 +6118,25 @@ async function sendCompose({ allowEmptySubject = false, sendAt = null } = {}) {
       const createId = () => globalThis.crypto?.randomUUID?.() || `send-${Date.now()}-${Math.random().toString(36).slice(2)}`;
       if (window.MailBeaconSendRecords) window.MailBeaconSendRecords.submissionId(sheet, draft, createId);
       else sheet._sendId ||= createId();
-      const result = await invoke("enqueue_send", { draft, draftRefs, requestId: sheet._sendId, composeSessionId: sheet._session?.id || sheet._sendId, composeRevision: sheet._session?.revision || 1, undoSeconds, followupSeconds: draft.followupSeconds || null });
+      let result;
+      try {
+        result = await invoke("enqueue_send", { draft, draftRefs, requestId: sheet._sendId, composeSessionId: sheet._session?.id || sheet._sendId, composeRevision: sheet._session?.revision || 1, undoSeconds, followupSeconds: draft.followupSeconds || null });
+      } catch (enqueueErr) {
+        // enqueue_send 仅做本机校验与入队从不发 SMTP：若本机尚未持久化该请求记录，必须解锁 _sendId 允许用户修正后重发（SEND-3）
+        const currentId = sheet._sendId;
+        let persisted = !!currentId && (S.bufferRecords || []).some((r) => r.id === currentId || r.requestId === currentId);
+        if (!persisted && currentId) {
+          const rows = await invoke("list_send_records", { accountId: draft.accountId || null, offset: 0 }).catch(() => null);
+          if (Array.isArray(rows)) persisted = rows.some((r) => r.id === currentId || r.requestId === currentId);
+        }
+        enqueuedPersisted = persisted;
+        if (!persisted && !hadSendIdBeforeAttempt) {
+          sheet._sendId = null;
+          sheet._sendFingerprint = null;
+        }
+        throw enqueueErr;
+      }
+      enqueuedPersisted = true;
       onSendRecord(result);
       if (!result || !["buffered", "paused", "submitting", "accepted", "rejected", "unknown", "cancelled"].includes(result.status)) {
         throw new Error("发送结果未确认，请先在发送记录中核对");
@@ -4919,7 +6164,9 @@ async function sendCompose({ allowEmptySubject = false, sendAt = null } = {}) {
   } catch (e) {
     const message = settingsReady ? String(e) : `无法读取发送设置，邮件未发送：${String(e)}`;
     fail(message);
-    sheet._submitError = settingsReady ? `发送结果未确认：${message}。可在侧栏“发送记录”中检查；不要另开邮件盲目重发。` : message;
+    sheet._submitError = settingsReady && (enqueuedPersisted || hadSendIdBeforeAttempt || sendAt)
+      ? (sendAt ? message : `发送结果未确认：${message}。可在侧栏“发送记录”中检查；不要另开邮件盲目重发。`)
+      : message;
     sheet._autosave.resume();
   } finally {
     sheet.dataset.busy = "false";
@@ -4978,6 +6225,7 @@ function formatProxySummary(proxy) {
 
 function markAccountRepairDirty(repair) {
   repair.dataset.awaitConnection = 'false';
+  markSettingsSubformDirty(repair, true);
   const status = $('.connection-status', repair);
   if (!status) return;
   status.hidden = false;
@@ -5084,6 +6332,7 @@ function adoptRepairedAccount(next) {
   const old = account(next.id);
   S.accounts = S.accounts.map(a => a.id === next.id ? next : a);
   if ((next.receiveEpoch || 1) !== (old?.receiveEpoch || 1)) {
+    viewCache.invalidateAccount(next.id, next.receiveEpoch || 1);
     window.MailBeaconAttachments?.closePreview();
     attachmentCenter?.dispose(); attachmentCenter=null;
     const belongs = k => k.startsWith(next.id + '|');
@@ -5156,6 +6405,7 @@ async function runAccountRepair(form, action) {
       const next = await invoke(action === 'reconnect' ? 'reconnect_account' : 'update_account_connection', action === 'reconnect' ? { accountId: a.id } : { accountId: a.id, input });
       adoptRepairedAccount(next);
       if (form.isConnected) {
+        markSettingsSubformDirty(form, false);
         form.elements.password.value = '';
         form.elements.password.type = 'password';
         form.querySelector('[data-action="repair-password"]').textContent = '显示';
@@ -5213,6 +6463,7 @@ function openAccountRepair(id) {
 }
 
 function openSettings(addOnly = false) {
+  hideReaderHint({ immediate: true });
   const initialAccount = account(S.acct)?.id || S.accounts[0]?.id;
   for (const a of S.accounts) {
     if (!S.settingsExpanded.has(a.id)) S.settingsExpanded.set(a.id, a.id === initialAccount);
@@ -5235,17 +6486,20 @@ function openSettings(addOnly = false) {
       <form class="signature-form" data-signature-account="${esc(a.id)}">
         <label for="signature-${esc(a.id)}">邮件签名</label>
         <textarea id="signature-${esc(a.id)}" name="signature" rows="3" placeholder="姓名、职务或联系方式">${esc(a.signature || "")}</textarea>
-        <div class="signature-actions"><span class="hint">新邮件、回复和转发时自动加入；留空保存可关闭。</span><button class="secondary" type="submit">保存签名</button></div>
+        <div class="signature-actions"><span class="hint">新邮件、回复和转发时自动加入；留空保存可关闭。</span><span class="unsaved-badge" hidden>更改尚未保存</span><button class="secondary" type="submit">保存签名</button></div>
         <p class="signature-status" role="status" hidden></p>
       </form>
       ${bodyCacheForm(a)}
       ${autoDownloadForm(a)}
       ${bulkDownloadSection(a)}</div></section>`;
   }).join("");
+  const settingsNav = addOnly ? "" : `<nav class="settings-nav" aria-label="设置分组导航"><button class="settings-nav-btn" type="button" data-settings-jump="settings-sec-general">常规与发送</button><button class="settings-nav-btn" type="button" data-settings-jump="settings-sec-notify">通知</button><button class="settings-nav-btn" type="button" data-settings-jump="settings-sec-accounts">邮箱账户</button><button class="settings-nav-btn" type="button" data-settings-jump="settings-sec-add">添加邮箱</button></nav>`;
   $("#overlay").innerHTML = `<div class="scrim" role="dialog" aria-modal="true" aria-labelledby="settings-title"><div class="sheet">
     <div class="sheet-head"><h3 id="settings-title">${addOnly ? "添加邮箱" : "设置"}</h3><button class="icon-btn" data-action="overlay-close">${icon("x")}</button></div>
+    <div class="settings-unsaved-confirm" role="alert" hidden><span class="settings-unsaved-text">有尚未保存的账户设置修改，确定放弃修改并关闭？</span><div class="settings-unsaved-actions"><button class="secondary" type="button" data-action="settings-stay">留在设置</button><button class="danger" type="button" data-action="settings-discard-close">放弃并关闭</button></div></div>
+    ${settingsNav}
     <div class="settings-body">
-      ${addOnly ? "" : `${prefsForm()}<div class="form-title">邮箱账户</div>${rows}<div class="form-title">添加邮箱</div>`}
+      ${addOnly ? "" : `${prefsForm()}<div class="form-title" id="settings-sec-accounts">邮箱账户</div>${rows}<div class="form-title" id="settings-sec-add">添加邮箱</div>`}
       <div id="acct-form-wrap">${accountForm()}</div>
     </div></div></div>`;
   renderAutoDownloadStatus();
@@ -5265,12 +6519,12 @@ const checked = (on) => (on ? " checked" : "");
 function prefsForm() {
   const p = currentPrefs();
   return `<form class="prefs-form" aria-label="应用设置">
-      <section class="send-prefs" aria-labelledby="sending-prefs-title">
+      <section class="send-prefs" id="settings-sec-general" aria-labelledby="sending-prefs-title">
         <div class="form-title" id="sending-prefs-title">邮件发送</div>
         <div class="prefs-row"><label for="undo-send-seconds">发送缓冲时间</label><select id="undo-send-seconds" name="undoSendSeconds" aria-describedby="send-buffer-hint">${[0,5,10,20,30].map(n=>`<option value="${n}"${(p.undoSendSeconds??10)===n?' selected':''}>${n?`${n} 秒${n===10?'（默认）':''}`:'关闭（立即发送）'}</option>`).join('')}</select></div>
         <p class="hint" id="send-buffer-hint">缓冲期间可撤销。修改后自动保存，仅影响之后新发送的邮件；已排队和定时邮件不变。</p>
       </section>
-      <div class="form-title">通知与常规</div>
+      <div class="form-title" id="settings-sec-notify">通知与常规</div>
       <label class="prefs-toggle"><input type="checkbox" name="notify"${checked(p.notify)}>新邮件弹出系统通知</label>
       <div class="prefs-row"><label for="prefs-content">通知内容</label>
         <select class="auto-download-filter" id="prefs-content" name="notifyContent"${p.notify ? "" : " disabled"}>
@@ -5464,6 +6718,7 @@ const rulesAccounts = () => S.accounts.filter((a) => a.receiveProtocol !== "pop3
 const accountOptions = (selected) => rulesAccounts().map((a) => `<option value="${esc(a.id)}"${a.id === selected ? " selected" : ""}>${esc(a.email)}</option>`).join("");
 
 async function openRules({ draft = null } = {}) {
+  hideReaderHint({ immediate: true });
   S.rulesUi = { editing: draft ? { rule: draft, index: null } : null, saving: false };
   $("#overlay").innerHTML = `<div class="scrim" role="dialog" aria-modal="true" aria-labelledby="rules-title"><div class="sheet rules-sheet">
     <div class="sheet-head"><h3 id="rules-title">收信规则</h3><button class="icon-btn" data-action="overlay-close" aria-label="关闭">${icon("x")}</button></div>
@@ -5664,8 +6919,12 @@ async function runRulesNow(accountId) {
     toast(report.errors?.length ? `${summary}；${report.errors[0]}` : summary, !!report.errors?.length);
     if (report.matched) {
       // 收件箱和正在看的视图都刷新；正在看的邮件被移走了就关掉
+      if (report.moved) {
+        S.lists.delete(key(accountId, "INBOX"));
+        S.localSnapshots.delete(key(accountId, "INBOX"));
+      }
       const viewing = S.acct === accountId || S.acct === "all";
-      for (const folder of new Set(["INBOX", ...(viewing ? [S.folder] : [])])) await loadList(accountId, folder, { force: true });
+      for (const folder of new Set(["INBOX", ...(viewing ? [S.folder] : [])])) await loadList(accountId, folder, { force: true, forceRefresh: true });
       if (S.sel?.accountId === accountId && !findMsg(S.sel)) { S.sel = null; S.msg = null; render(); }
     }
   } catch (e) {
@@ -5796,7 +7055,7 @@ function changeBulkDownloadInheritance(section, enabled) {
   renderBulkDownloadStatus(accountId);
 }
 
-function renderBulkDownloadStatus(accountId) {
+function renderBulkDownloadStatus(accountId, { syncAccounts = true } = {}) {
   const overlay = $("#overlay");
   if (!overlay) return;
   for (const section of overlay.querySelectorAll(".bulk-download-section")) {
@@ -5851,7 +7110,7 @@ function renderBulkDownloadStatus(accountId) {
     error.textContent = S.bulkErrors.get(id) || "";
     error.hidden = !error.textContent;
   }
-  renderSettingsAccounts(accountId);
+  if (syncAccounts) renderSettingsAccounts(accountId);
 }
 
 async function startBulkDownload(section) {
@@ -5910,6 +7169,7 @@ async function saveSignature(form) {
     const updated = await invoke("save_signature", { accountId: form.dataset.signatureAccount, signature: $("textarea", form).value });
     const old = account(updated.id);
     if (old) old.signature = updated.signature;
+    markSettingsSubformDirty(form, false);
     status.textContent = updated.signature ? "签名已保存" : "签名已关闭";
     status.classList.remove("err");
   } catch (e) {
@@ -5934,6 +7194,7 @@ const bodyCacheClearedSeq = new Map();
 function onBodyCacheCleared(event) {
   const id = event?.accountId, acct = account(id);
   if (!acct || event.receiveEpoch !== (acct.receiveEpoch ?? 1)) return;
+  viewCache.invalidateAccount(id);
   bodyCacheClearedSeq.set(id, (bodyCacheClearedSeq.get(id) || 0) + 1);
   bodyCacheSeq.set(id, (bodyCacheSeq.get(id) || 0) + 1);
   // S.msg is the actively displayed view, not a reusable multi-mail body cache.
@@ -5973,6 +7234,7 @@ function bodyCacheForm(a) {
     <p class="hint">新收到的邮件单封不超过 32 MB 时自动缓存；历史邮件按上面的单封上限从新到旧预热。超过缓存总量时清理最久没看的缓存，打开过的邮件也会缓存。自动清理默认关闭，开启后按收件时间保留指定天数。</p>
     <progress class="body-cache-bar" hidden></progress>
     <div class="auto-download-actions"><p class="body-cache-status" role="status"></p>
+      <span class="unsaved-badge" hidden>更改尚未保存</span>
       <button class="secondary" type="button" data-action="refresh-body-cache">立即更新缓存</button>
       <button class="secondary" type="submit">保存设置</button></div>
     <section class="archive-dirs" aria-labelledby="cache-cleanup-title-${id}">
@@ -6223,6 +7485,7 @@ async function saveBodyCache(form) {
     const updated = await invoke("set_body_cache", { accountId: form.dataset.bodyCacheAccount, settings });
     const old = account(updated.id);
     if (old) old.bodyCache = updated.bodyCache;
+    markSettingsSubformDirty(form, false);
     toast("缓存设置已保存");
   } catch (e) {
     status.textContent = String(e);
@@ -6368,6 +7631,7 @@ function updateAutoDownloadKeywordControls(form) {
 
 function autoDownloadChanged(form) {
   updateAutoDownloadKeywordControls(form);
+  markSettingsSubformDirty(form, true);
   const status = $(".auto-download-status", form);
   status.textContent = "更改尚未保存";
   status.hidden = false;
@@ -6427,6 +7691,7 @@ async function saveAutoDownload(form) {
     const old = account(accountId);
     // 其他设置可能同时保存，只合并本次更改的字段。
     if (old) old.autoDownload = updated.autoDownload;
+    markSettingsSubformDirty(form, false);
     const saved = autoDownloadSettings(updated);
     $('[name="enabled"]', form).checked = saved.enabled;
     $('[name="directory"]', form).value = saved.directory;
@@ -6480,6 +7745,7 @@ function leaveWelcome() {
 document.addEventListener("contextmenu", (e) => {
   const att = e.target.closest?.("[data-att]");
   if (att) {
+    if (att._clickPreviewTimer) { clearTimeout(att._clickPreviewTimer); att._clickPreviewTimer = null; }
     e.preventDefault();
     showAttachmentMenu(att);
     return;
@@ -6495,6 +7761,7 @@ document.addEventListener("contextmenu", (e) => {
 document.addEventListener("dblclick", (e) => {
   const att = e.target.closest?.("[data-att]");
   if (!att) return;
+  if (att._clickPreviewTimer) { clearTimeout(att._clickPreviewTimer); att._clickPreviewTimer = null; }
   e.preventDefault();
   openAttachment(JSON.parse(att.dataset.attachmentSource), att);
 });
@@ -6508,7 +7775,14 @@ document.addEventListener("click", async (e) => {
   if (bufferedDraft) return continueBufferedDraft(Number(bufferedDraft.dataset.bufferDraft));
   if (suppressBatchClick(e)) return;
   if (t.closest("[data-close]")) return closeOverlay();
-  if (t.classList.contains("scrim") && !t.querySelector(".sheet .compose-body")) return closeOverlay();
+  if (t.classList.contains("scrim") && !t.querySelector(".sheet .compose-body")) return requestOverlayClose();
+
+  const settingsJump = t.closest?.("[data-settings-jump]");
+  if (settingsJump) {
+    const sec = $(`#${settingsJump.dataset.settingsJump}`, $("#overlay") || document);
+    sec?.scrollIntoView?.({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
+    return;
+  }
 
   // 写信正文里的链接也走系统打开器，避免在 contenteditable 中导航离开窗口。
   const composeBody = t.closest?.("#c-body");
@@ -6542,16 +7816,48 @@ document.addEventListener("click", async (e) => {
   const rm = t.closest("[data-remove]");
   if (rm) {
     const a = account(rm.dataset.remove);
+    if (!a) return;
     const pending = S.outbox.filter((i) => i.accountId === a.id).length;
     if (!confirm(`移除 ${a.email}？\n只会从 MailBeacon 中移除，不影响服务器上的邮件。${pending ? `\n还有 ${pending} 封定时邮件没发出，会一起删除。` : ""}`)) return;
     try {
       await invoke("remove_account", { accountId: a.id });
+      ++openSeq; ++S.threadSeq;
+      viewCache.invalidateAccount(a.id);
       window.MailBeaconAttachments?.closePreview();
-      attachmentCenter?.dispose(); attachmentCenter=null;
-      S.mailReminders = S.mailReminders.filter(r=>r.accountId!==a.id);
+      attachmentCenter?.dispose(); attachmentCenter = null; attachmentCenterScope = "";
+      S.attachmentPreviewMail = null;
+      S.mailReminders = S.mailReminders.filter((r) => r.accountId !== a.id);
+      S.outbox = S.outbox.filter((i) => i.accountId !== a.id);
+      S.bufferRecords = (S.bufferRecords || []).filter((r) => r.accountId !== a.id);
+      S.bufferDrafts = (S.bufferDrafts || []).filter((d) => d.draftRef?.accountId !== a.id);
+      S.composeRecoveries = (S.composeRecoveries || []).filter((r) => r.accountId !== a.id);
       S.accounts = S.accounts.filter((x) => x.id !== a.id);
-      refreshProductivity();
-      for (const map of [S.lists, S.results]) for (const k of [...map.keys()]) if (k.startsWith(a.id + "|")) map.delete(k);
+      const belongs = (k) => k.startsWith(a.id + "|");
+      for (const k of new Set([...S.listSeq.keys(), ...S.loading, ...S.localLoading])) if (belongs(k)) {
+        S.listSeq.set(k, (S.listSeq.get(k) || 0) + 1);
+        S.localPageSeq.set(k, (S.localPageSeq.get(k) || 0) + 1);
+      }
+      S.folderSeq.set(a.id, (S.folderSeq.get(a.id) || 0) + 1);
+      for (const map of [S.lists, S.results, S.indexing, S.localSnapshots, S.morePages, S.previews, S.listErrors, S.mailboxGenerations, S.remoteImageStates]) {
+        for (const k of [...map.keys()]) if (belongs(k)) map.delete(k);
+      }
+      for (const set of [S.loading, S.localLoading, S.exhausted, S.removed, S.showImages]) {
+        for (const k of [...set]) if (belongs(k)) set.delete(k);
+      }
+      for (const [id, arrived] of S.listArrivals) if (arrived.accountId === a.id) S.listArrivals.delete(id);
+      clearTimeout(searchTimer); searchTimer = null;
+      clearTimeout(searchRefreshTimer); searchRefreshTimer = null;
+      ++S.searchSeq;
+      S.results.delete("__search"); S.searchPage = null; S.searchErrors = [];
+      clearBatch();
+      delete S.folders[a.id];
+      S.folderErrors.delete(a.id);
+      S.sidebarCounts.delete(a.id);
+      delete S.bodyCache[a.id];
+      S.bodyCacheCleanup.delete(a.id);
+      delete S.archives[a.id];
+      delete S.archiveErrors[a.id];
+      S.accountRepairEvents.delete(a.id);
       delete S.live[a.id];
       delete S.autoDownloads[a.id];
       delete S.bulkDownloads[a.id];
@@ -6562,9 +7868,35 @@ document.addEventListener("click", async (e) => {
       S.bulkInheritFilters.delete(a.id);
       S.settingsExpanded.delete(a.id);
       forgetAccountPrefs(a.id);
+      const composeSheet = activeCompose();
+      if (composeSheet) {
+        const fromSel = $("#c-from", composeSheet);
+        const curAcct = fromSel?.value || composeSheet._initialDraft?.accountId;
+        if (curAcct === a.id) {
+          if (!S.accounts.length || composeSheet._originalDraft?.accountId === a.id || composeSheet._quoteSource?.accountId === a.id) {
+            closeComposeView(composeSheet);
+          } else if (fromSel) {
+            fromSel.innerHTML = S.accounts.map((acc) => `<option value="${esc(acc.id)}">${esc(acc.name)} &lt;${esc(acc.email)}&gt;</option>`).join("");
+            fromSel.value = S.accounts[0].id;
+            composeChanged(composeSheet);
+          }
+        } else if (fromSel) {
+          const keepVal = fromSel.value;
+          fromSel.innerHTML = S.accounts.map((acc) => `<option value="${esc(acc.id)}"${acc.id === keepVal ? " selected" : ""}>${esc(acc.name)} &lt;${esc(acc.email)}&gt;</option>`).join("");
+        }
+      }
       if (S.acct === a.id || S.accounts.length < 2) S.acct = S.accounts.length === 1 ? S.accounts[0].id : "all";
-      if (S.sel?.accountId === a.id) S.sel = null;
+      if (S.sel?.accountId === a.id) {
+        S.sel = null; S.msg = null; S.thread = null;
+        S.msgLoading = false; S.msgError = ""; S.msgProgress = 0; S.msgTotal = null;
+        hideReaderHint({ immediate: true });
+        cancelReaderScroll();
+      } else if (S.thread) {
+        S.thread.items = S.thread.items.filter((item) => item.accountId !== a.id);
+      }
       S.folder = "INBOX";
+      refreshProductivity();
+      renderComposeDock();
       updateBadge();
       if (S.accounts.length) openSettings(); else closeOverlay();
       render();
@@ -6579,6 +7911,22 @@ document.addEventListener("click", async (e) => {
   if (tplDel) return deleteTemplate(tplDel.closest(".compose-sheet"), tplDel.dataset.templateDelete);
   const quick = t.closest("[data-send-at]");
   if (quick) return scheduleCompose(quick.closest(".compose-sheet"), +quick.dataset.sendAt);
+  const rowAct = t.closest?.("[data-row-action]");
+  if (rowAct) {
+    e.preventDefault();
+    e.stopPropagation();
+    const rowEl = rowAct.closest(".row[data-open]");
+    const rowTarget = rowEl && findMsg(rowSelection(rowEl));
+    if (!rowTarget || localReadOnly(rowTarget)) return;
+    const src = MS().source(rowTarget);
+    switch (rowAct.dataset.rowAction) {
+      case "archive": return moveCurrent("archive", null, src);
+      case "trash": return moveCurrent("trash", null, src);
+      case "toggle-seen": return setFlag(src, "seen", !rowTarget.seen);
+      case "toggle-flagged": return setFlag(src, "flagged", !rowTarget.flagged);
+    }
+    return;
+  }
   const selectRow = t.closest("[data-select-mail]");
   if (selectRow) { e.preventDefault(); return selectMailRow(selectRow.dataset.selectMail,e.shiftKey); }
   const openRow = t.closest("[data-open]");
@@ -6597,9 +7945,18 @@ document.addEventListener("click", async (e) => {
   if (sw) return go("INBOX", sw.dataset.switch);
   const att = t.closest("[data-att]");
   if (att) {
-    // 鼠标单击只聚焦；双击见 dblclick，右键见 contextmenu。
-    // 键盘回车/空格激活按钮时 e.detail 为 0，按“打开”处理。
-    if (e.detail === 0) previewMailAttachment(JSON.parse(att.dataset.attachmentSource), att).catch(fail);
+    // 键盘回车/空格（detail === 0）立即预览；鼠标单击延迟触发快速预览以免与双击默认应用打开冲突。
+    if (e.detail === 0) {
+      previewMailAttachment(JSON.parse(att.dataset.attachmentSource), att).catch(fail);
+    } else if (e.detail === 1 && window.MailBeaconAttachments?.showPreview) {
+      clearTimeout(att._clickPreviewTimer);
+      const timer = setTimeout(() => {
+        att._clickPreviewTimer = null;
+        previewMailAttachment(JSON.parse(att.dataset.attachmentSource), att).catch(fail);
+      }, 180);
+      timer?.unref?.();
+      att._clickPreviewTimer = timer;
+    }
     return;
   }
   const link = t.closest("[data-link]");
@@ -6632,6 +7989,17 @@ document.addEventListener("click", async (e) => {
     case "bulk-clear": clearBatch({exit:false}); renderList(); $(".rows")?.focus(); return;
     case "bulk-done": clearBatch(); renderList(); $(".rows")?.focus(); return;
     case "bulk-all": return enterBatchMode(true);
+    case "toggle-batch":
+      if (S.batchMode) { clearBatch(); renderList(); $(".rows")?.focus(); }
+      else enterBatchMode();
+      return;
+    case "shortcuts": return openShortcuts();
+    case "settings-stay": {
+      const box = $("#overlay .settings-unsaved-confirm");
+      if (box) box.hidden = true;
+      return;
+    }
+    case "settings-discard-close": return closeOverlay();
     case "operation-details": return showOperationHistory();
     case "operation-undo": return undoLastOperation();
     case "operation-refresh": return refreshOperationSources(S.lastOperation?.items.map(m=>m.source)||[],S.lastRequest?.target,{action:S.lastRequest?.action,results:S.lastOperation?.items,forceRefresh:true});
@@ -6652,15 +8020,44 @@ document.addEventListener("click", async (e) => {
     case "compose-collapse": return collapseCompose(btn.closest('.compose-sheet'));
     case "compose-restore": return restoreComposeView();
     case "compose-expand": setComposeMode(btn.closest('.compose-sheet'), 'expanded'); return restoreComposeView(btn.closest('.compose-sheet'));
+    case "compose-toggle-headers": {
+      const sheet = btn.closest(".compose-sheet");
+      if (sheet) {
+        sheet.classList.toggle("inline-headers-open");
+        syncComposeInlineSummary(sheet);
+        updateDockedReplyPad();
+        if (sheet.classList.contains("inline-headers-open")) $("#c-to", sheet)?.focus();
+        else $("#c-body", sheet)?.focus();
+      }
+      return;
+    }
+    case "remove-recipient-chip": {
+      const sheet = btn.closest(".compose-sheet");
+      const input = sheet && $(`#${btn.dataset.field}`, sheet);
+      if (!input) return;
+      const targetRaw = btn.dataset.chipRaw || "";
+      const remaining = parseRecipientChipsCompat(input.value).filter((c) => c.raw !== targetRaw).map((c) => c.raw);
+      input.value = remaining.join(", ");
+      renderRecipientFieldFeedback(sheet, input, { forceComplete: true });
+      composeChanged(sheet);
+      return;
+    }
     case "compose-recovery-retry": return refreshComposeRecoveries();
     case "compose-next": {
       const sheet = btn.closest('.compose-sheet'), next = sheet._nextCompose;
+      sheet._nextCompose = null;
       await saveDraftAndClose(sheet);
       if (!sheet.isConnected) return openCompose(next || {});
+      sheet._nextCompose = next;
       return;
     }
     case "compose-close": return requestComposeClose();
     case "compose-continue": return hideComposeConfirmation(btn.closest(".sheet"));
+    case "compose-confirm-add-att": {
+      const sheet = btn.closest(".compose-sheet");
+      hideComposeConfirmation(sheet);
+      return pickComposeAttachments(sheet);
+    }
     case "compose-discard": {
       const box = btn.closest(".compose-confirm");
       if (!box.hidden && box.dataset.kind === "discard") return discardCompose(btn.closest(".sheet"));
@@ -6706,10 +8103,24 @@ document.addEventListener("click", async (e) => {
       const ref = { accountId: m.accountId, receiveEpoch: m.receiveEpoch ?? 1, folder: m.folder, uid: m.uid, uidValidity: null, messageId: "" };
       try {
         await invoke("delete_draft", { draft: ref });
+        ++openSeq;
         dropMsg(m.accountId, m.folder, m.uid);
+        S.bufferDrafts = (S.bufferDrafts || []).filter((item) => !sameDraft(item.draftRef, ref));
         S.sel = null;
         S.msg = null;
-        loadFolders(m.accountId);
+        draftSaved(ref);
+        await loadFolders(m.accountId);
+        if (S.folder === "__local_drafts") {
+          const targetIds = S.acct === "all" ? S.accounts.map((x) => x.id) : [S.acct];
+          const stillHasLocalDrafts = targetIds.some((id) =>
+            (S.folders[id] || []).some((f) => f.path === "__local_drafts")
+            || (S.lists.get(key(id, "__local_drafts")) || []).length > 0);
+          if (!stillHasLocalDrafts) {
+            S.folder = "INBOX";
+            for (const id of targetIds) loadList(id, "INBOX");
+          }
+        }
+        renderComposeDock();
         render();
       } catch (e) {
         fail(e);
@@ -6718,25 +8129,41 @@ document.addEventListener("click", async (e) => {
     }
     case "edit-draft": {
       if (!m || !S.msg) return;
+      if (activeCompose()) { restoreComposeView(); return toast("请先保存并关闭当前草稿"); }
+      if ($("#overlay .sheet")) return toast("请先关闭当前弹层");
       const view = S.msg, where = { ...selectionOf(m), receiveEpoch: m.receiveEpoch ?? view.receiveEpoch ?? 1, uidValidity: view.uidValidity ?? null };
+      let picked = [], adopted = false;
       try {
         // 只取视图列出的附件；回复引用里的内嵌图片不是附件
         const indices = (view.attachments || []).map((a) => a.index);
-        const picked = indices.length ? await invoke("draft_attachments", { ...where, indices }) : [];
+        picked = indices.length ? await invoke("draft_attachments", { ...where, indices }) : [];
+        if (activeCompose() || $("#overlay .sheet")) return;
         const draft = window.MailPulseDraft.draftFromView(view, where, picked);
         // 自己的草稿里有回执请求头，说明当时勾了「已读回执」
         draft.requestReceipt = !!view.receiptTo;
         // 草稿的 HTML 要放进主窗口的编辑器，先按白名单清理
         if (view.html) {
           const clean = await invoke("clean_html", { html: view.html, blockRemote: true });
+          if (activeCompose() || $("#overlay .sheet")) return;
           draft.html = window.MailPulseEditor.unwrapOuterDiv(clean);
         }
-        return openCompose(draft);
+        openCompose(draft);
+        adopted = true;
+        return;
       } catch (e) {
         return fail(e);
+      } finally {
+        if (!adopted && picked.length) releasePickedTokens(picked);
       }
     }
-    case "compose-send-confirm": return sendCompose({ allowEmptySubject: true });
+    case "compose-send-confirm": {
+      const sheet = btn.closest(".compose-sheet");
+      const kind = $(".compose-confirm", sheet)?.dataset.kind;
+      return sendCompose({
+        allowEmptySubject: kind === "send-without-subject" || !!sheet?._allowEmptySubject,
+        allowMissingAttachment: kind === "send-without-attachment",
+      });
+    }
     case "compose-templates": return showComposePopover(btn.closest(".compose-sheet"), "templates");
     case "template-save": return saveTemplate(btn.closest(".compose-sheet"));
     case "compose-schedule": return showComposePopover(btn.closest(".compose-sheet"), "schedule");
@@ -6754,7 +8181,7 @@ document.addEventListener("click", async (e) => {
       btn.hidden = true;
       return mountComposeQuote(sheet);
     }
-    case "overlay-close": return closeOverlay();
+    case "overlay-close": return requestOverlayClose();
     case "show-cc":
       document.querySelectorAll(".cc-row").forEach((x) => (x.hidden = false));
       btn.remove();
@@ -6775,6 +8202,50 @@ document.addEventListener("click", async (e) => {
       resetProductivityNavigation();
       requestServerSearch();
       return render();
+    case "clear-search-chip": {
+      const chips = buildActiveFilterChipsCompat(S.searchFilters, searchChipOptions()) || [];
+      const chip = chips[Number(btn.dataset.chipIndex)];
+      if (!chip?.clearPatch) return;
+      const patch = chip.clearPatch;
+      if ("includeExcluded" in patch) S.searchIncludeExcluded = !!patch.includeExcluded;
+      if ("scope" in patch && !S.activeSavedView) S.searchScope = patch.scope || "folder";
+      for (const [k, val] of Object.entries(patch)) {
+        if (k === "includeExcluded" || k === "scope") continue;
+        S.searchFilters[k] = val;
+        if (k === "starredOnly") S.searchFilters.flaggedOnly = !!val;
+        if (k === "hasAttachment") S.searchFilters.attachmentOnly = !!val;
+        if (k === "days" || k === "relativeDays") { S.searchFilters.relativeDays = val; if (!val) S.searchFilters.after = ""; }
+      }
+      reconcileBatchScope();
+      renderList();
+      requestServerSearch();
+      return;
+    }
+    case "clear-search-filters": {
+      S.searchFilters = {};
+      S.searchIncludeExcluded = false;
+      if (!S.activeSavedView) S.searchScope = "folder";
+      reconcileBatchScope();
+      renderList();
+      requestServerSearch();
+      return;
+    }
+    case "quick-search-chip": {
+      const kind = btn.dataset.chip;
+      if (kind === "sender") {
+        const q = $("#q");
+        if (q) { q.value = "from:"; q.focus(); q.setSelectionRange?.(5, 5); }
+        return;
+      }
+      if (kind === "attachment") S.searchFilters.attachmentOnly = true;
+      else if (kind === "unread") S.searchFilters.unreadOnly = true;
+      else if (kind === "starred") S.searchFilters.flaggedOnly = true;
+      else if (kind === "days7") S.searchFilters.relativeDays = 7;
+      reconcileBatchScope();
+      renderList();
+      requestServerSearch();
+      return;
+    }
     case "filter":
       S.filter = btn.dataset.filter || "all";
       return renderList();
@@ -6830,16 +8301,103 @@ document.addEventListener("click", async (e) => {
     case "move-menu": return showMoveMenu(btn, m);
     case "msg-menu": return showMessageMenu(btn, m);
     case "show-person": return showPersonMenu(btn);
+    case "copy-addr": return btn.dataset.addr && copyAddress(btn.dataset.addr);
+    case "save-all-attachments": {
+      const v = S.msg;
+      if (!m || !v?.attachments?.length) return;
+      btn.disabled = true;
+      let saved = 0, failed = 0;
+      try {
+        const base = {
+          ...selectionOf(m),
+          receiveEpoch: m.receiveEpoch ?? v.receiveEpoch ?? 1,
+          uidValidity: v.uidValidity,
+          localOnly: !!v.localOnly,
+        };
+        for (const a of v.attachments) {
+          try {
+            await invoke("save_attachment", { ...base, index: a.index });
+            saved++;
+          } catch { failed++; }
+        }
+        if (saved && !failed) toast(`已全部保存 ${saved} 个附件到「下载」`);
+        else if (saved) toast(`已保存 ${saved} 个附件，${failed} 个保存失败`, true);
+        else toast("附件保存失败", true);
+      } finally {
+        if (btn.isConnected) btn.disabled = false;
+      }
+      return;
+    }
+    case "reader-scroll-top": {
+      const scroller = $("#reader .read-scroll");
+      if (!scroller) return;
+      if (typeof scroller.scrollTo === "function" && !prefersReducedMotion()) scroller.scrollTo({ top: 0, behavior: "smooth" });
+      else scroller.scrollTop = 0;
+      return;
+    }
+    case "reader-scroll-atts": {
+      const atts = $("#reader .atts");
+      atts?.scrollIntoView?.({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "nearest" });
+      return;
+    }
     case "reply": case "reply-all": case "forward": {
       const d = draftFor(btn.dataset.action);
-      return d ? openCompose({ ...d, mode: btn.closest('.reply-bar') && btn.dataset.action !== 'forward' ? 'inline' : 'expanded' }) : toast("邮件还在加载");
+      if (!d) return toast("邮件还在加载");
+      const wantInline = btn.dataset.action !== "forward" && !e.shiftKey && !!$("#compose-host");
+      return openCompose({ ...d, mode: wantInline ? "inline" : "expanded" });
     }
     case "show-images":
     case "always-images": {
       const v = S.msg;
-      S.showImages.add(btn.dataset.action === "always-images" ? "from:" + v.from.addr.toLowerCase() : key(key(m.accountId, m.folder), m.uid));
-      if (btn.dataset.action === "always-images") saveImagePrefs();
+      if (!m || !v) return;
+      const msgKey = key(key(m.accountId, m.folder), m.uid);
+      if (btn.dataset.action === "always-images") {
+        const trustKey = senderImageTrustKey(v.from?.addr);
+        if (trustKey) {
+          S.showImages.add(trustKey);
+          saveImagePrefs();
+        } else {
+          S.showImages.add(msgKey);
+        }
+      } else {
+        S.showImages.add(msgKey);
+      }
+      S.remoteImageStates.set(msgKey, { state: "loading", failed: 0, pending: 0 });
       return renderReader();
+    }
+    case "retry-images": {
+      const v = S.msg;
+      const frame = $("#mail-frame");
+      const doc = frame?.contentDocument;
+      if (!m || !v || !doc) return renderReader();
+      const msgKey = key(key(m.accountId, m.folder), m.uid);
+      readerImageAbort?.abort?.();
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      readerImageAbort = controller;
+      S.remoteImageStates.set(msgKey, { state: "loading", failed: 0, pending: 0 });
+      syncRemoteImageBarDom(msgKey);
+      hydrateRemoteImages(doc, m.accountId, controller?.signal, {
+        forceRetry: true,
+        onStatus: (st) => {
+          if (!isSel(m) || S.msg !== v) return;
+          S.remoteImageStates.set(msgKey, st);
+          syncRemoteImageBarDom(msgKey);
+          fitMailFrame(frame, doc);
+          if (st.state === "loaded") {
+            clearTimeout(readerImageHideTimer);
+            const timer = setTimeout(() => {
+              if (!isSel(m) || S.msg !== v) return;
+              if (S.remoteImageStates.get(msgKey)?.state === "loaded") {
+                S.remoteImageStates.set(msgKey, { state: "done", failed: 0, pending: 0 });
+                syncRemoteImageBarDom(msgKey);
+              }
+            }, 900);
+            timer?.unref?.();
+            readerImageHideTimer = timer;
+          }
+        },
+      });
+      return;
     }
   }
 });
@@ -6847,7 +8405,11 @@ document.addEventListener("click", async (e) => {
 function onSearchOptionsChange(e) {
   if (e.target.id === "search-scope") S.searchScope = e.target.value;
   else if (e.target.id === "search-include-excluded") S.searchIncludeExcluded = e.target.checked;
-  else if (e.target.dataset?.searchFilter) S.searchFilters[e.target.dataset.searchFilter] = e.target.type === "checkbox" ? e.target.checked : e.target.value;
+  else if (e.target.dataset?.searchFilter) {
+    const key = e.target.dataset.searchFilter;
+    S.searchFilters[key] = e.target.type === "checkbox" ? e.target.checked : e.target.value;
+    if ((key === "after" || key === "before") && S.searchFilters[key]) S.searchFilters.relativeDays = null;
+  }
   else return;
   // Exit immediately; an in-flight search must never leave picks from its old scope active.
   reconcileBatchScope();
@@ -6860,7 +8422,10 @@ document.addEventListener("change", (e) => {
   const cacheForm = e.target.closest?.('.body-cache-form');
   if (cacheForm) {
     if (['cleanupPeriod', 'cleanupCustomDays'].includes(e.target.name)) bodyCacheCleanupChanged(cacheForm);
-    else renderBodyCacheCleanup(cacheForm.dataset.bodyCacheAccount);
+    else {
+      markSettingsSubformDirty(cacheForm, true);
+      renderBodyCacheCleanup(cacheForm.dataset.bodyCacheAccount);
+    }
     return;
   }
   const repairForm = e.target.closest?.('.account-repair-form');
@@ -6937,21 +8502,52 @@ function updateSearchQuery(input) {
   requestServerSearch();
 }
 
+const composingTargets = new WeakSet();
+
 document.addEventListener("compositionstart", (e) => {
-  if (e.target.id === "q") S.searchComposing = true;
+  if (e.target && typeof e.target === "object") composingTargets.add(e.target);
+  if (e.target?.id === "q") S.searchComposing = true;
 });
 
 document.addEventListener("compositionend", (e) => {
-  if (e.target.id !== "q") return;
-  S.searchComposing = false;
-  updateSearchQuery(e.target);
+  if (e.target && typeof e.target === "object") composingTargets.delete(e.target);
+  if (e.target?.id === "q") {
+    S.searchComposing = false;
+    updateSearchQuery(e.target);
+    return;
+  }
+  if (e.target?.id === "c-picker-q") return filterContactPicker(e.target);
+  if (e.target?.id === "contacts-q" && S.contactsUi) {
+    S.contactsUi.query = e.target.value.trim();
+    clearTimeout(S.contactsUi.timer);
+    S.contactsUi.timer = setTimeout(() => refreshContacts({ detail: false }), 150);
+    return;
+  }
+  if (RECIPIENT_FIELDS.has(e.target?.id)) {
+    scheduleSuggest(e.target);
+    const sheet = e.target.closest?.(".compose-sheet");
+    if (sheet) {
+      renderRecipientFieldFeedback(sheet, e.target);
+      composeChanged(sheet);
+    }
+  }
 });
 
 document.addEventListener("input", (e) => {
+  const sigForm = e.target.closest?.(".signature-form");
+  if (sigForm) {
+    const savedSig = account(sigForm.dataset.signatureAccount)?.signature || "";
+    const curSig = $("textarea", sigForm)?.value ?? "";
+    markSettingsSubformDirty(sigForm, curSig !== savedSig);
+    return;
+  }
   const cacheForm = e.target.closest('.body-cache-form');
   if (cacheForm) {
     if (['cleanupPeriod', 'cleanupCustomDays'].includes(e.target.name)) bodyCacheCleanupChanged(cacheForm);
-    else renderBodyCacheCleanup(cacheForm.dataset.bodyCacheAccount);
+    else {
+      markSettingsSubformDirty(cacheForm, true);
+      renderBodyCacheCleanup(cacheForm.dataset.bodyCacheAccount);
+    }
     return;
   }
   const repair = e.target.closest?.('.account-repair-form');
@@ -6965,13 +8561,23 @@ document.addEventListener("input", (e) => {
   }
   const downloadForm = e.target.closest(".auto-download-form");
   if (downloadForm) return autoDownloadChanged(downloadForm);
+  const targetComposing = !!(e.isComposing || (e.target && typeof e.target === "object" && composingTargets.has(e.target)));
   if (e.target.id === "q") {
-    if (e.isComposing || S.searchComposing) return;
+    if (targetComposing || S.searchComposing) return;
     updateSearchQuery(e.target);
   }
-  if (RECIPIENT_FIELDS.has(e.target.id)) scheduleSuggest(e.target);
-  if (e.target.id === "c-picker-q") return filterContactPicker(e.target);
+  if (RECIPIENT_FIELDS.has(e.target.id)) {
+    if (targetComposing) return;
+    scheduleSuggest(e.target);
+    const sheet = e.target.closest?.(".compose-sheet");
+    if (sheet) renderRecipientFieldFeedback(sheet, e.target);
+  }
+  if (e.target.id === "c-picker-q") {
+    if (targetComposing) return;
+    return filterContactPicker(e.target);
+  }
   if (e.target.id === "contacts-q" && S.contactsUi) {
+    if (targetComposing) return;
     S.contactsUi.query = e.target.value.trim();
     clearTimeout(S.contactsUi.timer);
     S.contactsUi.timer = setTimeout(() => refreshContacts({ detail: false }), 150);
@@ -7031,6 +8637,28 @@ document.addEventListener("change", (e) => {
 });
 
 document.addEventListener("paste", (e) => {
+  if (RECIPIENT_FIELDS.has(e.target?.id)) {
+    const raw = e.clipboardData?.getData?.("text/plain") ?? "";
+    const tokens = splitPastedRecipientsCompat(raw);
+    if (tokens.length > 1 || /[\r\n\t;，；]/.test(raw)) {
+      e.preventDefault();
+      const input = e.target;
+      const start = input.selectionStart ?? input.value.length;
+      const end = input.selectionEnd ?? input.value.length;
+      const combined = `${input.value.slice(0, start)}, ${tokens.join(", ")}, ${input.value.slice(end)}`;
+      const merged = splitPastedRecipientsCompat(combined);
+      input.value = merged.join(", ");
+      const caret = input.value.length;
+      input.setSelectionRange?.(caret, caret);
+      const sheet = input.closest?.(".compose-sheet");
+      if (sheet) {
+        hideSuggestions(sheet);
+        renderRecipientFieldFeedback(sheet, input, { forceComplete: true });
+        composeChanged(sheet);
+      }
+      return;
+    }
+  }
   if (e.target.closest?.("#c-body")) return insertTransfer(e, e.clipboardData);
 });
 
@@ -7058,6 +8686,7 @@ document.addEventListener("focusout", (e) => {
   if (RECIPIENT_FIELDS.has(e.target.id)) {
     const sheet = e.target.closest(".compose-sheet");
     if (sheet?._suggest?.input === e.target) hideSuggestions(sheet);
+    if (sheet) renderRecipientFieldFeedback(sheet, e.target, { forceComplete: true });
   }
 });
 
@@ -7069,13 +8698,31 @@ document.addEventListener("mousedown", (e) => {
 document.addEventListener("selectionchange", rememberSelection);
 
 function onKey(e) {
-  // Esc/回车/方向键先交给输入法处理，WebKit 的确认键也可能仅标记 229。
-  if (e.target.id === "q" && (S.searchComposing || e.isComposing || e.keyCode === 229)) return;
+  // 统一在最顶层拦截中文/日文输入法组合态（含 WebKit keyCode 229 及 compositionstart 活跃目标），
+  // 防止按 Esc 取消拼音候选词或回车上屏时误关弹窗、写信窗或清空搜索。
+  if (e.isComposing || e.keyCode === 229
+      || (e.target && typeof e.target === "object" && composingTargets.has(e.target))
+      || (e.target?.id === "q" && S.searchComposing)) return;
+  if (window.MailImageLightbox?.isOpen?.()) return;
   if (["Enter", " "].includes(e.key) && e.target.closest?.("#app-menu")) return;
   if(e.key === "Escape")++mailAttachmentRequest;
   const productivitySheet=$("#overlay .productivity-sheet");
   if(productivitySheet && window.MailBeaconProductivity?.trapFocus(e,productivitySheet))return;
   if (window.MailBeaconAttachments?.previewActive()) return;
+  if (e.target?.id === "q" && e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    const parsed = extractSearchSyntaxCompat(e.target.value, S.searchFilters);
+    if (parsed?.extracted) {
+      e.preventDefault();
+      S.searchFilters = parsed.filters;
+      if (e.target.value !== parsed.query) e.target.value = parsed.query;
+      S.query = parsed.query;
+      reconcileBatchScope();
+      renderList();
+      highlightReaderSearch();
+      requestServerSearch();
+      return;
+    }
+  }
   if ((e.key === 'Enter' || e.key === ' ') && !e.isComposing && !e.metaKey && !e.ctrlKey && !e.altKey && e.target.closest?.('[data-action="repair-account"]')) {
     e.preventDefault();
     return e.target.closest('[data-action="repair-account"]').click();
@@ -7137,6 +8784,10 @@ function onKey(e) {
     return;
   }
   const typing = e.target.closest?.("input, textarea, select, [contenteditable]");
+  if (shortcuts && e.key === "?" && !typing && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    e.preventDefault();
+    return closeOverlay();
+  }
   const overlay = $("#overlay").innerHTML !== "";
   const row = e.target.closest?.(".row[data-open]");
   if (!overlay && row && (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) {
@@ -7153,14 +8804,15 @@ function onKey(e) {
     hideReaderHint({ immediate: true });
     if (overlay) {
       const sheet = $(".compose-sheet", $('#overlay'));
-      if (!sheet) return closeOverlay();
+      if (!sheet) return requestOverlayClose();
       e.preventDefault();
       if (sheet.dataset.busy === "true") return;
       return !$(".compose-confirm", sheet).hidden ? hideComposeConfirmation(sheet) : requestComposeClose();
     }
     const inline = activeCompose();
-    if (inline?.dataset.mode === 'inline' && e.target.closest?.('.compose-sheet') === inline) {
+    if (inline && inline.dataset.mode !== 'collapsed' && inComposeSheet(e.target, inline)) {
       e.preventDefault();
+      if (inline.dataset.busy === "true") return;
       return !$('.compose-confirm', inline).hidden ? hideComposeConfirmation(inline) : requestComposeClose();
     }
     if (S.batchMode || S.batch.size) { e.preventDefault(); clearBatch(); renderList(); $(".rows")?.focus(); return; }
@@ -7182,7 +8834,9 @@ function onKey(e) {
         return;
       }
       e.preventDefault();
-      if (overlay) { if (action === "compose") $("#c-body")?.focus(); return; }
+      const modalSheet = overlay && !$("#overlay > .menu");
+      if (modalSheet) { if (action === "compose") $("#c-body")?.focus(); return; }
+      if (overlay) closeOverlay();
       if (action === "settings") return openSettings();
       if (!S.accounts.length) return;
       if (action === "check-mail") return checkMail();
@@ -7190,11 +8844,17 @@ function onKey(e) {
       S.searching = true; renderList(); return $("#q")?.focus();
     }
   }
+  const activeSheet = activeCompose();
+  const insideCompose = !!activeSheet && activeSheet.dataset.mode !== 'collapsed' && inComposeSheet(e.target, activeSheet);
   const listFocus = e.target.closest?.("#list");
-  if (!typing && !overlay && !e.isComposing && e.keyCode!==229 && !e.altKey && listFocus && (e.metaKey || e.ctrlKey) && e.key.toLowerCase()==="a") {
+  if (!typing && !overlay && !insideCompose && !e.isComposing && e.keyCode!==229 && !e.altKey && listFocus && (e.metaKey || e.ctrlKey) && e.key.toLowerCase()==="a") {
     e.preventDefault(); return enterBatchMode(true);
   }
-  if (typing || overlay || e.metaKey || e.ctrlKey || e.altKey || e.isComposing || e.keyCode===229 || !S.accounts.length) return;
+  if (typing || overlay || insideCompose || e.metaKey || e.ctrlKey || e.altKey || e.isComposing || e.keyCode===229 || !S.accounts.length) return;
+  if (e.key === "?") {
+    e.preventDefault();
+    return openShortcuts();
+  }
   if (S.batchMode) {
     // Toolbar buttons retain their native keyboard activation.
     if (listFocus && !row && !e.target.closest?.("[data-select-mail]") && e.target.closest?.("button") && [" ","Enter"].includes(e.key)) return;
@@ -7239,12 +8899,20 @@ function onKey(e) {
     case "ArrowDown": case "j": e.preventDefault(); hideReaderHint(); return step(1);
     case "ArrowUp": case "k": e.preventDefault(); hideReaderHint(); return step(-1);
     case "/": e.preventDefault(); return click("search");
-    case "r": case "a": case "f":
+    case "r": case "a": case "f": case "F":
       if (m && S.msg?.partial) return toast("邮件还在加载");
       // 点击会同步聚焦写信输入框，先取消默认输入，避免把快捷键字符写进正文或收件人。
       if (m) e.preventDefault();
       if (e.key === "r" && m && S.msg && $('#reader [data-action="reply"]') && !$('#reader [data-action="reply"]').disabled) hideReaderHint();
       return m && click({ r: "reply", a: "reply-all", f: "forward" }[e.key.toLowerCase()]);
+    case "R": case "A": {
+      if (m && S.msg?.partial) return toast("邮件还在加载");
+      if (!m) return;
+      e.preventDefault();
+      if (e.key === "R" && S.msg && $('#reader [data-action="reply"]') && !$('#reader [data-action="reply"]').disabled) hideReaderHint();
+      const d = draftFor(e.key === "R" ? "reply" : "reply-all");
+      return d ? openCompose({ ...d, mode: "expanded" }) : toast("邮件还在加载");
+    }
     case "e":
       if (m && $('#reader [data-action="archive"]') && !$('#reader [data-action="archive"]').disabled) hideReaderHint();
       return m && click("archive");
@@ -7265,12 +8933,14 @@ watchReaderScrollInput(document);
 
 function saveImagePrefs() {
   try {
-    localStorage.setItem("mp.images", JSON.stringify([...S.showImages].filter((x) => x.startsWith("from:"))));
+    localStorage.setItem("mp.images", JSON.stringify([...S.showImages].filter((x) => typeof x === "string" && x.startsWith("from:") && x.slice(5).trim().length > 0)));
   } catch {}
 }
 function loadImagePrefs() {
   try {
-    for (const x of JSON.parse(localStorage.getItem("mp.images") || "[]")) S.showImages.add(x);
+    for (const x of JSON.parse(localStorage.getItem("mp.images") || "[]")) {
+      if (typeof x === "string" && x.startsWith("from:") && x.slice(5).trim().length > 0) S.showImages.add(x);
+    }
   } catch {}
 }
 
@@ -7281,6 +8951,7 @@ function resetProductivityNavigation() {
   ++mailAttachmentRequest;
   clearTimeout(searchTimer); clearTimeout(searchRefreshTimer); ++S.searchSeq;
   S.searchComposing=false;
+  S.attachmentPreviewMail=null;
   S.activeSavedView=null; S.savedSearchSpec=null; S.searching=false; S.query=''; S.searchFilters={}; S.searchPage=null; S.searchErrors=[]; S.results.delete('__search');
   visibleListSnapshot?.reset(); visibleListPending=0; visibleListArrivals=[]; renderedListKeys=[]; renderedListScope="";
   attachmentCenter?.dispose(); attachmentCenter=null; attachmentCenterScope='';
@@ -7356,8 +9027,56 @@ async function reminderAction(action,record) {
   if(action==='reschedule')return window.MailBeaconProductivity.snoozeDialog({overlay:$('#overlay'),title:'修改提醒时间',initialDue:record.dueAt,onSave:update,onClose:closeOverlay});
   await update();
 }
+async function previewAttachmentCenterMail(row) {
+  const source = row?.source && window.MailBeaconSearch?.source(row.source);
+  if (!source || S.folder !== "__attachments") return;
+  if (activeCompose()?.dataset.mode === "expanded") return;
+  const existing = findMsg(source);
+  S.attachmentPreviewMail = existing
+    ? { ...existing }
+    : {
+        accountId: source.accountId,
+        receiveEpoch: source.receiveEpoch,
+        folder: source.folder,
+        uidValidity: source.uidValidity,
+        uid: source.uid,
+        subject: row.subject || row.mailSubject || row.filename || "(无主题)",
+        fromName: row.fromName || row.senderName || "",
+        fromAddr: row.fromAddr || row.senderAddr || row.sender || "",
+        date: row.messageDate || row.date || 0,
+        seen: row.seen ?? true,
+        flagged: !!row.flagged,
+        attachment: true,
+        localOnly: true,
+      };
+  const seq = ++openSeq;
+  S.sel = { ...source, localOnly: true };
+  S.msg = null;
+  S.msgError = "";
+  S.msgProgress = 0;
+  S.msgTotal = null;
+  S.thread = null;
+  renderReader();
+  try {
+    const result = await invoke("get_message_ref", { source, localOnly: true });
+    if (seq !== openSeq || !result?.message) return;
+    S.msg = {
+      ...result.message,
+      source: { ...source },
+      localOnly: true,
+      snapshotAt: result.snapshotAt,
+      receiveEpoch: source.receiveEpoch,
+    };
+    S.msgError = "";
+  } catch (e) {
+    if (seq !== openSeq) return;
+    S.msgError = String(e);
+  }
+  if (seq === openSeq) renderReader();
+}
 function attachmentOptions(localOnly=false) {
   return {invoke,localOnly,formatDate:fmtDate,formatSize:fmtSize,accountName:id=>account(id)?.email||id,onError:fail,
+    onSelectRow:row=>previewAttachmentCenterMail(row),
     onSource:source=>openFromNotification(source),
     onFileAction:async(action,item)=>{const path=await invoke('indexed_attachment_action',{item:{source:item.source,partId:item.partId,rawHash:item.rawHash,parserVersion:item.parserVersion},action,localOnly});if(action==='save')toast(`已保存到下载：${path}`);},
     onMenu:(event,item)=>showMenu(event.target,[{label:'快速预览',icon:'search',run:()=>window.MailBeaconAttachments.showPreview([item],0,attachmentOptions(localOnly),event.target)},{label:'默认应用打开',icon:'file',run:()=>attachmentOptions(localOnly).onFileAction('open',item).catch(fail)},{label:'保存到下载',icon:'download',run:()=>attachmentOptions(localOnly).onFileAction('save',item).catch(fail)},{label:'返回原邮件',icon:'mail',run:()=>openFromNotification(item.source)}],{x:event.clientX,y:event.clientY})};
@@ -7404,8 +9123,15 @@ function onSendRecord(record) {
   const previous=S.bufferRecords.find(r=>r.id===record.id);
   if(previous && (previous.version||0)>(record.version||0))return;
   S.bufferRecords=S.bufferRecords.filter(r=>r.id!==record.id).concat(record); renderSendBuffer();
-  scheduleSidebarCounts({ accountId: record.accountId, remote: record.status === "accepted", force: true });
-  if(record.status==='accepted'&&previous?.status!=='accepted'){toast(record.copyStatus==='saved'?'服务器已接受邮件':'服务器已接受邮件，已发送副本待同步');if(S.thread)S.thread.stale=true;}
+  const sentFolder = record.status === "accepted" ? folderByRole(record.accountId, "sent")?.path : null;
+  scheduleSidebarCounts({
+    accountId: record.accountId,
+    remote: record.status === "accepted" && record.copyStatus === "saved",
+    force: true,
+    ...(sentFolder ? { folders: [sentFolder] } : {}),
+  });
+  const copyTerminal = ['saved', 'not_applicable', 'notApplicable', 'skipped'].includes(record.copyStatus);
+  if(record.status==='accepted'&&previous?.status!=='accepted'){toast(copyTerminal?'服务器已接受邮件':'服务器已接受邮件，已发送副本待同步');if(S.thread)S.thread.stale=true;}
   if(['unknown','rejected','paused'].includes(record.status)&&previous?.status!==record.status)toast(window.MailBeaconSendRecords.statusLabel(record),true);
 }
 function renderSendBuffer() {
@@ -7418,15 +9144,36 @@ function renderSendBuffer() {
   clearTimeout(bufferTick);if(active.some(r=>r.status==='buffered'))bufferTick=setTimeout(renderSendBuffer,250);
 }
 async function bufferAction(action,record) {
+  const explicitRestore = action === 'restore';
   if(action==='cancel'){
     const cancelled=await invoke('cancel_buffered_send',{sendId:record.id});onSendRecord(cancelled);
     if(cancelled.status!=='cancelled')return toast('发送已开始，未能撤销。请在发送记录中核对',true);
+    record=cancelled;
     action='restore';
   }
   if(action==='restore'){
-    const result=await invoke('restore_buffered_send',{sendId:record.id});
-    try {offerBufferedDraft(result.draftRef,result.record?.subject,{requestReceipt:result.requestReceipt,followupSeconds:result.followupSeconds});}
-    finally {if(result.attachments?.length)await invoke('release_attachments',{tokens:result.attachments.map(a=>a.token)}).catch(()=>{});}
+    const result=await invoke('restore_buffered_send',{sendId:record.id,includeAttachments:false});
+    const status = (record?.status === 'rejected' || result.record?.status === 'rejected') ? 'rejected' : 'cancelled';
+    const fromRecordsModal = explicitRestore && !!$('#overlay')?.querySelector?.('.send-records-sheet');
+    const hasCompose = !!activeCompose();
+    try {
+      const idx = offerBufferedDraft(result.draftRef, result.record?.subject ?? record?.subject, {
+        requestReceipt: result.requestReceipt,
+        followupSeconds: result.followupSeconds,
+        status,
+        hasActiveCompose: fromRecordsModal && hasCompose,
+        silentToast: fromRecordsModal && !hasCompose,
+      });
+      if (fromRecordsModal && !hasCompose && idx >= 0) {
+        closeOverlay();
+        await continueBufferedDraft(idx);
+        if (activeCompose()) {
+          toast(status === 'rejected' ? '已恢复为本地草稿，请修改后重新发送' : '已恢复草稿，可继续编辑');
+        }
+      }
+    } finally {
+      if(result.attachments?.length)await invoke('release_attachments',{tokens:result.attachments.map(a=>a.token)}).catch(()=>{});
+    }
     return;
   }
   if(action==='sendNow'){const result=await invoke('send_buffered_now',{sendId:record.id,expectedVersion:record.version});onSendRecord(result);}
@@ -7457,12 +9204,16 @@ document.addEventListener('visibilitychange',()=>{if(document.documentElement)do
   const splitter = $("#list-splitter");
   splitter?.addEventListener("pointerdown", startListResize);
   splitter?.addEventListener("dblclick", resetListWidth);
+  bindLinkPreviewEvents($("#reader"));
   $("#side-hotzone")?.addEventListener("mouseenter", () => setRailPeek(true));
   $("#sidebar")?.addEventListener("mouseleave", () => setRailPeek(false));
   if (typeof window.addEventListener === "function") {
     window.addEventListener("resize", () => {
       S.ui.listWidth = clampListWidth(S.ui.listWidth);
       applyLayout();
+    });
+    window.addEventListener("online", () => {
+      invoke("notify_network_change").catch(() => {});
     });
   }
   if (typeof MutationObserver === "function" && $("#overlay")) {

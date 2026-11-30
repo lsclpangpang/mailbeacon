@@ -31,12 +31,12 @@ const INBOX: &str = "INBOX";
 ///
 /// 服务器正常会立刻推送 EXISTS；但部分邮箱会保持 IDLE 连接却不及时推送，
 /// 而 `wait_with_timeout` 的计时器又会被服务器的 `* OK` 保活不断重置，
-/// 所以这里用一层不受保活影响的硬超时，保证新邮件最多落后这么久就会被
-/// 主动检查到（列表和系统通知都走这条路径）。
-const IDLE_FALLBACK: Duration = Duration::from_secs(30);
-/// 兜底检查只拉新邮件；已读/星标/未读数每这么多次兜底做一次完整同步，
-/// 避免每 30 秒都执行 FETCH FLAGS 和 SEARCH UNSEEN 造成命令量放大。
-const IDLE_FULL_SYNC_EVERY: u32 = 10;
+/// 所以这里用一层不受保活影响的硬超时（5 分钟），避免每 30s 反复进出 IDLE。
+const IDLE_FALLBACK: Duration = Duration::from_secs(300);
+/// 兜底检查只拉新邮件；已读/星标/未读数每这么多次兜底做一次完整同步（约 15 分钟）。
+const IDLE_FULL_SYNC_EVERY: u32 = 3;
+/// 额外监听文件夹在无新事件时的最小检查间隔（手动收取与首次连接不受限）。
+const EXTRA_FOLDER_INTERVAL: Duration = Duration::from_secs(120);
 /// 不支持 IDLE 时的轮询间隔
 const POLL: Duration = Duration::from_secs(15);
 /// POP3 每次检查都要重新登录（会话内看不到新邮件），间隔放长以免触发登录风控
@@ -160,7 +160,12 @@ pub enum Event<'a> {
         items: Vec<FlagState>,
     },
     #[serde(rename_all = "camelCase")]
-    Unread { account_id: &'a str, count: usize },
+    Unread {
+        account_id: &'a str,
+        count: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        flags_revision: Option<u64>,
+    },
     /// 收信规则没能执行（例如目标文件夹已被删除），界面提示用户修改规则
     #[serde(rename_all = "camelCase")]
     RuleError { account_id: &'a str, detail: String },
@@ -189,6 +194,8 @@ pub enum Event<'a> {
         received: u64,
         /// 整封大小（服务器给了才有）
         total: Option<u32>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        resumed: bool,
     },
     /// 大邮件先出的文字版（图片和附件还在下载）
     #[serde(rename_all = "camelCase")]
@@ -491,6 +498,8 @@ struct Cursor {
     rule_flags_floor: Option<u32>,
     /// 最近提醒过的收件箱邮件
     recent_inbox: std::collections::VecDeque<MailKey>,
+    /// 上次检查额外提醒文件夹的时间
+    last_extra_check: Option<Instant>,
 }
 
 impl Cursor {
@@ -587,6 +596,7 @@ async fn run_pop3(
         Event::Unread {
             account_id: &acct.id,
             count: unread,
+            flags_revision: None,
         },
     );
     emit(
@@ -631,6 +641,7 @@ async fn run_pop3(
             Event::Unread {
                 account_id: &acct.id,
                 count: unread,
+                flags_revision: None,
             },
         );
     }
@@ -687,107 +698,140 @@ async fn run(
         }
     }
 
-    // 每次（重）连上都发一份完整首屏：顺带纠正断线期间在别处做的删除和已读
-    let flags_revision = app
-        .try_state::<crate::AppState>()
-        .and_then(|state| state.flags_revision(acct, INBOX));
-    let uids = imap::page_uids(&mut s, None).await?;
-    let mut first = if uids.is_empty() {
-        Vec::new()
-    } else {
-        imap::fetch_summaries(&mut s, &imap::uid_set(&uids), &acct.id, INBOX).await?
-    };
-    for m in &mut first {
-        m.receive_epoch = acct.receive_epoch;
-        m.uid_validity = validity;
-    }
-    let newest = first.iter().map(|m| m.uid).max().unwrap_or(0);
-    // 重连时，断线期间到达的邮件照样执行收信规则、发通知
-    let mut missed_to_notify = Vec::new();
-    if cursor.uid_validity != validity {
-        cursor.pending_rules.clear();
-        cursor.rule_flags_floor = None;
-    }
-    let retry_min = cursor.pending_rules.iter().map(|mail| mail.uid).min();
-    if let Some(min) = retry_min {
-        cursor.rule_flags_floor = Some(cursor.rule_flags_floor.map_or(min, |old| old.min(min)));
-    }
-    if cursor.uid_validity == validity && cursor.last_uid > 0 {
-        let missed: Vec<_> = first
-            .iter()
-            .filter(|m| m.uid > cursor.last_uid)
-            .cloned()
-            .collect();
-        let done = run_rules(
-            app,
-            acct,
-            &mut s,
-            &missed,
-            &mut cursor.folder_changes,
-            &mut cursor.pending_rules,
-        )
-        .await?;
-        first = done.apply_to(first);
-        // 被规则移走的不记：移到提醒的文件夹时由那边提醒
-        missed_to_notify = done.apply_to(missed);
-    }
-    // 本地索引也刷新一遍：列表优先读本地索引，断线期间在别处读过的邮件
-    // 不能还显示成未读
-    if let Some(state) = app.try_state::<crate::AppState>() {
-        if !state.index_snapshot_summaries(acct, INBOX, validity, flags_revision, &mut first) {
-            anyhow::bail!("收件箱代际已更新，重新连接后同步");
-        }
-    }
-    rules_saw_except_pending(app, &acct.id, &first, &cursor.pending_rules);
-    if let Some(state) = app.try_state::<crate::AppState>() {
-        if let Err(error) = with_cache_account(&state, acct, |current| {
-            state.cache_arrivals.enqueue(current, &missed_to_notify)
-        }) {
-            eprintln!("保存重连新邮件缓存队列失败：{error:#}");
-        }
-    }
-    cursor.remember_inbox(&missed_to_notify);
-    notify(app, acct, INBOX, "", &missed_to_notify);
-    *cursor = Cursor {
-        uid_validity: validity,
-        last_uid: newest.max(mb.uid_next.unwrap_or(1).saturating_sub(1)),
-        min_uid: uids
-            .first()
-            .copied()
-            .into_iter()
-            .chain(retry_min)
-            .chain(cursor.rule_flags_floor)
-            .min()
-            .unwrap_or(1),
-        idle_fallbacks: 0,
-        pop3_initialized: false,
-        pop3_uidls: HashSet::new(),
-        folders: std::mem::take(&mut cursor.folders),
-        folder_changes: std::mem::take(&mut cursor.folder_changes),
-        pending_rules: std::mem::take(&mut cursor.pending_rules),
-        rule_flags_floor: cursor.rule_flags_floor,
-        recent_inbox: std::mem::take(&mut cursor.recent_inbox),
-    };
-    emit(
-        app,
-        Event::Inbox {
-            account_id: &acct.id,
-            messages: first,
-            flags_revision,
-        },
-    );
-    if cursor.rule_flags_floor.is_some() {
-        // A deferred source can be older than the newest page. Confirm its
-        // removal now, including when recovery happened during reconnect.
+    // 重连快路径：若 UIDVALIDITY 与 UIDNEXT 均未前进且本地已持有首屏缓存，无需重拉 100 封完整邮件头，
+    // 直接同步一次已读/星标与未读数即可进入 IDLE。
+    let unchanged_reconnect = cursor.uid_validity == validity
+        && cursor.last_uid > 0
+        && mb.uid_next == Some(cursor.last_uid.saturating_add(1))
+        && cursor.pending_rules.is_empty()
+        && app
+            .try_state::<crate::AppState>()
+            .and_then(|st| {
+                st.live
+                    .lock()
+                    .unwrap()
+                    .get(&acct.id)
+                    .map(|live| !live.inbox.is_empty())
+            })
+            .unwrap_or(false);
+
+    if unchanged_reconnect {
+        cursor.idle_fallbacks = 0;
         refresh_inbox_flags(app, acct, &mut s, cursor).await?;
     } else {
+        // 首次连接或断线期间有新邮件/重建时发完整首屏：顺带纠正断线期间在别处做的删除和已读
+        let flags_revision = app
+            .try_state::<crate::AppState>()
+            .and_then(|state| state.flags_revision(acct, INBOX));
+        let uids = imap::page_uids(&mut s, None).await?;
+        let mut first = if uids.is_empty() {
+            Vec::new()
+        } else {
+            imap::fetch_summaries(&mut s, &imap::uid_set(&uids), &acct.id, INBOX).await?
+        };
+        for m in &mut first {
+            m.receive_epoch = acct.receive_epoch;
+            m.uid_validity = validity;
+        }
+        let newest = first.iter().map(|m| m.uid).max().unwrap_or(0);
+        // 重连时，断线期间到达的邮件照样执行收信规则、发通知
+        let mut missed_to_notify = Vec::new();
+        if cursor.uid_validity != validity {
+            cursor.pending_rules.clear();
+            cursor.rule_flags_floor = None;
+        }
+        let retry_min = cursor.pending_rules.iter().map(|mail| mail.uid).min();
+        if let Some(min) = retry_min {
+            cursor.rule_flags_floor = Some(cursor.rule_flags_floor.map_or(min, |old| old.min(min)));
+        }
+        if cursor.uid_validity == validity && cursor.last_uid > 0 {
+            let missed: Vec<_> = first
+                .iter()
+                .filter(|m| m.uid > cursor.last_uid)
+                .cloned()
+                .collect();
+            let done = run_rules(
+                app,
+                acct,
+                &mut s,
+                &missed,
+                &mut cursor.folder_changes,
+                &mut cursor.pending_rules,
+            )
+            .await?;
+            first = done.apply_to(first);
+            // 被规则移走的不记：移到提醒的文件夹时由那边提醒
+            missed_to_notify = done.apply_to(missed);
+        }
+        // 本地索引也刷新一遍：列表优先读本地索引，断线期间在别处读过的邮件
+        // 不能还显示成未读
+        if let Some(state) = app.try_state::<crate::AppState>() {
+            if !state.index_snapshot_summaries(acct, INBOX, validity, flags_revision, &mut first) {
+                anyhow::bail!("收件箱代际已更新，重新连接后同步");
+            }
+        }
+        rules_saw_except_pending(app, &acct.id, &first, &cursor.pending_rules);
+        if let Some(state) = app.try_state::<crate::AppState>() {
+            if let Err(error) = with_cache_account(&state, acct, |current| {
+                state.cache_arrivals.enqueue(current, &missed_to_notify)
+            }) {
+                eprintln!("保存重连新邮件缓存队列失败：{error:#}");
+            }
+        }
+        cursor.remember_inbox(&missed_to_notify);
+        notify(app, acct, INBOX, "", &missed_to_notify);
+        *cursor = Cursor {
+            uid_validity: validity,
+            last_uid: newest.max(mb.uid_next.unwrap_or(1).saturating_sub(1)),
+            min_uid: uids
+                .first()
+                .copied()
+                .into_iter()
+                .chain(retry_min)
+                .chain(cursor.rule_flags_floor)
+                .min()
+                .unwrap_or(1),
+            idle_fallbacks: 0,
+            pop3_initialized: false,
+            pop3_uidls: HashSet::new(),
+            folders: std::mem::take(&mut cursor.folders),
+            folder_changes: std::mem::take(&mut cursor.folder_changes),
+            pending_rules: std::mem::take(&mut cursor.pending_rules),
+            rule_flags_floor: cursor.rule_flags_floor,
+            recent_inbox: std::mem::take(&mut cursor.recent_inbox),
+            last_extra_check: None,
+        };
         emit(
             app,
-            Event::Unread {
+            Event::Inbox {
                 account_id: &acct.id,
-                count: imap::unseen_count(&mut s).await?,
+                messages: first,
+                flags_revision,
             },
         );
+        if cursor.rule_flags_floor.is_some() {
+            // A deferred source can be older than the newest page. Confirm its
+            // removal now, including when recovery happened during reconnect.
+            refresh_inbox_flags(app, acct, &mut s, cursor).await?;
+        } else {
+            let unread_revision = app
+                .try_state::<crate::AppState>()
+                .and_then(|state| state.flags_revision(acct, INBOX));
+            let count = imap::inbox_unseen_count(&mut s).await?;
+            let still_current = app
+                .try_state::<crate::AppState>()
+                .is_none_or(|state| state.flags_revision(acct, INBOX) == unread_revision);
+            if still_current {
+                emit(
+                    app,
+                    Event::Unread {
+                        account_id: &acct.id,
+                        count,
+                        flags_revision: unread_revision,
+                    },
+                );
+            }
+        }
     }
     emit(
         app,
@@ -795,20 +839,27 @@ async fn run(
             account_id: &acct.id,
             state: "online",
             detail: if use_idle {
-                "实时推送（约 30 秒兜底检查）".into()
+                format!(
+                    "实时推送（约 {} 分钟兜底检查）",
+                    IDLE_FALLBACK.as_secs() / 60
+                )
             } else {
                 format!("每 {} 秒检查一次", POLL.as_secs())
             },
         },
     );
     check_extra_folders(app, acct, &mut s, cursor).await?;
+    cursor.last_extra_check = Some(Instant::now());
 
     loop {
         if use_idle {
             let mut idle = s.idle();
-            timeout(OP_TIMEOUT, idle.init())
-                .await
-                .context("进入 IDLE 超时")??;
+            tokio::select! {
+                _ = wake_rx.recv() => return Ok(()),
+                res = timeout(OP_TIMEOUT, idle.init()) => {
+                    res.context("进入 IDLE 超时")??;
+                }
+            }
             let (wait, _stop) = idle.wait();
             let mut event = false;
             let mut manual = None;
@@ -822,20 +873,38 @@ async fn run(
             if woke {
                 return Ok(());
             }
-            s = timeout(OP_TIMEOUT, idle.done())
-                .await
-                .context("退出 IDLE 超时，连接可能已失效")??;
+            s = tokio::select! {
+                _ = wake_rx.recv() => return Ok(()),
+                res = timeout(OP_TIMEOUT, idle.done()) => {
+                    res.context("退出 IDLE 超时，连接可能已失效")??
+                }
+            };
+            let is_manual = manual.is_some();
             // 有服务器事件或手动收取时做完整同步；纯兜底只查新邮件，定期再补一次完整同步。
-            let full = manual.is_some() || event || {
+            let full = is_manual || event || {
                 cursor.idle_fallbacks = cursor.idle_fallbacks.wrapping_add(1);
                 cursor.idle_fallbacks % IDLE_FULL_SYNC_EVERY == 0
             };
-            let result = refresh(app, acct, &mut s, cursor, full).await;
+            let result = tokio::select! {
+                _ = wake_rx.recv() => return Ok(()),
+                res = refresh(app, acct, &mut s, cursor, full) => res,
+            };
             if let Some(reply) = manual {
                 answer_checks(reply, checks, &result);
             }
             result?;
-            check_extra_folders(app, acct, &mut s, cursor).await?;
+            let need_extra = is_manual
+                || !cursor.folder_changes.targets.is_empty()
+                || cursor
+                    .last_extra_check
+                    .is_none_or(|t| t.elapsed() >= EXTRA_FOLDER_INTERVAL);
+            if need_extra {
+                tokio::select! {
+                    _ = wake_rx.recv() => return Ok(()),
+                    res = check_extra_folders(app, acct, &mut s, cursor) => res?,
+                }
+                cursor.last_extra_check = Some(Instant::now());
+            }
         } else {
             let mut manual = None;
             tokio::select! {
@@ -843,16 +912,33 @@ async fn run(
                 _ = wake_rx.recv() => return Ok(()),
                 Some(reply) = checks.recv() => manual = Some(reply),
             }
-            let result = match timeout(OP_TIMEOUT, s.noop()).await.context("NOOP 超时") {
-                Ok(Ok(_)) => refresh(app, acct, &mut s, cursor, true).await,
-                Ok(Err(e)) => Err(e.into()),
-                Err(e) => Err(e),
+            let is_manual = manual.is_some();
+            let result = tokio::select! {
+                _ = wake_rx.recv() => return Ok(()),
+                res = async {
+                    match timeout(OP_TIMEOUT, s.noop()).await.context("NOOP 超时") {
+                        Ok(Ok(_)) => refresh(app, acct, &mut s, cursor, true).await,
+                        Ok(Err(e)) => Err(e.into()),
+                        Err(e) => Err(e),
+                    }
+                } => res,
             };
             if let Some(reply) = manual {
                 answer_checks(reply, checks, &result);
             }
             result?;
-            check_extra_folders(app, acct, &mut s, cursor).await?;
+            let need_extra = is_manual
+                || !cursor.folder_changes.targets.is_empty()
+                || cursor
+                    .last_extra_check
+                    .is_none_or(|t| t.elapsed() >= EXTRA_FOLDER_INTERVAL);
+            if need_extra {
+                tokio::select! {
+                    _ = wake_rx.recv() => return Ok(()),
+                    res = check_extra_folders(app, acct, &mut s, cursor) => res?,
+                }
+                cursor.last_extra_check = Some(Instant::now());
+            }
         }
     }
 }
@@ -875,13 +961,16 @@ async fn refresh(
     let summary_revision = app
         .try_state::<crate::AppState>()
         .and_then(|state| state.flags_revision(acct, INBOX));
-    let mut fresh: Vec<_> =
-        imap::fetch_summaries(s, &format!("{}:*", cursor.last_uid + 1), &acct.id, INBOX)
+    let new_uids = imap::new_uids_after(s, cursor.last_uid).await?;
+    let mut fresh: Vec<_> = if new_uids.is_empty() {
+        Vec::new()
+    } else {
+        imap::fetch_summaries(s, &imap::uid_set(&new_uids), &acct.id, INBOX)
             .await?
             .into_iter()
-            // "N:*" 在没有新邮件时会返回最后一封，所以要按 UID 过滤
             .filter(|m| m.uid > cursor.last_uid)
-            .collect();
+            .collect()
+    };
     for m in &mut fresh {
         m.receive_epoch = acct.receive_epoch;
         m.uid_validity = cursor.uid_validity;
@@ -986,15 +1075,20 @@ async fn refresh_inbox_flags(
                 items,
             },
         );
-    }
-    emit(
-        app,
-        Event::Unread {
-            account_id: &acct.id,
-            count: imap::unseen_count(s).await?,
-        },
-    );
-    if current {
+        let count = imap::inbox_unseen_count(s).await?;
+        let still_current = app
+            .try_state::<crate::AppState>()
+            .is_none_or(|state| state.flags_revision(acct, INBOX) == flags_revision);
+        if still_current {
+            emit(
+                app,
+                Event::Unread {
+                    account_id: &acct.id,
+                    count,
+                    flags_revision,
+                },
+            );
+        }
         cursor.rule_flags_floor = None;
     }
     Ok(())
@@ -1429,7 +1523,7 @@ fn notify(app: &AppHandle, acct: &Account, folder: &str, label: &str, msgs: &[Su
 }
 
 /// 墙上时钟突然跳了很多，说明电脑刚从睡眠中醒来，旧连接大概率已失效。
-pub fn spawn_wake_detector(tx: broadcast::Sender<()>) {
+pub fn spawn_wake_detector(tx: broadcast::Sender<()>, on_wake: impl Fn() + Send + 'static) {
     tauri::async_runtime::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1441,6 +1535,7 @@ pub fn spawn_wake_detector(tx: broadcast::Sender<()>) {
                 .duration_since(prev)
                 .map_or(true, |d| d > Duration::from_secs(20))
             {
+                on_wake();
                 let _ = tx.send(());
             }
             prev = now;

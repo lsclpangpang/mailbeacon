@@ -57,8 +57,30 @@ impl Progress {
     }
 }
 
-/// 文件夹里所有邮件的（UID，大小，收件时间），按 UID 从新到旧
-async fn sizes<T: lanes::Stream>(session: &mut Session<T>) -> Result<Vec<(u32, u32, i64)>> {
+#[derive(Clone, Copy, Debug)]
+struct WarmCandidate {
+    uid: u32,
+    size: u32,
+    date: i64,
+    seen: bool,
+    flagged: bool,
+}
+
+impl WarmCandidate {
+    /// 预热优先级：0 星标邮件 -> 1 未读邮件 -> 2 已读邮件；同档内按 UID 从新到旧。
+    fn priority_tier(self) -> u8 {
+        if self.flagged {
+            0
+        } else if !self.seen {
+            1
+        } else {
+            2
+        }
+    }
+}
+
+/// 文件夹里所有邮件的（UID，大小，收件时间，已读/星标），按 星标 -> 未读 -> 已读 且从新到旧排序。
+async fn sizes<T: lanes::Stream>(session: &mut Session<T>) -> Result<Vec<WarmCandidate>> {
     let uids = imap::all_uids(session).await?;
     let mut out = Vec::with_capacity(uids.len());
     for chunk in uids.chunks(SIZE_CHUNK) {
@@ -67,24 +89,66 @@ async fn sizes<T: lanes::Stream>(session: &mut Session<T>) -> Result<Vec<(u32, u
             checked_command(
                 session,
                 &format!(
-                    "UID FETCH {} (UID RFC822.SIZE INTERNALDATE)",
+                    "UID FETCH {} (UID FLAGS RFC822.SIZE INTERNALDATE)",
                     imap::uid_set(chunk)
                 ),
             ),
         )
         .await
         .context("查询邮件大小超时")??;
-        out.extend(responses.into_iter().filter_map(|r| match r {
-            ArchiveData::Message {
+        let mut by_uid: std::collections::HashMap<u32, (Option<u32>, i64, Option<(bool, bool)>)> =
+            std::collections::HashMap::with_capacity(chunk.len());
+        for r in responses {
+            if let ArchiveData::Message {
                 uid: Some(uid),
-                size: Some(size),
+                size,
                 date,
+                flags,
                 ..
-            } => Some((uid, size, date)),
-            _ => None,
-        }));
+            } = r
+            {
+                let entry = by_uid.entry(uid).or_insert((None, 0, None));
+                if let Some(size) = size {
+                    entry.0 = Some(size);
+                }
+                if entry.1 == 0 && date != 0 {
+                    entry.1 = date;
+                }
+                if let Some(flags) = flags {
+                    entry.2 = Some(flags);
+                }
+            }
+        }
+        let missing_flags: Vec<u32> = by_uid
+            .iter()
+            .filter_map(|(&uid, &(size, _, flags))| {
+                (size.is_some() && flags.is_none()).then_some(uid)
+            })
+            .collect();
+        if !missing_flags.is_empty()
+            && let Ok(fetched_flags) =
+                imap::fetch_flags(session, &imap::uid_set(&missing_flags)).await
+        {
+            for fs in fetched_flags {
+                if let Some(entry) = by_uid.get_mut(&fs.uid) {
+                    entry.2 = Some((fs.seen, fs.flagged));
+                }
+            }
+        }
+        for (uid, (size, date, flags)) in by_uid {
+            if let Some(size) = size {
+                let (seen, flagged) = flags.unwrap_or((false, false));
+                out.push(WarmCandidate {
+                    uid,
+                    size,
+                    date,
+                    seen,
+                    flagged,
+                });
+            }
+        }
     }
-    out.sort_unstable_by_key(|&(uid, _, _)| std::cmp::Reverse(uid));
+    out.sort_unstable_by_key(|c| (c.priority_tier(), std::cmp::Reverse(c.uid)));
     Ok(out)
 }
 
@@ -137,13 +201,19 @@ where
         archives,
     } = plan;
     let validity = crate::select_validity(session, folder).await?;
-    let wanted: Vec<(u32, u32, i64)> = sizes(session)
-        .await?
+    let all_candidates = sizes(session).await?;
+    let flags_by_uid: Arc<std::collections::HashMap<u32, (bool, bool)>> = Arc::new(
+        all_candidates
+            .iter()
+            .map(|c| (c.uid, (c.seen, c.flagged)))
+            .collect(),
+    );
+    let wanted: Vec<WarmCandidate> = all_candidates
         .into_iter()
-        .filter(|(uid, size, date)| {
-            *size <= max_mail
-                && !trouble.skip.contains(uid)
-                && store.background_allowed(account, *date)
+        .filter(|c| {
+            c.size <= max_mail
+                && !trouble.skip.contains(&c.uid)
+                && store.background_allowed(account, c.date)
         })
         .collect();
     // 读目录、第一次统计占用都是磁盘操作，不占异步线程
@@ -160,7 +230,7 @@ where
         Some(a) => {
             let candidates: std::collections::BTreeSet<u32> = wanted
                 .iter()
-                .map(|(uid, _, _)| *uid)
+                .map(|c| c.uid)
                 .filter(|uid| !cached.contains(uid))
                 .collect();
             let (acct, dir) = (account.to_string(), folder.to_string());
@@ -174,10 +244,10 @@ where
         }
         None => Default::default(),
     };
-    let pending: Vec<(u32, u32, i64)> = wanted
+    let pending: Vec<WarmCandidate> = wanted
         .iter()
         .copied()
-        .filter(|(uid, _, _)| !cached.contains(uid) && !archived.contains(uid))
+        .filter(|c| !cached.contains(&c.uid) && !archived.contains(&c.uid))
         .collect();
     let mut progress = Progress {
         state: "running".into(),
@@ -185,7 +255,7 @@ where
         total: wanted.len() as u32,
         archived: wanted
             .iter()
-            .filter(|(uid, _, _)| !cached.contains(uid) && archived.contains(uid))
+            .filter(|c| !cached.contains(&c.uid) && archived.contains(&c.uid))
             .count() as u32,
         ..Default::default()
     }
@@ -193,6 +263,7 @@ where
     report(&progress);
     // 给打开的邮件留出余地：预热只填到总量的九成
     let reserve = limit - limit / 100 * FILL_PERCENT;
+    let folder_hash = crate::body_store::folder_hash(folder);
     let mut rest = &pending[..];
     while !rest.is_empty() {
         // 这一批：不超过 20 封、1 MB（第一封再大也单独成一批），也不超过剩下的空间
@@ -201,8 +272,8 @@ where
         let mut bytes = 0u64;
         while take < rest.len() && take < BATCH_MAILS {
             // 每封落盘还多 8 字节日期
-            let next = u64::from(rest[take].1) + 8;
-            let alone = trouble.slow.contains(&rest[take].0);
+            let next = u64::from(rest[take].size) + 8;
+            let alone = trouble.slow.contains(&rest[take].uid);
             if bytes + next > room || (take > 0 && (bytes + next > BATCH_BYTES || alone)) {
                 break;
             }
@@ -213,12 +284,37 @@ where
             }
         }
         if take == 0 {
-            // 满了：删掉比这封更老的缓存腾地方（越新的邮件越值得留）；腾不出来就到此为止
-            let (_, size, date) = rest[0];
+            // 满了：按分层权重删掉比这封更老且优先级不高于它的缓存腾地方；腾不出来就到此为止
+            let head = rest[0];
+            let max_evict_tier = if head.flagged {
+                3
+            } else if !head.seen {
+                2
+            } else {
+                1
+            };
             let made = {
-                let (store, account) = (store.clone(), account.to_string());
+                let (store, account, flags_map, fh) = (
+                    store.clone(),
+                    account.to_string(),
+                    flags_by_uid.clone(),
+                    folder_hash.clone(),
+                );
                 tokio::task::spawn_blocking(move || {
-                    store.make_room(&account, u64::from(size) + 8, reserve, date)
+                    store.make_room_weighted(
+                        &account,
+                        u64::from(head.size) + 8,
+                        reserve,
+                        head.date,
+                        max_evict_tier,
+                        move |entry_fh, entry_v, entry_u| {
+                            if entry_fh == fh && entry_v == validity {
+                                flags_map.get(&entry_u).copied().unwrap_or((true, false))
+                            } else {
+                                (true, false)
+                            }
+                        },
+                    )
                 })
                 .await?
             };
@@ -231,15 +327,12 @@ where
         let (batch, after) = rest.split_at(take);
         idle().await;
         let ticket = store.begin_write(account, crate::body_store::CacheOrigin::Background);
-        if !batch
-            .iter()
-            .any(|(_, _, date)| store.ticket_valid(&ticket, *date))
-        {
+        if !batch.iter().any(|c| store.ticket_valid(&ticket, c.date)) {
             progress.done += batch.len() as u32;
             rest = after;
             continue;
         }
-        let uids: Vec<u32> = batch.iter().map(|(uid, _, _)| *uid).collect();
+        let uids: Vec<u32> = batch.iter().map(|c| c.uid).collect();
         let fetched = timeout(
             batch_timeout(bytes),
             checked_command(
@@ -581,5 +674,37 @@ mod tests {
         let (done, _, _) = warm_with(&srv, &store, (1 << 30, 1000), Some(archives)).await;
         assert_eq!((done.done, done.total, done.archived), (3, 3, 1));
         assert!(store.contains("a", "INBOX", 7, 2) && store.contains("a", "INBOX", 7, 3));
+    }
+
+    #[tokio::test]
+    async fn warm_prioritizes_starred_and_unread_ahead_of_newer_read_mail() {
+        let (_d, store) = store();
+        let srv = test_imap::state("IMAP4rev1", &[("INBOX", 7)]);
+        {
+            let mut g = srv.lock().unwrap();
+            // UID 1: starred (oldest UID, must warm FIRST!)
+            g.add("INBOX", &mail(1, 10_000), &["\\Seen", "\\Flagged"]);
+            // UID 2: unread (older than UID 3..5, must warm SECOND!)
+            g.add("INBOX", &mail(2, 10_000), &[]);
+            // UID 3, 4, 5: read (newer UIDs, warmed only if space remains)
+            g.add("INBOX", &mail(3, 10_000), &["\\Seen"]);
+            g.add("INBOX", &mail(4, 10_000), &["\\Seen"]);
+            g.add("INBOX", &mail(5, 10_000), &["\\Seen"]);
+        }
+        // Capacity fits only 2 mails (+10% reserve)
+        let one = 10_000 + 20 + 8;
+        let limit = one * 2 + one * 2 / 10 + 1000;
+        store.set_limit("a", limit);
+        let (done, _, _) = warm(&srv, &store, (limit, 20_000)).await;
+        assert_eq!(done.state, "full");
+        assert!(
+            store.contains("a", "INBOX", 7, 1),
+            "starred mail must warm first"
+        );
+        assert!(
+            store.contains("a", "INBOX", 7, 2),
+            "unread mail must warm ahead of read mails"
+        );
+        assert!(!store.contains("a", "INBOX", 7, 5));
     }
 }

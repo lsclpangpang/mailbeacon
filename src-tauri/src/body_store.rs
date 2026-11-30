@@ -28,6 +28,8 @@ pub use crate::cache_cleanup::{
 pub const DEFAULT_LIMIT: u64 = 2048 * 1024 * 1024;
 /// 单封超过这个大小不落盘
 pub const MAX_FILE: usize = 32 * 1024 * 1024;
+/// 读命中刷新访问时间（mtime）的最小节流窗口，避免短时间重复点击产生额外写系统调用
+const ACCESS_TOUCH_INTERVAL: Duration = Duration::from_secs(60);
 
 pub struct BodyStore {
     dir: PathBuf,
@@ -42,6 +44,7 @@ pub struct BodyStore {
     /// Serializes retention changes with every ticketed publication, including
     /// derivatives written by a caller inside commit_with_ticket.
     cleanup: Mutex<HashMap<String, CleanupState>>,
+    singleflight: crate::body_download::BodySingleflight,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -103,7 +106,20 @@ impl BodyStore {
             removed: Mutex::default(),
             resumes: crate::download_resume::Store::default(),
             cleanup: Mutex::default(),
+            singleflight: crate::body_download::BodySingleflight::default(),
         }
+    }
+
+    pub fn singleflight(&self) -> &crate::body_download::BodySingleflight {
+        &self.singleflight
+    }
+
+    fn app_root(&self) -> Option<&Path> {
+        self.dir
+            .file_name()
+            .is_some_and(|name| name == "bodies")
+            .then(|| self.dir.parent())
+            .flatten()
     }
 
     fn account_dir(&self, account: &str) -> PathBuf {
@@ -302,11 +318,29 @@ impl BodyStore {
         ))
     }
 
+    #[cfg(test)]
     pub fn cleanup_with(
         &self,
         account: &str,
         cutoff: Option<i64>,
         now_ms: i64,
+        extra: impl FnOnce(&[CacheEntry]) -> anyhow::Result<CleanupReport>,
+    ) -> anyhow::Result<CleanupReport> {
+        self.cleanup_with_filter(
+            account,
+            cutoff,
+            now_ms,
+            |entry| entry.matches(cutoff),
+            extra,
+        )
+    }
+
+    pub fn cleanup_with_filter(
+        &self,
+        account: &str,
+        cutoff: Option<i64>,
+        now_ms: i64,
+        should_remove: impl Fn(&CacheEntry) -> bool,
         extra: impl FnOnce(&[CacheEntry]) -> anyhow::Result<CleanupReport>,
     ) -> anyhow::Result<CleanupReport> {
         anyhow::ensure!(
@@ -326,16 +360,16 @@ impl BodyStore {
             cutoff.unwrap_or(now_ms),
         )?;
         let entries = self.cache_entries(account)?;
-        let mut report = CleanupReport::preview(&entries, cutoff);
+        let mut report = CleanupReport::preview_filtered(&entries, &should_remove);
         // Derivative cleanup can still read original receive dates here.
         report.merge(&extra(&entries)?);
         for entry in entries
             .iter()
-            .filter(|entry| entry.kind == CacheKind::Raw && entry.matches(cutoff))
+            .filter(|entry| entry.kind == CacheKind::Raw && should_remove(entry))
         {
             report.merge(&cache_cleanup::remove_entry(entry));
         }
-        report.merge(&self.resumes.cleanup_selected(&entries, cutoff));
+        report.merge(&self.resumes.cleanup_filtered(&entries, &should_remove));
         // Recompute on the next usage request, including partial deletion failures.
         self.stats.lock().unwrap().remove(account);
         Ok(report)
@@ -438,6 +472,7 @@ impl BodyStore {
     }
 
     /// 设置账号的总量上限；现在就超了的话立刻删掉最久没用的。
+    #[cfg(test)]
     pub fn set_limit(&self, account: &str, limit: u64) {
         self.preset_limit(account, limit);
         let mut stats = self.stats.lock().unwrap();
@@ -495,7 +530,82 @@ impl BodyStore {
             .collect()
     }
 
-    /// 取出原文和日期；读到了就把它标成最近用过。
+    fn touch_path_throttled(path: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() || crate::private_fs::is_link(&meta) {
+            return false;
+        }
+        let now = SystemTime::now();
+        let should_touch = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_none_or(|elapsed| elapsed >= ACCESS_TOUCH_INTERVAL);
+        if should_touch && let Ok(file) = fs::File::options().append(true).open(path) {
+            let _ = file.set_modified(now);
+        }
+        true
+    }
+
+    /// 内存热缓存命中时轻量刷新磁盘缓存文件的最近访问时间（60s 节流，避免写放大）。
+    pub fn touch_access(&self, account: &str, folder: &str, validity: u32, uid: u32) -> bool {
+        Self::touch_path_throttled(&self.path(account, folder, validity, uid))
+    }
+
+    /// 只读前 `max_bytes` 字节原文前缀（不加载多 MB 附件，也不修改 mtime）。
+    pub fn read_prefix(
+        &self,
+        account: &str,
+        folder: &str,
+        uid_validity: u32,
+        uid: u32,
+        max_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        let path = self.path(account, folder, uid_validity, uid);
+        let len = cache_cleanup::regular_len(&path)?;
+        if len < 8 {
+            return None;
+        }
+        let capped = max_bytes.min(MAX_FILE);
+        let to_read =
+            (8usize.saturating_add(capped)).min(usize::try_from(len).unwrap_or(usize::MAX));
+        let mut buf = Vec::with_capacity(to_read);
+        fs::File::open(&path)
+            .ok()?
+            .take(to_read as u64)
+            .read_to_end(&mut buf)
+            .ok()?;
+        if buf.len() < 8 {
+            return None;
+        }
+        Some(buf.split_off(8))
+    }
+
+    /// 后台模块（自动下载/全量备份）读取已缓存的完整原文与日期，不刷新用户访问时间。
+    pub fn peek(
+        &self,
+        account: &str,
+        folder: &str,
+        validity: u32,
+        uid: u32,
+    ) -> Option<(Vec<u8>, i64)> {
+        let path = self.path(account, folder, validity, uid);
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() || crate::private_fs::is_link(&meta) || meta.len() < 8 {
+            return None;
+        }
+        let mut data = fs::read(&path).ok()?;
+        if data.len() < 8 {
+            return None;
+        }
+        let raw = data.split_off(8);
+        let date = i64::from_le_bytes(data.try_into().ok()?);
+        Some((raw, date))
+    }
+
+    /// 取出原文和日期；读到了就把它标成最近用过（带 60s 节流）。
     pub fn get(
         &self,
         account: &str,
@@ -511,18 +621,18 @@ impl BodyStore {
         }
         let raw = data.split_off(8);
         let date = i64::from_le_bytes(data.try_into().ok()?);
-        if let Ok(f) = fs::File::options().append(true).open(&path) {
-            let _ = f.set_modified(SystemTime::now());
-        }
+        Self::touch_path_throttled(&path);
         Some((raw, date))
     }
 
     /// 存一封原文（太大的不存）；超出总量就删掉最久没用的。
+    #[cfg(test)]
     pub fn put(&self, account: &str, folder: &str, validity: u32, uid: u32, raw: &[u8], date: i64) {
         self.put_inner(account, folder, validity, uid, raw, date, false);
     }
 
     /// A completed download can discard its checkpoint only after cache storage succeeds.
+    #[cfg(test)]
     pub(crate) fn put_download(
         &self,
         account: &str,
@@ -548,6 +658,7 @@ impl BodyStore {
 
     /// 后台预先缓存的邮件：「最近使用」时间记成邮件的收件时间，
     /// 这样总量满了先删的是最老的邮件，而不是刚预先存下的新邮件。
+    #[cfg(test)]
     pub fn put_aged(
         &self,
         account: &str,
@@ -560,6 +671,7 @@ impl BodyStore {
         self.put_inner(account, folder, validity, uid, raw, date, true);
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn put_inner(
         &self,
@@ -654,26 +766,104 @@ impl BodyStore {
 
     /// 从最久没用的删起，直到降到 `target`；`older_than` 限定只删比它旧的。返回剩下的占用。
     fn prune(&self, account: &str, older_than: Option<SystemTime>, target: u64) -> Usage {
-        let mut all = files(&self.account_dir(account));
-        all.sort_by_key(|(_, _, modified)| *modified);
+        self.prune_locked(account, older_than, target, |_, _, _| 0u8)
+    }
+
+    /// 按分层优先级（非收件箱已读 -> 收件箱已读 -> 未读 -> 星标）结合访问时间真 LRU 淘汰，
+    /// 并同步清理被淘汰邮件对应的 `attachment-cache` 派生文件。
+    pub fn prune_weighted<F>(
+        &self,
+        account: &str,
+        older_than: Option<SystemTime>,
+        target: u64,
+        classify: F,
+    ) -> (usize, u64)
+    where
+        F: Fn(&str, u32, u32) -> (bool, bool),
+    {
+        let inbox = folder_hash("INBOX");
+        let mut stats = self.stats.lock().unwrap();
+        let left = self.prune_locked(
+            account,
+            older_than,
+            target,
+            |folder_hash, uid_validity, uid| {
+                let (seen, flagged) = classify(folder_hash, uid_validity, uid);
+                if flagged {
+                    3
+                } else if !seen {
+                    2
+                } else if folder_hash == inbox {
+                    1
+                } else {
+                    0
+                }
+            },
+        );
+        stats.insert(account.to_string(), left);
+        (left.count, left.bytes)
+    }
+
+    fn prune_locked<F>(
+        &self,
+        account: &str,
+        older_than: Option<SystemTime>,
+        target: u64,
+        tier_of: F,
+    ) -> Usage
+    where
+        F: Fn(&str, u32, u32) -> u8,
+    {
+        let raw_files = files(&self.account_dir(account));
         let mut left = Usage {
-            bytes: all.iter().map(|(_, len, _)| len).sum(),
-            count: all.len(),
+            bytes: raw_files.iter().map(|(_, len, _)| len).sum(),
+            count: raw_files.len(),
         };
-        for (path, len, modified) in all {
-            if left.bytes <= target || older_than.is_some_and(|t| modified >= t) {
+        if left.bytes <= target {
+            return left;
+        }
+        let mut candidates: Vec<(u8, SystemTime, PathBuf, u64, Option<(String, u32, u32)>)> =
+            raw_files
+                .into_iter()
+                .map(|(path, len, modified)| {
+                    let id = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(|n| cache_cleanup::file_identity(n, ".eml"));
+                    let tier = id
+                        .as_ref()
+                        .map_or(0, |(fh, v, u)| tier_of(fh.as_str(), *v, *u));
+                    (tier, modified, path, len, id)
+                })
+                .collect();
+        candidates.sort_by_key(|(tier, modified, _, _, _)| (*tier, *modified));
+        let mut removed_ids = HashSet::new();
+        for (tier, modified, path, len, id) in candidates {
+            if left.bytes <= target || tier == 255 {
                 break;
             }
-            if fs::remove_file(&path).is_ok() {
-                left.bytes -= len;
-                left.count -= 1;
+            if older_than.is_some_and(|t| modified >= t) {
+                continue;
             }
+            if fs::remove_file(&path).is_ok() {
+                left.bytes = left.bytes.saturating_sub(len);
+                left.count = left.count.saturating_sub(1);
+                if let Some(id) = id {
+                    removed_ids.insert(id);
+                }
+            }
+        }
+        if !removed_ids.is_empty()
+            && let Some(root) = self.app_root()
+        {
+            crate::cache_attachments::remove_for_identities(root, account, &removed_ids);
         }
         left
     }
 
     /// 后台预先缓存时腾地方：删掉比这封邮件（收件时间 `date`）更老的缓存，
     /// 直到放得下 `needed` 字节（再留 `reserve` 给打开的邮件）。返回是否放得下。
+    #[cfg(test)]
     pub fn make_room(&self, account: &str, needed: u64, reserve: u64, date: i64) -> bool {
         let limit = self.limit(account);
         let mut stats = self.stats.lock().unwrap();
@@ -687,6 +877,49 @@ impl BodyStore {
             return false;
         };
         let left = self.prune(account, Some(before), target);
+        stats.insert(account.to_string(), left);
+        left.bytes <= target
+    }
+
+    /// 后台预热按星标/未读权重腾空间：优先淘汰低优先级旧已读缓存，绝不为普通邮件挤走星标邮件。
+    pub fn make_room_weighted<F>(
+        &self,
+        account: &str,
+        needed: u64,
+        reserve: u64,
+        date: i64,
+        max_evict_tier: u8,
+        classify: F,
+    ) -> bool
+    where
+        F: Fn(&str, u32, u32) -> (bool, bool),
+    {
+        let limit = self.limit(account);
+        let mut stats = self.stats.lock().unwrap();
+        let used = self.usage_locked(&mut stats, account).bytes;
+        let target = limit.saturating_sub(needed + reserve);
+        if used <= target {
+            return true;
+        }
+        let Some(before) = time_of(date) else {
+            return false;
+        };
+        let inbox = folder_hash("INBOX");
+        let far_future = SystemTime::now() + Duration::from_secs(365 * 86_400);
+        let left = self.prune_locked(account, Some(before), target, |fh, v, u| {
+            let (seen, flagged) = classify(fh, v, u);
+            let tier = if flagged {
+                3
+            } else if !seen {
+                2
+            } else if fh == inbox {
+                1
+            } else {
+                0
+            };
+            if tier > max_evict_tier { 255 } else { tier }
+        });
+        let _ = far_future;
         stats.insert(account.to_string(), left);
         left.bytes <= target
     }
@@ -736,24 +969,35 @@ impl BodyStore {
         let Ok(entries) = fs::read_dir(self.account_dir(account)) else {
             return;
         };
+        let target_folder_hash = folder_hash(folder);
+        let mut removed_ids = HashSet::new();
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
                 continue;
             };
-            let uid = rest
-                .strip_suffix(".eml")
-                .and_then(|r| r.rsplit('-').next())
-                .and_then(|u| u.parse::<u32>().ok());
+            let parsed = rest.strip_suffix(".eml").and_then(|r| {
+                let (v, u) = r.rsplit_once('-')?;
+                Some((v.parse::<u32>().ok()?, u.parse::<u32>().ok()?))
+            });
+            let uid = parsed.map(|(_, u)| u);
             if uids.is_none_or(|list| uid.is_some_and(|u| list.contains(&u))) {
                 let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                if fs::remove_file(entry.path()).is_ok()
-                    && let Some(u) = self.stats.lock().unwrap().get_mut(account)
-                {
-                    u.bytes = u.bytes.saturating_sub(len);
-                    u.count = u.count.saturating_sub(1);
+                if fs::remove_file(entry.path()).is_ok() {
+                    if let Some((validity, uid)) = parsed {
+                        removed_ids.insert((target_folder_hash.clone(), validity, uid));
+                    }
+                    if let Some(u) = self.stats.lock().unwrap().get_mut(account) {
+                        u.bytes = u.bytes.saturating_sub(len);
+                        u.count = u.count.saturating_sub(1);
+                    }
                 }
             }
+        }
+        if !removed_ids.is_empty()
+            && let Some(root) = self.app_root()
+        {
+            crate::cache_attachments::remove_for_identities(root, account, &removed_ids);
         }
     }
 
@@ -778,6 +1022,7 @@ impl BodyStore {
         let removed = self.removed.lock().unwrap();
         removed.contains(account) || removed.contains(crate::mail_ref::storage_account(account))
     }
+    #[cfg(test)]
     pub fn remove_account(&self, account: &str) {
         let mut stats = self.stats.lock().unwrap();
         self.removed.lock().unwrap().insert(account.to_string());
@@ -1143,5 +1388,132 @@ mod tests {
             assert!(!s.account_dir(&key).exists());
         }
         assert_eq!(s.get("ab", "INBOX", 7, 1).unwrap().0, b"other");
+    }
+
+    #[test]
+    fn read_prefix_returns_bounded_slice_without_updating_mtime_and_touch_throttles() {
+        let (_d, s) = store(DEFAULT_LIMIT);
+        let payload = b"Subject: Prefix\r\n\r\n0123456789abcdef";
+        s.put("a", "INBOX", 7, 1, payload, 123);
+        age(&s, "INBOX", 1, 120);
+        let before = fs::metadata(s.path("a", "INBOX", 7, 1))
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        let prefix = s.read_prefix("a", "INBOX", 7, 1, 15).unwrap();
+        assert_eq!(prefix, b"Subject: Prefix");
+        let after_prefix = fs::metadata(s.path("a", "INBOX", 7, 1))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(before, after_prefix, "read_prefix must not mutate mtime");
+
+        assert!(s.touch_access("a", "INBOX", 7, 1));
+        let touched = fs::metadata(s.path("a", "INBOX", 7, 1))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(touched > before, "stale mtime (>60s) must be refreshed");
+
+        // Immediate second touch within 60s throttle window does not advance mtime
+        let recent = SystemTime::now() - Duration::from_secs(10);
+        fs::File::options()
+            .append(true)
+            .open(s.path("a", "INBOX", 7, 1))
+            .unwrap()
+            .set_modified(recent)
+            .unwrap();
+        let pinned = fs::metadata(s.path("a", "INBOX", 7, 1))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(s.touch_access("a", "INBOX", 7, 1));
+        let throttled = fs::metadata(s.path("a", "INBOX", 7, 1))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(pinned, throttled, "touch within 60s must be throttled");
+    }
+
+    #[test]
+    fn prune_weighted_protects_starred_and_unread_and_cleans_derived_attachments() {
+        let (root, s) = store(10_000);
+        let acct = crate::mail_ref::namespace("a", 1);
+        // 1: Archive seen (tier 0), 2: INBOX seen (tier 1), 3: INBOX unread (tier 2), 4: INBOX starred (tier 3)
+        s.put(&acct, "Archive", 7, 1, &[1; 100], 10);
+        s.put(&acct, "INBOX", 7, 2, &[2; 100], 10);
+        s.put(&acct, "INBOX", 7, 3, &[3; 100], 10);
+        s.put(&acct, "INBOX", 7, 4, &[4; 100], 10);
+        // Make starred & unread OLDER in mtime than read mails to prove tier wins over raw age!
+        let set_age = |folder: &str, uid: u32, secs: u64| {
+            fs::File::options()
+                .append(true)
+                .open(s.path(&acct, folder, 7, uid))
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(secs))
+                .unwrap();
+        };
+        set_age("INBOX", 4, 400); // starred (oldest mtime!)
+        set_age("INBOX", 3, 300); // unread
+        set_age("INBOX", 2, 200); // INBOX read
+        set_age("Archive", 1, 100); // non-INBOX read (newest mtime!)
+
+        let att_evicted = crate::cache_attachments::save(
+            root.path(),
+            &crate::mail_ref::MessageRef {
+                account_id: "a".into(),
+                receive_epoch: 1,
+                folder: "Archive".into(),
+                uid_validity: 7,
+                uid: 1,
+            },
+            10,
+            0,
+            "old.pdf",
+            b"pdf",
+        )
+        .unwrap();
+        let att_starred = crate::cache_attachments::save(
+            root.path(),
+            &crate::mail_ref::MessageRef {
+                account_id: "a".into(),
+                receive_epoch: 1,
+                folder: "INBOX".into(),
+                uid_validity: 7,
+                uid: 4,
+            },
+            10,
+            0,
+            "star.pdf",
+            b"pdf",
+        )
+        .unwrap();
+
+        // Keep room for 2 mails (2 * 108 = 216 bytes): must evict Archive#1 (tier 0) and INBOX#2 (tier 1),
+        // preserving INBOX#3 (unread) and INBOX#4 (starred)!
+        let inbox_h = folder_hash("INBOX");
+        let (count, _) = s.prune_weighted(&acct, None, 220, |fh, _, uid| {
+            if fh == inbox_h && uid == 4 {
+                (true, true)
+            } else if fh == inbox_h && uid == 3 {
+                (false, false)
+            } else {
+                (true, false)
+            }
+        });
+        assert_eq!(count, 2);
+        assert!(!s.contains(&acct, "Archive", 7, 1));
+        assert!(!s.contains(&acct, "INBOX", 7, 2));
+        assert!(s.contains(&acct, "INBOX", 7, 3));
+        assert!(s.contains(&acct, "INBOX", 7, 4));
+        assert!(
+            !att_evicted.exists(),
+            "evicted mail's extracted attachment must be cleaned"
+        );
+        assert!(
+            att_starred.exists(),
+            "retained starred mail's attachment must remain"
+        );
     }
 }

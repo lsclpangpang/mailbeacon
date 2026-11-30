@@ -1,23 +1,45 @@
 // 在真实 Chrome 里端到端检查收信规则、通知设置和会话视图（用 ui/mock.js 的假数据，不连邮箱）。
 // 用法：npm run test:e2e   （需要本机安装 google-chrome）
 import { spawn } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, dirname, resolve } from "node:path";
+import { delimiter, join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+function chromePath() {
+  const candidates = [
+    process.env.CHROME_BIN,
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    ...String(process.env.PATH || "").split(delimiter).flatMap((dir) =>
+      ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"].map((name) => join(dir, name))),
+  ];
+  const found = candidates.find((p) => p && existsSync(p));
+  if (!found) throw new Error("Chrome was not found; set CHROME_BIN to its executable path.");
+  return found;
+}
 
 const here = dirname(fileURLToPath(import.meta.url));
 const UI = process.argv[2] || resolve(here, "../ui");
-const port = 9334;
-const chrome = spawn("google-chrome", [
-  "--headless=new", "--no-sandbox", "--disable-gpu", `--remote-debugging-port=${port}`,
+const port = Number(process.env.FEATURES_CDP_PORT || 9334);
+const chrome = spawn(chromePath(), [
+  "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--no-default-browser-check", `--remote-debugging-port=${port}`,
   `--user-data-dir=${mkdtempSync(join(tmpdir(), "mb-chrome-"))}`, "--window-size=1280,900", "about:blank",
 ], { stdio: "ignore" });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let target;
-for (let i = 0; i < 50 && !target; i++) {
-  await sleep(200);
-  try { target = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json(); } catch {}
+for (let i = 0; i < 80 && !target; i++) {
+  await sleep(150);
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT", signal: AbortSignal.timeout(800) });
+    if (res.ok) {
+      const body = await res.json();
+      if (body?.webSocketDebuggerUrl) target = body;
+    }
+  } catch {}
+}
+if (!target?.webSocketDebuggerUrl) {
+  chrome.kill();
+  throw new Error("Chrome debugging endpoint did not start.");
 }
 const ws = new WebSocket(target.webSocketDebuggerUrl);
 await new Promise((r) => (ws.onopen = r));
@@ -255,6 +277,7 @@ try {
   check("a scheduled mail without subject asks first and keeps the chosen time", noSubject.asked && noSubject.count === 1 && !noSubject.sent, JSON.stringify(noSubject));
 
   // 请求已读回执
+  await run(`await inv('save_prefs', { prefs: { ...(await inv('get_prefs')), undoSendSeconds: 0 } });`);
   await fresh();
   const asked = await run(`
     document.querySelector('[data-action="compose"]').click(); await sleep(300);
@@ -262,6 +285,7 @@ try {
     document.querySelector('#c-subject').value = '周报';
     document.querySelector('#c-receipt').click();
     document.querySelector('[data-action="send"]').click(); await sleep(900);
+    await inv('save_prefs', { prefs: { ...(await inv('get_prefs')), undoSendSeconds: 10 } });
     return window.__lastSent?.requestReceipt;
   `);
   check("asking for a read receipt is sent with the mail", asked === true, String(asked));

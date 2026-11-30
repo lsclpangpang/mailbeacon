@@ -5,8 +5,12 @@
 })(typeof window !== 'undefined' ? window : globalThis, function () {
   'use strict';
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[c]);
+  const TERMINAL_COPY_STATUSES = new Set(['saved', 'not_applicable', 'notApplicable', 'skipped']);
+  function isTerminalCopyStatus(copyStatus) {
+    return TERMINAL_COPY_STATUSES.has(copyStatus);
+  }
   function statusLabel(r) {
-    if (r.status === 'accepted') return r.copyStatus === 'saved' ? '已发送' : '已发送 · 副本待同步';
+    if (r.status === 'accepted') return isTerminalCopyStatus(r.copyStatus) ? '已发送' : '已发送 · 副本待同步';
     return { buffered:'等待发送 · 可撤销', paused:'已暂停 · 请确认发送', cancelled:'已撤销 · 可恢复草稿', prepared:'尚未提交', submitting:'正在发送', rejected:'未发送', unknown:'需要确认' }[r.status] || '状态未知';
   }
   function submissionId(state, draft, create) {
@@ -18,8 +22,8 @@
   function actions(r) {
     const result = ['view', 'export'];
     if (['buffered','paused'].includes(r.status)) result.push('cancel','sendNow');
-    if (r.status === 'cancelled') result.push('restore');
-    if (r.status === 'accepted' && r.copyStatus !== 'saved') result.push('copy');
+    if (['cancelled','rejected'].includes(r.status)) result.push('restore');
+    if (r.status === 'accepted' && !isTerminalCopyStatus(r.copyStatus)) result.push('copy');
     if (r.status === 'unknown') result.push('check');
     if (['prepared', 'rejected', 'unknown'].includes(r.status)) result.push('resend');
     return result;
@@ -65,7 +69,7 @@
     const { overlay } = options;
     const state = { ...options, rows:[], hasMore:false, busy:false, seq:0, confirmation:null };
     active = state;
-    overlay.innerHTML = `<div class="scrim" role="dialog" aria-modal="true" aria-labelledby="send-records-title"><section class="sheet send-records-sheet"><div class="sheet-head"><h3 id="send-records-title">发送记录</h3><button class="icon-btn" type="button" data-action="overlay-close" aria-label="关闭">×</button></div>
+    overlay.innerHTML = `<div class="scrim" role="dialog" aria-modal="true" aria-labelledby="send-records-title"><section class="sheet send-records-sheet"><div class="sheet-head"><h3 id="send-records-title">发送记录</h3><button class="icon-btn" type="button" data-action="overlay-close" aria-label="关闭"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
       <p class="send-records-note">“已发送”表示发信服务器已接受，不代表对方已读。记录和完整原文保存在本机。</p>
       <div class="send-records-tools"><button class="secondary" type="button" data-record-action="refresh">刷新记录</button><span class="send-records-notice" role="status"></span></div>
       <div class="compose-confirm send-records-confirm" role="alertdialog" aria-labelledby="send-record-confirm-title" hidden></div>
@@ -88,12 +92,17 @@
       const row = state.rows.find((r) => r.id === id);
       if (action === 'refresh' || action === 'more') return load(state, action === 'more');
       if (!row || !actions(row).includes(action)) return;
-      if (action === 'check') return options.onCheck?.(row.accountId);
       if (action === 'resend' && !confirmed) return showConfirmation(state, row, button);
       state.busy = true; button.disabled = true;
       error(state, '');
       try {
-        if (['cancel','sendNow','restore'].includes(action)) {
+        if (action === 'check') {
+          const outcome = await options.onCheck?.(row.accountId, row);
+          if (outcome && current(state)) {
+            await load(state);
+            notice(state, typeof outcome === 'string' ? outcome : '已在已发送中确认送达');
+          }
+        } else if (['cancel','sendNow','restore'].includes(action)) {
           if (!options.onBufferAction) throw new Error('请关闭后重新打开发送记录');
           await options.onBufferAction(action,row);
           if (current(state)) await load(state);
@@ -109,12 +118,12 @@
           notice(state, `原文已保存：${path}`);
         } else if (action === 'copy') {
           const result = await options.invoke('retry_send_copy', { sendId:id });
-          notice(state, statusLabel(result));
           await load(state);
+          notice(state, statusLabel(result));
         } else if (action === 'resend') {
           const result = await options.invoke('resend_record', { sendId:id, confirmed:true });
-          notice(state, statusLabel(result));
           await load(state);
+          notice(state, statusLabel(result));
         }
       } catch (e) { error(state, String(e)); }
       finally { state.busy = false; if (button.isConnected) button.disabled = false; }

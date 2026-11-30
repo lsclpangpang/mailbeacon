@@ -269,6 +269,31 @@ impl ArchiveSource {
         None
     }
 
+    /// 只读前 `max_bytes` 字节原文前缀（不加载多 MB 附件，不碰文件修改时间），供摘要预览和搜索前缀使用。
+    pub fn read_prefix(
+        &self,
+        account_id: &str,
+        folder: &str,
+        validity: u32,
+        uid: u32,
+        max_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        for dir in self.folder_dirs(account_id, folder) {
+            match read_prefix_one(
+                &dir,
+                crate::mail_ref::storage_account(account_id),
+                validity,
+                uid,
+                max_bytes,
+            ) {
+                Ok(Some(found)) => return Some(found),
+                Ok(None) => {}
+                Err(e) => eprintln!("已下载的邮件前缀不可用（{}）：{e:#}", dir.display()),
+            }
+        }
+        None
+    }
+
     /// `candidates` 里已下载、而且真能读到的 UID（预先缓存跳过用）。索引在但文件
     /// 被删了、太大或不是普通文件的不算，不然预先缓存会永远跳过它们。逐封确认要读
     /// 索引，盘慢时很费时间：超过 `budget` 就停，返回已经确认的，剩下的照常缓存。
@@ -281,23 +306,21 @@ impl ArchiveSource {
         budget: Duration,
     ) -> BTreeSet<u32> {
         let started = Instant::now();
+        let storage_acct = crate::mail_ref::storage_account(account_id);
         let readable = |dir: &Path, uid: u32| {
-            auto_download::find_archived(
-                dir,
-                crate::mail_ref::storage_account(account_id),
-                validity,
-                uid,
-            )
-            .ok()
-            .flatten()
-            .and_then(|path| fs::symlink_metadata(path).ok())
-            .is_some_and(|m| m.len() <= MAX_READ)
+            auto_download::find_archived(dir, storage_acct, validity, uid)
+                .ok()
+                .flatten()
+                .and_then(|path| fs::symlink_metadata(path).ok())
+                .is_some_and(|m| {
+                    m.is_file() && !crate::private_fs::is_link(&m) && m.len() <= MAX_READ
+                })
         };
         // 先只看文件名（便宜），再从新到旧逐封确认：时间不够时，没确认的是旧邮件，
         // 而预先缓存正是从新邮件开始下的
         let mut listed: Vec<(u32, PathBuf)> = Vec::new();
         for dir in self.folder_dirs(account_id, folder) {
-            for uid in auto_download::archived_uids(&dir, account_id, validity) {
+            for uid in auto_download::archived_uids(&dir, storage_acct, validity) {
                 if candidates.contains(&uid) {
                     listed.push((uid, dir.clone()));
                 }
@@ -397,12 +420,25 @@ const MAX_READ: u64 = if cfg!(test) {
     body_store::MAX_FILE as u64
 };
 
-fn read_one(
+fn has_mail_headers(raw_prefix: &[u8]) -> bool {
+    let header_slice = &raw_prefix[..raw_prefix.len().min(64 * 1024)];
+    let fixed = crate::mime::fix_headers(header_slice);
+    mailbeacon_parser::MessageParser::default()
+        .parse_headers(&fixed)
+        .is_some_and(|m| {
+            m.from().is_some()
+                || m.date().is_some()
+                || m.subject().is_some()
+                || m.message_id().is_some()
+        })
+}
+
+fn open_verified_archive_file(
     dir: &Path,
     account_id: &str,
     validity: u32,
     uid: u32,
-) -> anyhow::Result<Option<(Vec<u8>, i64)>> {
+) -> anyhow::Result<Option<(PathBuf, fs::File, fs::Metadata)>> {
     let Some(path) = auto_download::find_archived(
         dir,
         crate::mail_ref::storage_account(account_id),
@@ -439,7 +475,47 @@ fn read_one(
             anyhow::bail!("邮件文件在读取时被替换：{}", path.display());
         }
     }
-    if !metadata.is_file() || crate::private_fs::is_link(&metadata) || metadata.len() > MAX_READ {
+    if !metadata.is_file() || crate::private_fs::is_link(&metadata) {
+        return Ok(None);
+    }
+    Ok(Some((path, file, metadata)))
+}
+
+fn read_prefix_one(
+    dir: &Path,
+    account_id: &str,
+    validity: u32,
+    uid: u32,
+    max_bytes: usize,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let Some((path, file, metadata)) = open_verified_archive_file(dir, account_id, validity, uid)?
+    else {
+        return Ok(None);
+    };
+    let capped = max_bytes.min(body_store::MAX_FILE);
+    // 至少读取至多 64 KiB 以覆盖长 Received/DKIM 信头完成合法邮件校验，随后截断为请求长度返回
+    let probe_limit = capped.max(64 * 1024);
+    let to_read = probe_limit.min(usize::try_from(metadata.len()).unwrap_or(usize::MAX));
+    let mut raw = Vec::with_capacity(to_read);
+    file.take(probe_limit as u64).read_to_end(&mut raw)?;
+    if !has_mail_headers(&raw) {
+        anyhow::bail!("不是有效的邮件：{}", path.display());
+    }
+    raw.truncate(capped);
+    Ok(Some(raw))
+}
+
+fn read_one(
+    dir: &Path,
+    account_id: &str,
+    validity: u32,
+    uid: u32,
+) -> anyhow::Result<Option<(Vec<u8>, i64)>> {
+    let Some((path, file, metadata)) = open_verified_archive_file(dir, account_id, validity, uid)?
+    else {
+        return Ok(None);
+    };
+    if metadata.len() > MAX_READ {
         return Ok(None);
     }
     let mut raw = Vec::with_capacity(metadata.len() as usize);
@@ -447,14 +523,8 @@ fn read_one(
     if raw.len() as u64 > MAX_READ {
         return Ok(None);
     }
-    // 被改坏、不像邮件的文件不用
-    let looks_like_mail = crate::mime::parse(&raw).is_ok_and(|m| {
-        m.from().is_some()
-            || m.date().is_some()
-            || m.subject().is_some()
-            || m.message_id().is_some()
-    });
-    if !looks_like_mail {
+    // 被改坏、不像邮件的文件不用（只解析信头，避免每次打开大附件都重跑 32MB MIME 解码）
+    if !has_mail_headers(&raw) {
         anyhow::bail!("不是有效的邮件：{}", path.display());
     }
     let date = metadata
@@ -906,5 +976,35 @@ mod tests {
             assert!(source.read(&key, "INBOX", 7, 1).is_none());
         }
         assert_eq!(fs::read(&exported).unwrap(), original);
+    }
+
+    #[test]
+    fn uids_and_read_prefix_work_across_repaired_receive_epochs_without_touching_mtime() {
+        let auto = tempfile::tempdir().unwrap();
+        let saved_path = save(auto.path(), "a", 7, 12);
+        let past = std::time::SystemTime::now() - Duration::from_secs(300);
+        fs::File::options()
+            .append(true)
+            .open(&saved_path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        let before_mtime = fs::metadata(&saved_path).unwrap().modified().unwrap();
+
+        let source = ArchiveSource::default();
+        let ns_epoch3 = crate::mail_ref::namespace("a", 3);
+        source.set_dirs(&ns_epoch3, Some(auto.path().into()), vec![]);
+
+        assert_eq!(
+            source.uids(&ns_epoch3, "INBOX", 7, &BTreeSet::from([12, 99]), FOREVER),
+            BTreeSet::from([12]),
+            "repaired receive_epoch > 1 must still discover archived UIDs"
+        );
+        let prefix = source
+            .read_prefix(&ns_epoch3, "INBOX", 7, 12, 16)
+            .expect("prefix should be readable");
+        assert_eq!(prefix, b"Subject: Mail 12");
+        let after_mtime = fs::metadata(&saved_path).unwrap().modified().unwrap();
+        assert_eq!(before_mtime, after_mtime);
     }
 }

@@ -164,6 +164,7 @@ impl Prefs {
     }
 
     /// 同上；`account` 是账号的显示名（邮箱地址），写在汇总通知里。
+    #[cfg(test)]
     pub fn notifications_for(
         &self,
         account_id: &str,

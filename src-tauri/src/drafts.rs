@@ -45,12 +45,24 @@ pub struct AttachmentRegistry {
 
 /// 登记的附件：用户选中的本地文件，或从已有草稿里取出、暂存在内存里的部分。
 enum Entry {
-    Path(PathBuf),
+    Path {
+        path: PathBuf,
+        cached_digest: std::sync::Arc<Mutex<Option<(u64, Option<std::time::SystemTime>, String)>>>,
+    },
     Memory {
         name: String,
         content_type: String,
         data: std::sync::Arc<Vec<u8>>,
+        sha256: String,
     },
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// 128 位随机令牌；RandomState 每次新建都带随机种子。
@@ -83,10 +95,13 @@ impl AttachmentRegistry {
             bail!("{} 不是文件，不能作为附件", file_name(path));
         }
         let token = random_token();
-        self.files
-            .lock()
-            .unwrap()
-            .insert(token.clone(), Entry::Path(path.to_path_buf()));
+        self.files.lock().unwrap().insert(
+            token.clone(),
+            Entry::Path {
+                path: path.to_path_buf(),
+                cached_digest: std::sync::Arc::new(Mutex::new(None)),
+            },
+        );
         Ok(PickedFile {
             token,
             name: file_name(path),
@@ -96,14 +111,26 @@ impl AttachmentRegistry {
 
     /// 登记从草稿里取出的附件。重新打开草稿后，它的附件不再依赖会被自动保存替换掉的旧版本。
     pub fn register_bytes(&self, name: String, content_type: String, data: Vec<u8>) -> PickedFile {
+        self.register_shared(name, content_type, std::sync::Arc::new(data))
+    }
+
+    /// 登记引用计数共享的内存附件字节，避免恢复与发信之间重复深拷贝大附件。
+    pub fn register_shared(
+        &self,
+        name: String,
+        content_type: String,
+        data: std::sync::Arc<Vec<u8>>,
+    ) -> PickedFile {
         let token = random_token();
         let size = data.len() as u64;
+        let sha256 = sha256_hex(&data);
         self.files.lock().unwrap().insert(
             token.clone(),
             Entry::Memory {
                 name: name.clone(),
                 content_type,
-                data: std::sync::Arc::new(data),
+                data,
+                sha256,
             },
         );
         PickedFile { token, name, size }
@@ -117,22 +144,96 @@ impl AttachmentRegistry {
         }
     }
 
-    /// 按令牌读回附件内容；文件在选中之后被改大也会再检查一次大小。
-    pub fn read(&self, token: &str) -> Result<OutgoingAttachment> {
-        let path = match self.files.lock().unwrap().get(token) {
+    /// 快速探测附件元数据与已知 SHA-256（本地文件未改动时无需重读磁盘内容）。
+    pub fn cached_descriptor(
+        &self,
+        token: &str,
+    ) -> Result<Option<(String, String, usize, String)>> {
+        let (path, cached_digest) = match self.files.lock().unwrap().get(token) {
             None => bail!("附件已失效，请重新添加"),
             Some(Entry::Memory {
                 name,
                 content_type,
                 data,
+                sha256,
             }) => {
-                return Ok(OutgoingAttachment {
-                    name: name.clone(),
-                    content_type: content_type.clone(),
-                    data: data.as_ref().clone(),
-                });
+                if data.len() > MAX_ATTACHMENT_BYTES {
+                    bail!(
+                        "附件 {} 超过 {} MB 上限",
+                        name,
+                        MAX_ATTACHMENT_BYTES / 1024 / 1024
+                    );
+                }
+                return Ok(Some((
+                    name.clone(),
+                    content_type.clone(),
+                    data.len(),
+                    sha256.clone(),
+                )));
             }
-            Some(Entry::Path(path)) => path.clone(),
+            Some(Entry::Path {
+                path,
+                cached_digest,
+            }) => (path.clone(), std::sync::Arc::clone(cached_digest)),
+        };
+        let meta = std::fs::metadata(&path)
+            .with_context(|| format!("附件 {} 已被移动或删除", file_name(&path)))?;
+        if meta.len() > MAX_ATTACHMENT_BYTES as u64 {
+            bail!(
+                "附件 {} 超过 {} MB 上限",
+                file_name(&path),
+                MAX_ATTACHMENT_BYTES / 1024 / 1024
+            );
+        }
+        let mtime = meta.modified().ok();
+        let guard = cached_digest.lock().unwrap();
+        if let Some((len, prev_mtime, ref digest)) = *guard {
+            if len == meta.len() && prev_mtime == mtime {
+                let name = file_name(&path);
+                return Ok(Some((
+                    name.clone(),
+                    content_type_for(&name).into(),
+                    len as usize,
+                    digest.clone(),
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// 按令牌零冗余读回共享附件字节并返回其 SHA-256 哈希。
+    pub fn read_shared_with_hash(
+        &self,
+        token: &str,
+    ) -> Result<(crate::smtp::SharedAttachment, String)> {
+        let (path, cached_digest) = match self.files.lock().unwrap().get(token) {
+            None => bail!("附件已失效，请重新添加"),
+            Some(Entry::Memory {
+                name,
+                content_type,
+                data,
+                sha256,
+            }) => {
+                if data.len() > MAX_ATTACHMENT_BYTES {
+                    bail!(
+                        "附件 {} 超过 {} MB 上限",
+                        name,
+                        MAX_ATTACHMENT_BYTES / 1024 / 1024
+                    );
+                }
+                return Ok((
+                    crate::smtp::SharedAttachment {
+                        name: name.clone(),
+                        content_type: content_type.clone(),
+                        data: std::sync::Arc::clone(data),
+                    },
+                    sha256.clone(),
+                ));
+            }
+            Some(Entry::Path {
+                path,
+                cached_digest,
+            }) => (path.clone(), std::sync::Arc::clone(cached_digest)),
         };
         let too_large = || {
             anyhow!(
@@ -141,24 +242,42 @@ impl AttachmentRegistry {
                 MAX_ATTACHMENT_BYTES / 1024 / 1024
             )
         };
-        let size = std::fs::metadata(&path)
-            .with_context(|| format!("附件 {} 已被移动或删除", file_name(&path)))?
-            .len();
-        if size > MAX_ATTACHMENT_BYTES as u64 {
+        let meta = std::fs::metadata(&path)
+            .with_context(|| format!("附件 {} 已被移动或删除", file_name(&path)))?;
+        if meta.len() > MAX_ATTACHMENT_BYTES as u64 {
             return Err(too_large());
         }
+        let mtime_before = meta.modified().ok();
         let data =
             std::fs::read(&path).with_context(|| format!("无法读取附件 {}", file_name(&path)))?;
-        // 检查大小和读取之间文件可能又变大了
         if data.len() > MAX_ATTACHMENT_BYTES {
             return Err(too_large());
         }
+        let digest = sha256_hex(&data);
+        let mtime_after = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        if mtime_before == mtime_after && data.len() as u64 == meta.len() {
+            *cached_digest.lock().unwrap() = Some((data.len() as u64, mtime_after, digest.clone()));
+        }
         let name = file_name(&path);
-        Ok(OutgoingAttachment {
-            content_type: content_type_for(&name).into(),
-            name,
-            data,
-        })
+        Ok((
+            crate::smtp::SharedAttachment {
+                content_type: content_type_for(&name).into(),
+                name,
+                data: std::sync::Arc::new(data),
+            },
+            digest,
+        ))
+    }
+
+    pub fn read_shared(&self, token: &str) -> Result<crate::smtp::SharedAttachment> {
+        self.read_shared_with_hash(token).map(|(att, _)| att)
+    }
+
+    /// 按令牌读回附件内容；文件在选中之后被改大也会再检查一次大小。
+    pub fn read(&self, token: &str) -> Result<OutgoingAttachment> {
+        Ok(self.read_shared(token)?.into_outgoing())
     }
 }
 
@@ -522,7 +641,7 @@ where
     T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
 {
     timeout(
-        OP_TIMEOUT,
+        crate::smtp::transfer_timeout(raw.len()),
         s.append(folder, Some("(\\Draft \\Seen)"), None, raw),
     )
     .await
@@ -1052,5 +1171,44 @@ mod cancelled_send_recovery_tests {
         assert_eq!(d.ids("a").unwrap().len(), 1);
         std::fs::remove_file(dir.path().join("a").join(format!("{id}.eml"))).unwrap();
         assert!(d.restore_once("a", "send-1", b"body").is_err());
+    }
+
+    #[test]
+    fn shared_attachment_reads_are_zero_copy_and_path_digest_invalidates_on_edit() {
+        let registry = AttachmentRegistry::default();
+        let mem = registry.register_bytes(
+            "big.bin".into(),
+            "application/octet-stream".into(),
+            vec![7u8; 4096],
+        );
+        let first = registry.read_shared(&mem.token).unwrap();
+        let second = registry.read_shared(&mem.token).unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&first.data, &second.data),
+            "内存附件多次读取必须共享同一底层 Arc<Vec<u8>>"
+        );
+        let desc = registry
+            .cached_descriptor(&mem.token)
+            .unwrap()
+            .expect("memory descriptor is immediately available");
+        assert_eq!(desc.2, 4096);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.pdf");
+        std::fs::write(&path, b"v1-bytes").unwrap();
+        let picked = registry.register(&path).unwrap();
+        assert!(registry.cached_descriptor(&picked.token).unwrap().is_none());
+        let (_, hash_v1) = registry.read_shared_with_hash(&picked.token).unwrap();
+        let cached = registry
+            .cached_descriptor(&picked.token)
+            .unwrap()
+            .expect("cached after first read");
+        assert_eq!(cached.3, hash_v1);
+
+        // 文件内容改动后（大小变化），探测缓存立即失效并重新计算新哈希
+        std::fs::write(&path, b"v2-longer-bytes").unwrap();
+        assert!(registry.cached_descriptor(&picked.token).unwrap().is_none());
+        let (_, hash_v2) = registry.read_shared_with_hash(&picked.token).unwrap();
+        assert_ne!(hash_v1, hash_v2);
     }
 }

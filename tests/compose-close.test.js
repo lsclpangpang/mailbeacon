@@ -460,9 +460,10 @@ test('reply, reply-all and forward capture HTML and text as a separate quote ins
     const preview = app.$('iframe');
     assert.ok(preview, 'HTML quote needs an isolated preview iframe');
     const permissions = String(preview.attributes.sandbox ?? preview.sandbox).split(/\s+/).filter(Boolean);
-    assert.deepEqual(permissions, ['allow-same-origin'], 'only same-origin DOM access is allowed for sizing and link interception');
-    assert.equal(permissions.includes('allow-scripts'), false);
+    assert.deepEqual(permissions.slice().sort(), ['allow-same-origin', 'allow-scripts'], 'WKWebView requires allow-scripts on sandboxed iframes to fire host contentDocument listeners while CSP blocks all scripts');
     assert.equal(permissions.includes('allow-popups'), false);
+    const quoteDoc = require('../ui/compose-quote.js').previewDocument(draft.quote, { allowRemoteImages: false });
+    assert.match(quoteDoc, /default-src 'none';[^"]*script-src 'none';[^"]*object-src 'none';[^"]*base-uri 'none';[^"]*form-action 'none'/, 'previewDocument must lock down script execution via CSP');
     const captured = app.quoteCalls.find(call => call.method === 'createQuote');
     assert.ok(captured, 'quote content must pass through the quote helper');
     assert.equal(captured.input.html, originalMail.replyHtml);

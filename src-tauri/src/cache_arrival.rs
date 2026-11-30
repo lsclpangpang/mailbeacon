@@ -79,9 +79,47 @@ struct Worker {
     task: JoinHandle<()>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum IdleAction {
+    BlockedUntilRevisionChange,
+    WaitDisabledOrBaseline,
+    ParkUntilWake,
+    WaitRetry(Duration),
+    ConnectNow,
+}
+
+fn decide_idle_action(
+    body_cache_enabled: bool,
+    queue: Option<&Queue>,
+    observed_upper: Option<(u64, u32, u32)>,
+    blocked_revision: Option<(u64, u64)>,
+    receive_epoch: u64,
+    connection_revision: u64,
+    now_ms: i64,
+) -> IdleAction {
+    if blocked_revision == Some((receive_epoch, connection_revision)) {
+        return IdleAction::BlockedUntilRevisionChange;
+    }
+    let Some(queue) = queue.filter(|_| body_cache_enabled) else {
+        return IdleAction::WaitDisabledOrBaseline;
+    };
+    let needs_discovery = observed_upper.is_some_and(|(epoch, validity, upper)| {
+        epoch == receive_epoch && validity == queue.validity && upper > queue.highwater
+    });
+    if needs_discovery || queue.pending.iter().any(|p| p.retry_at <= now_ms) {
+        return IdleAction::ConnectNow;
+    }
+    if let Some(earliest) = queue.pending.iter().map(|p| p.retry_at).min() {
+        let delay_ms = (earliest - now_ms).max(1) as u64;
+        return IdleAction::WaitRetry(Duration::from_millis(delay_ms));
+    }
+    IdleAction::ParkUntilWake
+}
+
 pub(crate) struct Manager {
     dir: PathBuf,
     queues: Mutex<HashMap<String, Queue>>,
+    observed_upper: Mutex<HashMap<String, (u64, u32, u32)>>,
     workers: Mutex<HashMap<String, Worker>>,
 }
 
@@ -90,6 +128,7 @@ impl Manager {
         Arc::new(Self {
             dir,
             queues: Mutex::default(),
+            observed_upper: Mutex::default(),
             workers: Mutex::default(),
         })
     }
@@ -166,6 +205,10 @@ impl Manager {
         self.save(&queue)?;
         queues.insert(account.id.clone(), queue);
         drop(queues);
+        self.observed_upper
+            .lock()
+            .unwrap()
+            .insert(account.id.clone(), (account.receive_epoch, validity, upper));
         self.wake(&account.id);
         Ok(())
     }
@@ -292,7 +335,12 @@ impl Manager {
         }
     }
 
+    fn observed_upper_for(&self, id: &str) -> Option<(u64, u32, u32)> {
+        self.observed_upper.lock().unwrap().get(id).copied()
+    }
+
     async fn run(self: Arc<Self>, app: AppHandle, id: String, wake: Arc<Notify>) {
+        let mut blocked_revision: Option<(u64, u64)> = None;
         loop {
             let Some(state) = app.try_state::<crate::AppState>() else {
                 return;
@@ -303,22 +351,67 @@ impl Manager {
             if account.receive_protocol != ReceiveProtocol::Imap {
                 return;
             }
-            if !account.body_cache.enabled || self.snapshot(&account).is_none() {
-                wait(&wake, POLL).await;
-                continue;
+            if blocked_revision
+                .is_some_and(|rev| rev != (account.receive_epoch, account.connection_revision))
+            {
+                blocked_revision = None;
+            }
+            let queue = self.snapshot(&account);
+            match decide_idle_action(
+                account.body_cache.enabled,
+                queue.as_ref(),
+                self.observed_upper_for(&id),
+                blocked_revision,
+                account.receive_epoch,
+                account.connection_revision,
+                chrono::Utc::now().timestamp_millis(),
+            ) {
+                IdleAction::BlockedUntilRevisionChange | IdleAction::WaitDisabledOrBaseline => {
+                    wait(&wake, POLL).await;
+                    continue;
+                }
+                IdleAction::ParkUntilWake => {
+                    wake.notified().await;
+                    continue;
+                }
+                IdleAction::WaitRetry(delay) => {
+                    wait(&wake, delay).await;
+                    continue;
+                }
+                IdleAction::ConnectNow => {}
             }
             let result = self.run_connected(&app, &account, &wake).await;
             if let Err(error) = result {
+                if crate::proxy::is_non_retryable_auth_or_config(&error) {
+                    eprintln!(
+                        "新邮件后台缓存因认证或代理配置失败已暂停（等待配置更新）：{error:#}"
+                    );
+                    blocked_revision = Some((account.receive_epoch, account.connection_revision));
+                    continue;
+                }
                 eprintln!("新邮件后台缓存稍后重试：{error:#}");
                 // New mail cannot reset connection-error backoff and hammer a
-                // server which has refused this optional background connection.
-                tokio::time::sleep(RETRY).await;
+                // server which has refused this optional background connection,
+                // while account config/proxy repair wakes immediately.
+                wait_retry_or_revision_changed(
+                    &app,
+                    &id,
+                    (account.receive_epoch, account.connection_revision),
+                    &wake,
+                    RETRY,
+                )
+                .await;
             }
         }
     }
 
-    async fn run_connected(&self, app: &AppHandle, account: &Account, wake: &Notify) -> Result<()> {
-        wait_idle(app, account).await?;
+    async fn run_connected(
+        &self,
+        app: &AppHandle,
+        account: &Account,
+        _wake: &Notify,
+    ) -> Result<()> {
+        wait_idle(app, account, None).await?;
         let state = app.state::<crate::AppState>();
         let (login_account, secrets) = state.account(&account.id)?;
         ensure!(
@@ -333,13 +426,21 @@ impl Manager {
             imap::login_with_proxy(account, &secrets.password, secrets.proxy_password()).await?;
         session.get_mut().set_download_timeout(true);
         loop {
-            wait_idle(app, account).await?;
+            wait_idle(app, account, None).await?;
             let boundary = checked_boundary(&mut session, INBOX).await?;
             current(app, account)?;
             let queue = self.snapshot(account).context("新邮件队列已更新")?;
             ensure!(
                 queue.validity == boundary.uid_validity,
                 "收件箱代际已更新，等待收信连接确认"
+            );
+            self.observed_upper.lock().unwrap().insert(
+                account.id.clone(),
+                (
+                    account.receive_epoch,
+                    boundary.uid_validity,
+                    boundary.last_uid,
+                ),
             );
             if boundary.last_uid > queue.highwater {
                 let uids =
@@ -358,9 +459,9 @@ impl Manager {
             });
             let Some(pending) = next else {
                 // Close the optional connection while idle, freeing its slot for
-                // other devices and foreground readers. Wake does not cancel work.
+                // other devices and foreground readers. The outer loop parks on
+                // `wake` without polling IMAP every 30s.
                 drop(session);
-                wait(wake, POLL).await;
                 return Ok(());
             };
             let result = download(app, account, &store, &mut session, &pending).await;
@@ -372,6 +473,34 @@ impl Manager {
 
 async fn wait(wake: &Notify, delay: Duration) {
     tokio::select! { _ = wake.notified() => {}, _ = tokio::time::sleep(delay) => {} }
+}
+
+async fn wait_retry_or_revision_changed(
+    app: &AppHandle,
+    id: &str,
+    revision: (u64, u64),
+    wake: &Notify,
+    delay: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + delay;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return,
+            _ = wake.notified() => {
+                let Some(state) = app.try_state::<crate::AppState>() else {
+                    return;
+                };
+                let Ok(latest) = state.configured_account(id) else {
+                    return;
+                };
+                if !latest.body_cache.enabled
+                    || (latest.receive_epoch, latest.connection_revision) != revision
+                {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 fn current(app: &AppHandle, account: &Account) -> Result<()> {
@@ -397,16 +526,44 @@ fn current_source(app: &AppHandle, account: &Account, source: &MessageRef) -> Re
     Ok(())
 }
 
-async fn wait_idle(app: &AppHandle, account: &Account) -> Result<()> {
+async fn wait_idle(
+    app: &AppHandle,
+    account: &Account,
+    leader: Option<&crate::body_download::FlightLeader>,
+) -> Result<()> {
     loop {
         current(app, account)?;
+        if leader.is_some_and(|l| l.is_promoted()) {
+            return Ok(());
+        }
         let state = app.state::<crate::AppState>();
+        let bulk_active = state
+            .bulk_downloads
+            .lock()
+            .unwrap()
+            .get(&account.id)
+            .is_some_and(|task| task.status.is_active());
+        let auto_active = state
+            .auto_downloads
+            .lock()
+            .unwrap()
+            .get(&account.id)
+            .is_some_and(|s| matches!(s.state.as_str(), "downloading" | "running" | "starting"));
         if state.turns.idle_for(&account.id) >= crate::cache_warm::IDLE_AFTER_OPEN
             && !state.lanes.reader_busy(&account.id)
+            && !bulk_active
+            && !auto_active
         {
             return Ok(());
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        if let Some(leader) = leader {
+            tokio::select! {
+                _ = leader.promoted() => return Ok(()),
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
 }
 
@@ -486,6 +643,34 @@ async fn download(
     if cached.contains(&source.uid) {
         return Ok(());
     }
+    if let Some(archives) = app.state::<crate::AppState>().archives() {
+        let ns = namespace.clone();
+        let validity = source.uid_validity;
+        let uid = source.uid;
+        let candidates = std::collections::BTreeSet::from([uid]);
+        let already_archived = archives
+            .scan_within(&namespace, Duration::from_secs(3), move |a| {
+                Some(a.uids(&ns, INBOX, validity, &candidates, Duration::from_secs(2)))
+            })
+            .await
+            .is_some_and(|found| found.contains(&uid));
+        if already_archived {
+            return Ok(());
+        }
+    }
+    let leader = match store.singleflight().acquire(
+        &namespace,
+        INBOX,
+        source.uid_validity,
+        source.uid,
+        false,
+    ) {
+        crate::body_download::FlightRole::Leader(leader) => leader,
+        crate::body_download::FlightRole::Follower(follower) => {
+            let _ = follower.wait().await;
+            return Ok(());
+        }
+    };
     let info = metadata(session, &[source.uid]).await?;
     let Some(&(_, size, date)) = info.first() else {
         ensure!(
@@ -520,7 +705,10 @@ async fn download(
         })
         .await?
     };
-    wait_idle(app, account).await?;
+    let resumed_bytes = resume.as_ref().map_or(0, |r| r.raw.len() as u64);
+    leader.report_progress(resumed_bytes, Some(size), resumed_bytes);
+    wait_idle(app, account, Some(&leader)).await?;
+    let leader_ref = &leader;
     let fetched = crate::body_download::fetch_controlled(
         session,
         source.uid,
@@ -529,6 +717,8 @@ async fn download(
         Some(MAX_FILE),
         |total, received, offset, bytes| {
             let date = if received == 0 { date } else { received };
+            let next_received = (offset + bytes.len()) as u64;
+            leader_ref.report_progress(next_received, Some(total), resumed_bytes);
             let (store, ticket, source) = (store.clone(), ticket.clone(), source.clone());
             async move {
                 current_source(app, account, &source)?;
@@ -550,7 +740,7 @@ async fn download(
                 .await??;
                 ensure!(written, "缓存已清理，停止旧的后台下载");
                 drop(_guard);
-                wait_idle(app, account).await
+                wait_idle(app, account, Some(leader_ref)).await
             }
         },
     )
@@ -569,7 +759,7 @@ async fn download(
             .await??;
         }
     }
-    let (raw, received) = fetched?;
+    let (raw_arc, received) = leader.finish(fetched)?;
     let received = if received == 0 { date } else { received };
     // Recheck the selected generation and UID after downloading, before a
     // complete cache file becomes visible. BODY.PEEK never marks mail read.
@@ -584,9 +774,38 @@ async fn download(
     let gate = app.state::<crate::AppState>().account_gate(&account.id);
     let _guard = gate.read().await;
     current_source(app, account, source)?;
+    let search_index = app.state::<crate::AppState>().search_index.clone().ok();
     let (store, source) = (store.clone(), source.clone());
-    tokio::task::spawn_blocking(move || publish_download(&store, &ticket, &source, &raw, received))
-        .await??;
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let needed = (raw_arc.len() as u64).saturating_add(8);
+        if store.room(&ticket.account) < needed {
+            let limit = store
+                .usage(&ticket.account)
+                .1
+                .saturating_add(store.room(&ticket.account));
+            let flags = search_index
+                .as_ref()
+                .map(|idx| idx.important_flags_by_folder_hash(&ticket.account))
+                .unwrap_or_default();
+            store.prune_weighted(
+                &ticket.account,
+                None,
+                (limit / 10 * 9).saturating_sub(needed),
+                |fh, v, u| {
+                    flags
+                        .get(&(fh.to_string(), v, u))
+                        .copied()
+                        .unwrap_or((true, false))
+                },
+            );
+        }
+        publish_download(&store, &ticket, &source, &raw_arc, received)?;
+        if let Some(index) = search_index {
+            let _ = index.index_full_body(&source, &raw_arc);
+        }
+        Ok(())
+    })
+    .await??;
     Ok(())
 }
 
@@ -826,5 +1045,63 @@ mod tests {
         assert_eq!(q.pending[1].retry_at, 0);
         manager.finished(&source, false).unwrap();
         assert_eq!(manager.snapshot(&account).unwrap().pending.len(), 1);
+    }
+
+    #[test]
+    fn idle_action_circuits_auth_failures_and_parks_without_30s_polling() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = account();
+        let manager = Manager::new(dir.path().to_owned());
+        manager.observe_boundary(&account, 7, 10).unwrap();
+        let empty_q = manager.snapshot(&account).unwrap();
+
+        assert_eq!(
+            decide_idle_action(
+                true,
+                Some(&empty_q),
+                manager.observed_upper_for(&account.id),
+                None,
+                1,
+                1,
+                1_000,
+            ),
+            IdleAction::ParkUntilWake
+        );
+
+        // Auth/config failure blocks until connection_revision or receive_epoch increments
+        assert_eq!(
+            decide_idle_action(
+                true,
+                Some(&empty_q),
+                Some((1, 7, 25)),
+                Some((1, 1)),
+                1,
+                1,
+                1_000,
+            ),
+            IdleAction::BlockedUntilRevisionChange
+        );
+        assert_eq!(
+            decide_idle_action(true, Some(&empty_q), Some((1, 7, 25)), None, 1, 2, 1_000,),
+            IdleAction::ConnectNow
+        );
+
+        manager.enqueue(&account, &[summary(11)]).unwrap();
+        let source = summary(11).message_ref().unwrap();
+        manager.finished(&source, true).unwrap();
+        let backed_off = manager.snapshot(&account).unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        assert!(matches!(
+            decide_idle_action(
+                true,
+                Some(&backed_off),
+                Some((1, 7, 10)),
+                None,
+                1,
+                1,
+                now_ms,
+            ),
+            IdleAction::WaitRetry(_)
+        ));
     }
 }

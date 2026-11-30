@@ -8,14 +8,26 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_imap::{
     Session,
     imap_proto::{
-        AttributeValue, MailboxDatum, MailboxListData, NameAttribute, RequestId, Response,
-        ResponseCode, Status as ImapStatus,
+        AttributeValue, MailboxDatum, MailboxListData, MessageSection, NameAttribute, RequestId,
+        Response, ResponseCode, SectionPath, Status as ImapStatus,
     },
 };
+use std::collections::HashMap;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     time::timeout,
 };
+
+/// 超过 512 KiB 的邮件在后台下载/备份时改走分片空闲超时拉取，避免 60s 固定墙钟超时误杀大附件。
+pub(crate) const LARGE_MESSAGE_THRESHOLD: u32 = 512 * 1024;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MessageProbe {
+    pub size: Option<u32>,
+    pub date: i64,
+    pub header: Option<Vec<u8>>,
+    pub flags: Option<(bool, bool)>,
+}
 
 pub(crate) enum ArchiveData {
     ListedMailbox(MailboxListData<'static>),
@@ -30,9 +42,12 @@ pub(crate) enum ArchiveData {
     Message {
         uid: Option<u32>,
         raw: Option<Vec<u8>>,
+        header: Option<Vec<u8>>,
         date: i64,
         /// RFC822.SIZE
         size: Option<u32>,
+        /// (\Seen, \Flagged)
+        flags: Option<(bool, bool)>,
     },
     /// A partial BODY[] response must never be mistaken for a complete message.
     Chunk {
@@ -89,6 +104,22 @@ fn archive_data(response: &Response<'_>) -> Option<ArchiveData> {
                 | AttributeValue::Rfc822(Some(raw)) => Some(raw.as_ref().to_vec()),
                 _ => None,
             });
+            let header = attributes.iter().find_map(|attribute| match attribute {
+                AttributeValue::BodySection {
+                    section: Some(SectionPath::Full(MessageSection::Header)),
+                    index: None,
+                    data: Some(data),
+                }
+                | AttributeValue::Rfc822Header(Some(data)) => Some(data.as_ref().to_vec()),
+                _ => None,
+            });
+            let flags = attributes.iter().find_map(|attribute| match attribute {
+                AttributeValue::Flags(list) => Some((
+                    list.iter().any(|f| f.eq_ignore_ascii_case("\\Seen")),
+                    list.iter().any(|f| f.eq_ignore_ascii_case("\\Flagged")),
+                )),
+                _ => None,
+            });
             let date = attributes
                 .iter()
                 .find_map(|attribute| {
@@ -124,8 +155,10 @@ fn archive_data(response: &Response<'_>) -> Option<ArchiveData> {
             Some(ArchiveData::Message {
                 uid,
                 raw,
+                header,
                 date,
                 size,
+                flags,
             })
         }
         _ => None,
@@ -140,6 +173,13 @@ pub(crate) fn connection_problem(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         c.is::<std::io::Error>()
             || c.is::<tokio::time::error::Elapsed>()
+            || matches!(
+                c.downcast_ref::<crate::proxy::ProxyError>(),
+                Some(
+                    crate::proxy::ProxyError::Unreachable(_)
+                        | crate::proxy::ProxyError::ConnectFailed(_)
+                )
+            )
             || matches!(
                 c.downcast_ref::<async_imap::error::Error>(),
                 Some(async_imap::error::Error::Io(_) | async_imap::error::Error::ConnectionLost)
@@ -350,6 +390,137 @@ where
     Ok(None)
 }
 
+/// 批量读取指定 UID 集合的大小、收件时间与（可选）信头，用于信头前置过滤与分批规划。
+pub(crate) async fn checked_message_probes<T>(
+    session: &mut Session<T>,
+    uids: &[u32],
+    include_header: bool,
+) -> Result<HashMap<u32, MessageProbe>>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    if uids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let set = imap::uid_set(uids);
+    let command = if include_header {
+        format!("UID FETCH {set} (UID RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER])")
+    } else {
+        format!("UID FETCH {set} (UID RFC822.SIZE INTERNALDATE)")
+    };
+    let responses = timeout(OP_TIMEOUT * 2, checked_command(session, &command))
+        .await
+        .context("读取邮件元数据超时")??;
+    let wanted: std::collections::HashSet<u32> = uids.iter().copied().collect();
+    let mut probes = HashMap::with_capacity(uids.len());
+    for response in responses {
+        if let ArchiveData::Message {
+            uid: Some(uid),
+            header,
+            date,
+            size,
+            flags,
+            ..
+        } = response
+        {
+            if !wanted.contains(&uid) {
+                continue;
+            }
+            let entry = probes.entry(uid).or_insert_with(MessageProbe::default);
+            if let Some(size) = size {
+                entry.size = Some(size);
+            }
+            if entry.date == 0 && date != 0 {
+                entry.date = date;
+            }
+            if let Some(header) = header {
+                entry.header = Some(header);
+            }
+            if let Some(flags) = flags {
+                entry.flags = Some(flags);
+            }
+        }
+    }
+    Ok(probes)
+}
+
+/// 小邮件聚合批量拉取完整原文（要求调用方将单批总字节控制在合理范围内）。
+pub(crate) async fn checked_raw_batch<T>(
+    session: &mut Session<T>,
+    uids: &[u32],
+) -> Result<HashMap<u32, Vec<u8>>>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    if uids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let set = imap::uid_set(uids);
+    let command = format!("UID FETCH {set} (UID BODY.PEEK[])");
+    let responses = timeout(OP_TIMEOUT * 3, checked_command(session, &command))
+        .await
+        .context("批量下载邮件超时")??;
+    let wanted: std::collections::HashSet<u32> = uids.iter().copied().collect();
+    let mut messages = HashMap::with_capacity(uids.len());
+    let mut reported_without_raw = Vec::new();
+    for response in responses {
+        if let ArchiveData::Message {
+            uid: Some(uid),
+            raw,
+            ..
+        } = response
+        {
+            if !wanted.contains(&uid) {
+                continue;
+            }
+            if let Some(bytes) = raw {
+                messages.insert(uid, bytes);
+            } else {
+                reported_without_raw.push(uid);
+            }
+        }
+    }
+    for uid in reported_without_raw {
+        if !messages.contains_key(&uid) {
+            bail!("服务器没有返回完整邮件原文");
+        }
+    }
+    Ok(messages)
+}
+
+/// 按已知大小自适应拉取单封原文：小邮件走单次命令，大邮件（> 512 KiB）走分片空闲超时拉取。
+pub(crate) async fn checked_raw_message_sized<T>(
+    session: &mut Session<T>,
+    uid: u32,
+    known_size: Option<u32>,
+) -> Result<Option<Vec<u8>>>
+where
+    T: crate::lanes::Stream,
+{
+    if known_size.is_some_and(|size| size > LARGE_MESSAGE_THRESHOLD) {
+        match crate::body_download::fetch_controlled(
+            session,
+            uid,
+            true,
+            None,
+            None,
+            |_, _, _, _| async { Ok(()) },
+        )
+        .await
+        {
+            Ok((raw, _)) => return Ok(Some(raw)),
+            Err(error) if !connection_problem(&error) => {
+                if !checked_search(session, uid, uid).await?.contains(&uid) {
+                    return Ok(None);
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    checked_raw_message(session, uid).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,6 +533,40 @@ mod tests {
                 assert_eq!(uid, Some(11));
                 assert_eq!(date, 1_735_787_045_000);
                 assert_eq!(raw.as_deref(), Some(b"mail".as_slice()));
+            }
+            _ => panic!("expected message response"),
+        }
+    }
+
+    #[test]
+    fn connection_problem_recognizes_proxy_transport_failures() {
+        let unreachable = anyhow::Error::from(crate::proxy::ProxyError::Unreachable("down".into()));
+        let connect_failed =
+            anyhow::Error::from(crate::proxy::ProxyError::ConnectFailed("502".into()));
+        let auth_failed = anyhow::Error::from(crate::proxy::ProxyError::AuthFailed("407".into()));
+        assert!(connection_problem(&unreachable));
+        assert!(connection_problem(&connect_failed));
+        assert!(!connection_problem(&auth_failed));
+    }
+
+    #[test]
+    fn archive_data_extracts_headers_and_flags() {
+        let raw_resp = b"* 2 FETCH (UID 19 FLAGS (\\Seen \\Flagged) RFC822.SIZE 512 BODY[HEADER] {15}\r\nSubject: Hi\r\n\r\n)\r\n";
+        let (_, response) = Response::parse(raw_resp).unwrap();
+        match archive_data(&response).unwrap() {
+            ArchiveData::Message {
+                uid,
+                header,
+                size,
+                flags,
+                raw,
+                ..
+            } => {
+                assert_eq!(uid, Some(19));
+                assert_eq!(size, Some(512));
+                assert_eq!(flags, Some((true, true)));
+                assert_eq!(header.as_deref(), Some(b"Subject: Hi\r\n\r\n".as_slice()));
+                assert!(raw.is_none());
             }
             _ => panic!("expected message response"),
         }

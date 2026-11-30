@@ -121,9 +121,17 @@ pub fn parse(source: &MessageRef, raw: &[u8], fallback_date: i64) -> Result<Vec<
     if raw.len() > crate::body_store::MAX_FILE {
         bail!("邮件超过附件元数据解析上限");
     }
+    parse_with_hash(source, raw, fallback_date, &raw_hash(raw))
+}
+
+fn parse_with_hash(
+    source: &MessageRef,
+    raw: &[u8],
+    fallback_date: i64,
+    hash: &str,
+) -> Result<Vec<Item>> {
     let fixed = crate::mime::fix_headers(raw);
     let message = crate::mime::parse(&fixed)?;
-    let hash = raw_hash(raw);
     let sender = message
         .from()
         .map(|a| {
@@ -164,7 +172,7 @@ pub fn parse(source: &MessageRef, raw: &[u8], fallback_date: i64) -> Result<Vec<
             reference: AttachmentRef {
                 source: source.clone(),
                 part_id,
-                raw_hash: hash.clone(),
+                raw_hash: hash.to_string(),
                 parser_version: PARSER_VERSION,
             },
             filename,
@@ -185,7 +193,10 @@ pub fn replace(
     raw: &[u8],
     fallback_date: i64,
 ) -> Result<()> {
-    let items = parse(source, raw, fallback_date)?;
+    source.validate()?;
+    if raw.len() > crate::body_store::MAX_FILE {
+        bail!("邮件超过附件元数据解析上限");
+    }
     let key = namespace(&source.account_id, source.receive_epoch);
     let hash = raw_hash(raw);
     let exists:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM mail_index i JOIN mail_index_meta m ON i.account_id=m.account_id AND i.folder=m.folder AND i.uid_validity=m.uid_validity WHERE i.account_id=?1 AND i.folder=?2 AND i.uid_validity=?3 AND i.uid=?4)",params![key,source.folder,source.uid_validity,source.uid],|r|r.get(0))?;
@@ -199,6 +210,7 @@ pub fn replace(
     {
         return Ok(());
     }
+    let items = parse_with_hash(source, raw, fallback_date, &hash)?;
     conn.execute("DELETE FROM attachment_metadata WHERE storage_account=?1 AND folder=?2 AND uid_validity=?3 AND uid=?4",params![key,source.folder,source.uid_validity,source.uid])?;
     for item in &items {
         conn.execute(
@@ -419,5 +431,65 @@ mod tests {
         assert!(verified_bytes(&r, &changed).is_err());
         r.parser_version += 1;
         assert!(verified_bytes(&r, &bytes).is_err());
+    }
+
+    #[test]
+    fn replace_skips_reparse_and_revision_bump_when_hash_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = crate::search_index::SearchIndex::open(&dir.path().join("local.db")).unwrap();
+        let src = source();
+        let key = namespace(&src.account_id, src.receive_epoch);
+        let summary = crate::imap::Summary {
+            account_id: src.account_id.clone(),
+            receive_epoch: src.receive_epoch,
+            uid_validity: src.uid_validity,
+            folder: src.folder.clone(),
+            uid: src.uid,
+            from_name: "Sender".into(),
+            from_addr: "sender@example.test".into(),
+            to: "me@example.test".into(),
+            subject: "Att".into(),
+            date: 100,
+            seen: false,
+            flagged: false,
+            attachment: true,
+            recipients: vec![],
+            message_id: String::new(),
+            in_reply_to: String::new(),
+            references: vec![],
+        };
+        index.record_snapshot(&key, "INBOX", 7).unwrap();
+        index
+            .upsert_summaries(&key, "INBOX", 7, &[summary])
+            .unwrap();
+
+        let bytes = raw();
+        index.index_attachments(&src, &bytes).unwrap();
+        let first_page = index
+            .attachment_page(&Query {
+                targets: vec![SearchTarget {
+                    account_id: src.account_id.clone(),
+                    receive_epoch: src.receive_epoch,
+                    folder: src.folder.clone(),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(first_page.items.len(), 2);
+
+        // Second call with identical raw bytes must early-exit without bumping revision
+        index.index_attachments(&src, &bytes).unwrap();
+        let second_page = index
+            .attachment_page(&Query {
+                targets: vec![SearchTarget {
+                    account_id: src.account_id.clone(),
+                    receive_epoch: src.receive_epoch,
+                    folder: src.folder.clone(),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(second_page.revision, first_page.revision);
+        assert_eq!(second_page.items.len(), 2);
     }
 }

@@ -72,7 +72,7 @@ pub struct Snapshot {
     pub accounts: Vec<AccountCounts>,
 }
 pub struct Refresh {
-    pub at: Instant,
+    pub last_full: Option<Instant>,
     pub running: bool,
 }
 
@@ -226,7 +226,7 @@ where
         .ok_or_else(|| anyhow!("服务器未返回完整的文件夹数量和代际"))
 }
 
-static COUNT_NETWORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+static COUNT_NETWORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 #[tauri::command]
 pub async fn refresh_sidebar_counts(
@@ -234,93 +234,245 @@ pub async fn refresh_sidebar_counts(
     app: AppHandle,
     account_id: String,
     force: Option<bool>,
+    folders: Option<Vec<String>>,
 ) -> CmdResult<Snapshot> {
     let account = state.configured_account(&account_id).map_err(err)?;
     if account.receive_protocol == config::ReceiveProtocol::Pop3 {
         return snapshot_for(&state, Some(&account_id)).map_err(err);
     }
+    let requested_folders: Option<Vec<String>> = folders
+        .map(|list| {
+            let mut deduped: Vec<String> = Vec::new();
+            for raw in list {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.starts_with("__") {
+                    continue;
+                }
+                if !deduped.iter().any(|old| imap::mailbox_eq(old, trimmed)) {
+                    deduped.push(trimmed.to_string());
+                }
+            }
+            deduped
+        })
+        .filter(|list| !list.is_empty());
+    let is_partial = requested_folders.is_some();
     let key = mail_ref::namespace(&account.id, account.receive_epoch);
     {
         let mut jobs = state.sidebar_count_jobs.lock().unwrap();
         if jobs.get(&key).is_some_and(|j| {
-            j.running || (force != Some(true) && j.at.elapsed() < Duration::from_secs(30))
+            j.running
+                || (!is_partial
+                    && force != Some(true)
+                    && j.last_full
+                        .is_some_and(|at| at.elapsed() < Duration::from_secs(30)))
         }) {
             return snapshot_for(&state, Some(&account_id)).map_err(err);
         }
+        let prev_full = jobs.get(&key).and_then(|j| j.last_full);
         jobs.insert(
             key.clone(),
             Refresh {
-                at: Instant::now(),
+                last_full: prev_full,
                 running: true,
             },
         );
     }
+    let mut completed_full = false;
     let outcome = async {
         let _permit = COUNT_NETWORK.acquire().await?;
-        let (current, secrets) = state.account(&account_id)?;
+        let (current, _) = state.account(&account_id)?;
         anyhow::ensure!(
             current.receive_epoch == account.receive_epoch,
             "收信服务器已更改，请重新读取数量"
         );
         let index = state.search_index()?.clone();
-        let mut session =
-            imap::login_with_proxy(&current, &secrets.password, secrets.proxy_password()).await?;
-        let folders = imap::list_folders(&mut session).await?;
+        let cached_catalog = state
+            .folders
+            .lock()
+            .unwrap()
+            .get(&account.id)
+            .cloned()
+            .or_else(|| {
+                index
+                    .catalog_folders(&account.id, account.receive_epoch)
+                    .ok()
+            })
+            .unwrap_or_default();
+
+        // Fast path: partial refresh on already-cataloged folders skips `LIST` completely.
+        if let Some(subset) = requested_folders
+            .as_ref()
+            .filter(|_| !cached_catalog.is_empty())
+        {
+            let targets: Vec<String> = subset
+                .iter()
+                .map(|want| {
+                    cached_catalog
+                        .iter()
+                        .find(|f| imap::mailbox_eq(&f.path, want))
+                        .map(|f| f.path.clone())
+                        .unwrap_or_else(|| want.clone())
+                })
+                .collect();
+            let account_id_ref = account.id.clone();
+            let epoch = account.receive_epoch;
+            let index_for_lane = index.clone();
+            let statuses = state
+                .with_bg(&account_id, move |c, acct| {
+                    Box::pin(async move {
+                        anyhow::ensure!(
+                            acct.receive_epoch == epoch,
+                            "收信服务器已更改，请重新读取数量"
+                        );
+                        let mut out = Vec::with_capacity(targets.len());
+                        let mut first_error = None;
+                        for path in targets {
+                            let rev = index_for_lane.sidebar_status_revision(
+                                &account_id_ref,
+                                epoch,
+                                &path,
+                            )?;
+                            match status(&mut c.s, &path).await {
+                                Ok((validity, total)) => out.push((path, validity, total, rev)),
+                                Err(error) => {
+                                    let disconnected =
+                                        download_protocol::connection_problem(&error);
+                                    if first_error.is_none() {
+                                        first_error = Some(error);
+                                    }
+                                    if disconnected {
+                                        return Err(first_error.unwrap());
+                                    }
+                                }
+                            }
+                        }
+                        Ok((out, first_error))
+                    })
+                })
+                .await?;
+            let (rows, first_error) = statuses;
+            {
+                let _gate = state.account_gate(&account_id).read_owned().await;
+                anyhow::ensure!(
+                    state.configured_account(&account_id)?.receive_epoch == account.receive_epoch,
+                    "收信服务器已更改，请重新读取数量"
+                );
+                for (path, validity, total, revision) in rows {
+                    index.record_sidebar_status_if_current(
+                        &account.id,
+                        account.receive_epoch,
+                        &path,
+                        validity,
+                        total,
+                        revision,
+                    )?;
+                }
+            }
+            if let Some(error) = first_error {
+                return Err(error);
+            }
+            return Ok(());
+        }
+
+        // Full refresh (or uncataloged account): reuse `with_bg` and `LIST-STATUS` (1 RTT when supported).
+        let mut pre_revisions = HashMap::new();
+        for f in &cached_catalog {
+            if let Ok(rev) =
+                index.sidebar_status_revision(&account.id, account.receive_epoch, &f.path)
+            {
+                pre_revisions.insert(f.path.clone(), rev);
+            }
+        }
+        let account_id_ref = account.id.clone();
+        let epoch = account.receive_epoch;
+        let index_for_lane = index.clone();
+        let subset_filter = requested_folders.clone();
+        let (listed_folders, collected_statuses, first_error) = state
+            .with_bg(&account_id, move |c, acct| {
+                Box::pin(async move {
+                    anyhow::ensure!(
+                        acct.receive_epoch == epoch,
+                        "收信服务器已更改，请重新读取数量"
+                    );
+                    let (folders, inline_statuses) =
+                        imap::list_folders_with_status(&mut c.s).await?;
+                    let targets: Vec<String> = match &subset_filter {
+                        Some(subset) => folders
+                            .iter()
+                            .filter(|f| subset.iter().any(|w| imap::mailbox_eq(&f.path, w)))
+                            .map(|f| f.path.clone())
+                            .collect(),
+                        None => folders.iter().map(|f| f.path.clone()).collect(),
+                    };
+                    let mut rows = Vec::with_capacity(targets.len());
+                    let mut first_error = None;
+                    for path in targets {
+                        if let Some(&(_, validity, total)) = inline_statuses
+                            .iter()
+                            .find(|(name, _, _)| imap::mailbox_eq(name, &path))
+                        {
+                            let rev = pre_revisions.get(&path).copied().unwrap_or((0, 0));
+                            rows.push((path, validity, total, rev));
+                            continue;
+                        }
+                        let rev = index_for_lane.sidebar_status_revision(
+                            &account_id_ref,
+                            epoch,
+                            &path,
+                        )?;
+                        match status(&mut c.s, &path).await {
+                            Ok((validity, total)) => rows.push((path, validity, total, rev)),
+                            Err(error) => {
+                                let disconnected = download_protocol::connection_problem(&error);
+                                if first_error.is_none() {
+                                    first_error = Some(error);
+                                }
+                                if disconnected {
+                                    return Err(first_error.unwrap());
+                                }
+                            }
+                        }
+                    }
+                    Ok((folders, rows, first_error))
+                })
+            })
+            .await?;
+
         {
             let _gate = state.account_gate(&account_id).read_owned().await;
             anyhow::ensure!(
                 state.configured_account(&account_id)?.receive_epoch == account.receive_epoch,
                 "收信服务器已更改，请重新读取数量"
             );
-            index.save_folders(&account.id, account.receive_epoch, &folders)?;
+            index.save_folders(&account.id, account.receive_epoch, &listed_folders)?;
             state
                 .folders
                 .lock()
                 .unwrap()
-                .insert(account.id.clone(), folders.clone());
-        }
-        let mut first_error = None;
-        for folder in folders {
-            let revision =
-                index.sidebar_status_revision(&account.id, account.receive_epoch, &folder.path)?;
-            match status(&mut session, &folder.path).await {
-                Ok((validity, total)) => {
-                    let _gate = state.account_gate(&account_id).read_owned().await;
-                    anyhow::ensure!(
-                        state.configured_account(&account_id)?.receive_epoch
-                            == account.receive_epoch,
-                        "收信服务器已更改，请重新读取数量"
-                    );
-                    index.record_sidebar_status_if_current(
-                        &account.id,
-                        account.receive_epoch,
-                        &folder.path,
-                        validity,
-                        total,
-                        revision,
-                    )?;
-                }
-                Err(error) => {
-                    let disconnected = download_protocol::connection_problem(&error);
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                    if disconnected {
-                        break;
-                    }
-                }
+                .insert(account.id.clone(), listed_folders);
+            for (path, validity, total, revision) in collected_statuses {
+                index.record_sidebar_status_if_current(
+                    &account.id,
+                    account.receive_epoch,
+                    &path,
+                    validity,
+                    total,
+                    revision,
+                )?;
             }
         }
-        let _ = timeout(Duration::from_secs(2), session.logout()).await;
         if let Some(error) = first_error {
             return Err(error);
         }
+        completed_full = !is_partial;
         Ok(())
     }
     .await;
     if let Some(job) = state.sidebar_count_jobs.lock().unwrap().get_mut(&key) {
         job.running = false;
-        job.at = Instant::now();
+        if completed_full {
+            job.last_full = Some(Instant::now());
+        }
     }
     // Aggregate once for the whole round, including folders fetched before a later failure.
     // This avoids repeatedly scanning every folder and reading local draft MIME for each STATUS.

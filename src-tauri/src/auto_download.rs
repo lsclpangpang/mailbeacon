@@ -44,6 +44,14 @@ impl std::fmt::Display for MailboxIdentityChanged {
 }
 impl std::error::Error for MailboxIdentityChanged {}
 
+/// 信头前置筛选结论：无需正文即可确定保存/跳过，或需要继续拉取完整原文检查正文关键词。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterDecision {
+    Save,
+    Skip,
+    NeedBody,
+}
+
 /// 单值枚举保证黑名单和白名单不能同时启用；旧账号默认不过滤。
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -211,6 +219,91 @@ impl Settings {
                 || self.directory != next.directory
                 || self.filter_mode != next.filter_mode
                 || (next.filter_mode != FilterMode::None && rules_changed))
+    }
+
+    /// 仅根据邮件头字节执行前置过滤短路判定，避免先下载几十 MB 附件再按主题/发件人丢弃。
+    pub fn decide_from_headers(&self, raw_header: &[u8]) -> Result<FilterDecision> {
+        if self.filter_mode == FilterMode::None {
+            return Ok(FilterDecision::Save);
+        }
+        let active = self.active_filter()?;
+        let keywords = |values: &[String]| {
+            values
+                .iter()
+                .map(|word| word.to_lowercase())
+                .collect::<Vec<_>>()
+        };
+        let any = active.keyword_scope == KeywordScope::Any;
+        let subject_words = keywords(if any {
+            &active.keywords
+        } else {
+            &active.field_keywords.subject
+        });
+        let sender_words = keywords(if any {
+            &active.keywords
+        } else {
+            &active.field_keywords.sender
+        });
+        let recipient_words = keywords(&active.field_keywords.recipient);
+        let body_words = keywords(if any {
+            &active.keywords
+        } else {
+            &active.field_keywords.body
+        });
+        let parse_body = !body_words.is_empty();
+        let fixed = crate::mime::fix_headers(raw_header);
+        let message = MessageParser::default()
+            .parse_headers(&fixed)
+            .ok_or_else(|| anyhow!("无法解析邮件头以检查下载关键词"))?;
+        let matches_text = |text: &str, words: &[String]| {
+            let text = text.to_lowercase();
+            words.iter().any(|word| text.contains(word))
+        };
+        let matches_addresses = |addresses: Option<&Address<'_>>, words: &[String]| {
+            addresses.is_some_and(|addresses| {
+                addresses.iter().any(|address| {
+                    address.name().is_some_and(|name| matches_text(name, words))
+                        || address
+                            .address()
+                            .is_some_and(|address| matches_text(address, words))
+                })
+            })
+        };
+        let header_matched = message
+            .subject()
+            .is_some_and(|subject| matches_text(subject, &subject_words))
+            || matches_addresses(message.from(), &sender_words)
+            || (!any
+                && message
+                    .all_to()
+                    .chain(message.all_cc())
+                    .chain(message.all_bcc())
+                    .any(|addresses| matches_addresses(Some(addresses), &recipient_words)));
+        if !parse_body {
+            return Ok(match self.filter_mode {
+                FilterMode::Whitelist => {
+                    if header_matched {
+                        FilterDecision::Save
+                    } else {
+                        FilterDecision::Skip
+                    }
+                }
+                FilterMode::Blacklist => {
+                    if header_matched {
+                        FilterDecision::Skip
+                    } else {
+                        FilterDecision::Save
+                    }
+                }
+                FilterMode::None => FilterDecision::Save,
+            });
+        }
+        match self.filter_mode {
+            FilterMode::Blacklist if header_matched => Ok(FilterDecision::Skip),
+            FilterMode::Whitelist if header_matched => Ok(FilterDecision::Save),
+            FilterMode::Blacklist | FilterMode::Whitelist => Ok(FilterDecision::NeedBody),
+            FilterMode::None => Ok(FilterDecision::Save),
+        }
     }
 
     /// 在写文件前按活动范围匹配；字段之间及每个字段的关键词之间均为任意命中。
@@ -435,6 +528,7 @@ where
 }
 
 /// PEEK 读取原文不改变未读标记；精确确认删除竞争后才跳过已消失的邮件。
+#[cfg(test)]
 pub async fn raw_message<T>(s: &mut async_imap::Session<T>, uid: u32) -> Result<Option<Vec<u8>>>
 where
     T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
@@ -541,11 +635,25 @@ pub(crate) fn archived_uids(dir: &Path, account_id: &str, uid_validity: u32) -> 
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct ArchiveRecord {
     version: u32,
     identity: String,
     filename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+}
+
+fn records_compatible(existing: &ArchiveRecord, incoming: &ArchiveRecord) -> bool {
+    existing.version == incoming.version
+        && existing.identity == incoming.identity
+        && existing.filename == incoming.filename
+        && (existing.size.is_none() || incoming.size.is_none() || existing.size == incoming.size)
+        && (existing.sha256.is_none()
+            || incoming.sha256.is_none()
+            || existing.sha256 == incoming.sha256)
 }
 
 fn sync_directory(dir: &Path) -> Result<()> {
@@ -556,7 +664,25 @@ fn sync_directory(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn index_directory(parent: &Path, name: &str) -> Result<PathBuf> {
+/// 批量归档保存结束后统一刷新目录项与索引子目录持久化。
+pub(crate) fn sync_archive_directories(dir: &Path) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let index = dir.join(".mailpulse-index");
+    if existing_plain_directory(&index)? {
+        for sub in ["names", "identities"] {
+            let child = index.join(sub);
+            if existing_plain_directory(&child)? {
+                sync_directory(&child)?;
+            }
+        }
+        sync_directory(&index)?;
+    }
+    sync_directory(dir)
+}
+
+fn index_directory_opts(parent: &Path, name: &str, sync_parent: bool) -> Result<PathBuf> {
     let path = parent.join(name);
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -565,7 +691,11 @@ fn index_directory(parent: &Path, name: &str) -> Result<PathBuf> {
         builder.mode(0o700);
     }
     match builder.create(&path) {
-        Ok(()) => sync_directory(parent)?,
+        Ok(()) => {
+            if sync_parent {
+                sync_directory(parent)?;
+            }
+        }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error).context("无法创建邮件下载索引"),
     }
@@ -574,6 +704,10 @@ fn index_directory(parent: &Path, name: &str) -> Result<PathBuf> {
         bail!("邮件下载索引不是普通文件夹：{}", path.display());
     }
     Ok(path)
+}
+
+fn index_directory(parent: &Path, name: &str) -> Result<PathBuf> {
+    index_directory_opts(parent, name, true)
 }
 
 fn read_record(path: &Path) -> Result<Option<ArchiveRecord>> {
@@ -594,18 +728,36 @@ fn read_record(path: &Path) -> Result<Option<ArchiveRecord>> {
         || record.filename.chars().any(char::is_control)
         || !record.filename.ends_with(".eml")
         || Path::new(&record.filename).components().count() != 1
+        || record
+            .sha256
+            .as_ref()
+            .is_some_and(|h| h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
     {
         bail!("邮件下载索引包含无效文件名或版本：{}", path.display());
     }
     Ok(Some(record))
 }
 
-fn publish_record(path: &Path, record: &ArchiveRecord) -> Result<()> {
+fn publish_record_opts(path: &Path, record: &ArchiveRecord, sync_parent: bool) -> Result<()> {
     if let Some(existing) = read_record(path)? {
-        if existing != *record {
+        if !records_compatible(&existing, record) {
             bail!("邮件下载索引身份冲突，已保留原文件：{}", path.display());
         }
-        return sync_directory(path.parent().unwrap());
+        if existing != *record && (record.size.is_some() || record.sha256.is_some()) {
+            let merged = ArchiveRecord {
+                version: existing.version,
+                identity: existing.identity,
+                filename: existing.filename,
+                size: record.size.or(existing.size),
+                sha256: record.sha256.clone().or(existing.sha256),
+            };
+            crate::durable_fs::atomic_write(path, &serde_json::to_vec(&merged)?)?;
+        }
+        return if sync_parent {
+            sync_directory(path.parent().unwrap())
+        } else {
+            Ok(())
+        };
     }
     let parent = path.parent().unwrap();
     let mut temporary = tempfile::Builder::new()
@@ -616,13 +768,90 @@ fn publish_record(path: &Path, record: &ArchiveRecord) -> Result<()> {
     match temporary.persist_noclobber(path) {
         Ok(_) => {}
         Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if read_record(path)?.as_ref() != Some(record) {
+            let actual = read_record(path)?;
+            if !actual
+                .as_ref()
+                .is_some_and(|existing| records_compatible(existing, record))
+            {
                 bail!("邮件下载索引身份冲突，已保留原文件：{}", path.display());
             }
         }
         Err(error) => return Err(error.error).context("保存邮件下载索引失败"),
     }
-    sync_directory(parent)
+    if sync_parent {
+        sync_directory(parent)
+    } else {
+        Ok(())
+    }
+}
+
+/// 本地零网络快速核验已登记归档邮件：
+/// - 返回 `Ok(Some(true))`：本地文件存在、大小与 SHA-256 完全匹配，且通过当前过滤规则（计为 `Existing`）；
+/// - 返回 `Ok(Some(false))`：本地文件完整无篡改，但被当前继承过滤规则排除（计为 `Skipped`，原文件保留）；
+/// - 返回 `Ok(None)`：尚未建索引、旧版 v1 记录缺少摘要、文件缺失，或启用了过滤规则且需结合服务器判定；
+/// - 返回 `Err(_)`：无需过滤时发现索引损坏、符号链接或本地同名文件内容已被篡改（计为冲突失败）。
+pub(crate) fn verify_archived_local(
+    dir: &Path,
+    account_id: &str,
+    checkpoint: Checkpoint,
+    uid: u32,
+    filter: &Settings,
+) -> Result<Option<bool>> {
+    let index = dir.join(".mailpulse-index");
+    let identities = index.join("identities");
+    if !existing_plain_directory(&index)? || !existing_plain_directory(&identities)? {
+        return Ok(None);
+    }
+    let identity = archive_name(account_id, checkpoint, uid);
+    // 若仍存在尚未迁移的旧命名文件，走完整迁移路径
+    if plain_file(&dir.join(&identity))? {
+        return Ok(None);
+    }
+    let mapping = identities.join(format!("{identity}.json"));
+    let Some(record) = read_record(&mapping)? else {
+        return Ok(None);
+    };
+    if record.identity != identity {
+        bail!("邮件下载索引身份不一致：{}", mapping.display());
+    }
+    let (Some(expected_size), Some(expected_hash)) = (record.size, record.sha256.as_deref()) else {
+        return Ok(None);
+    };
+    let path = dir.join(&record.filename);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("无法读取已下载的邮件"),
+    };
+    if !metadata.is_file() || crate::private_fs::is_link(&metadata) {
+        if filter.filter_mode != FilterMode::None {
+            return Ok(None);
+        }
+        bail!("同名路径不是普通邮件文件，已停止写入：{}", path.display());
+    }
+    if metadata.len() != expected_size {
+        if filter.filter_mode != FilterMode::None {
+            return Ok(None);
+        }
+        bail!(
+            "同名邮件内容不一致，已保留原文件，请移走冲突文件后重试：{}",
+            path.display()
+        );
+    }
+    let bytes = fs::read(&path).context("无法核对已下载的邮件")?;
+    if !crate::attachment_index::raw_hash(&bytes).eq_ignore_ascii_case(expected_hash) {
+        if filter.filter_mode != FilterMode::None {
+            return Ok(None);
+        }
+        bail!(
+            "同名邮件内容不一致，已保留原文件，请移走冲突文件后重试：{}",
+            path.display()
+        );
+    }
+    if filter.filter_mode != FilterMode::None {
+        return Ok(Some(filter.should_save(&bytes)?));
+    }
+    Ok(Some(true))
 }
 
 fn verify_original(path: &Path, raw: &[u8]) -> Result<bool> {
@@ -653,10 +882,23 @@ pub(crate) fn save_atomic_with_status(
     uid: u32,
     raw: &[u8],
 ) -> Result<(PathBuf, bool)> {
+    save_atomic_with_options(dir, account_id, checkpoint, uid, raw, true)
+}
+
+pub(crate) fn save_atomic_with_options(
+    dir: &Path,
+    account_id: &str,
+    checkpoint: Checkpoint,
+    uid: u32,
+    raw: &[u8],
+    sync_dirs: bool,
+) -> Result<(PathBuf, bool)> {
     if !dir.is_dir() {
         bail!("下载目录已不存在，请恢复目录或修改设置");
     }
-    let index = index_directory(dir, ".mailpulse-index")?;
+    let raw_size = Some(raw.len() as u64);
+    let raw_sha256 = Some(crate::attachment_index::raw_hash(raw));
+    let index = index_directory_opts(dir, ".mailpulse-index", sync_dirs)?;
     let lock_path = index.join(".lock");
     if let Ok(metadata) = fs::symlink_metadata(&lock_path) {
         if !metadata.is_file() || crate::private_fs::is_link(&metadata) {
@@ -673,8 +915,8 @@ pub(crate) fn save_atomic_with_status(
     let lock = options.open(&lock_path).context("无法锁定邮件下载索引")?;
     lock.lock().context("无法锁定邮件下载索引")?;
     // 文件锁随句柄释放；多账号共享目录及多个进程均使用同一锁，崩溃不留下死锁。
-    let identities = index_directory(&index, "identities")?;
-    let names = index_directory(&index, "names")?;
+    let identities = index_directory_opts(&index, "identities", sync_dirs)?;
+    let names = index_directory_opts(&index, "names", sync_dirs)?;
     let identity = archive_name(account_id, checkpoint, uid);
     let legacy = dir.join(&identity);
     let legacy_claim = read_record(&names.join(format!("{identity}.json")))?;
@@ -685,11 +927,21 @@ pub(crate) fn save_atomic_with_status(
         false
     };
     let mapping_path = identities.join(format!("{identity}.json"));
-    let record = if let Some(record) = read_record(&mapping_path)? {
+    let record = if let Some(mut record) = read_record(&mapping_path)? {
         if record.identity != identity {
             bail!("邮件下载索引身份不一致，已保留现有文件");
         }
-        publish_record(&names.join(format!("{}.json", record.filename)), &record)?;
+        let path = dir.join(&record.filename);
+        // 先校验磁盘文件内容未冲突，再补全旧版记录的 size/sha256 元数据
+        let _ = verify_original(&path, raw)?;
+        record.size = raw_size;
+        record.sha256 = raw_sha256.clone();
+        publish_record_opts(
+            &names.join(format!("{}.json", record.filename)),
+            &record,
+            sync_dirs,
+        )?;
+        publish_record_opts(&mapping_path, &record, sync_dirs)?;
         record
     } else {
         let stem = crate::export::subject_stem(raw, uid);
@@ -702,11 +954,14 @@ pub(crate) fn save_atomic_with_status(
                     format!("{stem} ({number}).eml")
                 };
                 let claim = names.join(format!("{filename}.json"));
-                if let Some(reserved) = read_record(&claim)? {
+                if let Some(mut reserved) = read_record(&claim)? {
                     if reserved.identity == identity {
                         if reserved.filename != filename {
                             bail!("邮件下载名称预留与索引文件名不一致，已保留现有文件");
                         }
+                        reserved.size = raw_size;
+                        reserved.sha256 = raw_sha256.clone();
+                        publish_record_opts(&claim, &reserved, sync_dirs)?;
                         // 上次可能只完成了名称预留，尚未发布身份映射或邮件。
                         chosen = Some(reserved);
                         break;
@@ -722,14 +977,16 @@ pub(crate) fn save_atomic_with_status(
                     version: 1,
                     identity: identity.clone(),
                     filename,
+                    size: raw_size,
+                    sha256: raw_sha256.clone(),
                 };
-                publish_record(&claim, &record)?;
+                publish_record_opts(&claim, &record, sync_dirs)?;
                 chosen = Some(record);
                 break;
             }
             chosen.ok_or_else(|| anyhow!("无法分配邮件文件名"))
         })?;
-        publish_record(&mapping_path, &record)?;
+        publish_record_opts(&mapping_path, &record, sync_dirs)?;
         record
     };
     let path = dir.join(&record.filename);
@@ -749,9 +1006,14 @@ pub(crate) fn save_atomic_with_status(
             Err(error) => return Err(error.error).context("保存邮件文件失败"),
         }
     }
-    sync_directory(dir)?;
+    if sync_dirs {
+        sync_directory(dir)?;
+    }
     if legacy_exists && legacy != path {
         // 先确认新文件和索引已持久化，才移除已再次核对的旧名；中途崩溃可重试完成。
+        if !sync_dirs {
+            sync_directory(dir)?;
+        }
         verify_original(&legacy, raw)?;
         fs::remove_file(&legacy).context("迁移完成，但旧邮件文件未能清理，请重试")?;
         sync_directory(dir)?;
@@ -862,6 +1124,23 @@ async fn commit_async(
     .context("自动下载写入任务中断")?
 }
 
+pub(crate) fn cached_verified_raw(
+    disk: &crate::body_store::BodyStore,
+    namespace: &str,
+    folder: &str,
+    uid_validity: u32,
+    uid: u32,
+    expected_size: Option<u32>,
+) -> Option<Vec<u8>> {
+    let (raw, _) = disk.peek(namespace, folder, uid_validity, uid)?;
+    if expected_size.is_some_and(|sz| raw.len() != sz as usize) {
+        return None;
+    }
+    crate::offline::validate_cached_body(&raw)
+        .ok()
+        .map(|()| raw)
+}
+
 async fn download_batch(app: &AppHandle, account: &Account, s: &mut Imap) -> Result<bool> {
     let settings = &account.auto_download;
     let mut checkpoint = settings
@@ -877,6 +1156,44 @@ async fn download_batch(app: &AppHandle, account: &Account, s: &mut Imap) -> Res
             "正在保存新邮件…".into(),
         );
     }
+    let namespace = crate::mail_ref::namespace(&account.id, account.receive_epoch);
+    let body_store = app.state::<AppState>().body_store();
+    let mut local_raws = BTreeMap::new();
+    if let Some(disk) = &body_store
+        && !batch.uids.is_empty()
+    {
+        let disk = disk.clone();
+        let ns = namespace.clone();
+        let uids = batch.uids.clone();
+        let validity = checkpoint.uid_validity;
+        local_raws = tokio::task::spawn_blocking(move || {
+            let mut out = BTreeMap::new();
+            for uid in uids {
+                if let Some(raw) = cached_verified_raw(&disk, &ns, "INBOX", validity, uid, None) {
+                    out.insert(uid, raw);
+                }
+            }
+            out
+        })
+        .await
+        .context("读取本地邮件缓存中断")?;
+    }
+    let uncached_uids: Vec<u32> = batch
+        .uids
+        .iter()
+        .copied()
+        .filter(|uid| !local_raws.contains_key(uid))
+        .collect();
+    let probes = if !uncached_uids.is_empty() {
+        download_protocol::checked_message_probes(
+            s,
+            &uncached_uids,
+            settings.filter_mode != FilterMode::None,
+        )
+        .await?
+    } else {
+        std::collections::HashMap::new()
+    };
     for uid in batch.uids {
         // 设置可能在任何网络等待期间改变；写入时再次持锁检查。
         let still_current = app
@@ -891,7 +1208,35 @@ async fn download_batch(app: &AppHandle, account: &Account, s: &mut Imap) -> Res
         if !still_current {
             return Ok(false);
         }
-        let raw = raw_message(s, uid).await?;
+        if let Some(raw) = local_raws.remove(&uid) {
+            checkpoint.last_uid = uid;
+            if !commit_async(
+                app,
+                &account.id,
+                settings.revision,
+                checkpoint,
+                Some((uid, raw)),
+            )
+            .await?
+            {
+                return Ok(false);
+            }
+            continue;
+        }
+        let probe = probes.get(&uid);
+        if settings.filter_mode != FilterMode::None
+            && settings.rule_pending.get(&uid).is_none()
+            && let Some(header) = probe.and_then(|p| p.header.as_deref())
+            && settings.decide_from_headers(header)? == FilterDecision::Skip
+        {
+            checkpoint.last_uid = uid;
+            if !commit_async(app, &account.id, settings.revision, checkpoint, None).await? {
+                return Ok(false);
+            }
+            continue;
+        }
+        let raw = download_protocol::checked_raw_message_sized(s, uid, probe.and_then(|p| p.size))
+            .await?;
         checkpoint.last_uid = uid;
         if !commit_async(
             app,
@@ -921,7 +1266,13 @@ async fn download_batch(app: &AppHandle, account: &Account, s: &mut Imap) -> Res
     Ok(batch.more)
 }
 
-/// 常驻但低开销的独立工作任务：收件事件立即唤醒，错误与离线也会定时重试。
+async fn drop_idle_session(session: &mut Option<Imap>) {
+    if let Some(mut active) = session.take() {
+        let _ = tokio::time::timeout(Duration::from_secs(3), active.logout()).await;
+    }
+}
+
+/// 常驻但低开销的独立工作任务：收件事件立即唤醒，空闲时主动释放 IMAP 连接，错误与离线定时重试。
 pub async fn watch(app: AppHandle, id: String) {
     let state = app.state::<AppState>();
     let mut triggers = state.download_wake.subscribe();
@@ -939,6 +1290,7 @@ pub async fn watch(app: AppHandle, id: String) {
             }
             Ok(_) => {}
             Err(error) => {
+                drop_idle_session(&mut session).await;
                 let config = app
                     .state::<AppState>()
                     .store
@@ -966,6 +1318,7 @@ pub async fn watch(app: AppHandle, id: String) {
         let (account, secrets) = match account {
             Ok(value) => value,
             Err(error) => {
+                drop_idle_session(&mut session).await;
                 let config = app
                     .state::<AppState>()
                     .store
@@ -991,22 +1344,23 @@ pub async fn watch(app: AppHandle, id: String) {
         };
         let settings = &account.auto_download;
         if previous_revision != Some(settings.revision) {
-            session = None;
+            drop_idle_session(&mut session).await;
             previous_revision = Some(settings.revision);
             blocked_revision = None;
         }
         let mut more = false;
+        let mut retry_needed = false;
         if settings.enabled && blocked_revision != Some(settings.revision) {
             let result = async {
                 if session.is_none() {
-                    session = Some(
-                        imap::login_with_proxy(
-                            &account,
-                            &secrets.password,
-                            secrets.proxy_password(),
-                        )
-                        .await?,
-                    );
+                    let mut logged_in = imap::login_with_proxy(
+                        &account,
+                        &secrets.password,
+                        secrets.proxy_password(),
+                    )
+                    .await?;
+                    logged_in.get_mut().set_download_timeout(true);
+                    session = Some(logged_in);
                 }
                 download_batch(&app, &account, session.as_mut().unwrap()).await
             }
@@ -1038,6 +1392,7 @@ pub async fn watch(app: AppHandle, id: String) {
                 }
                 Err(error) => {
                     session = None;
+                    retry_needed = true;
                     emit_status(
                         &app,
                         &id,
@@ -1047,24 +1402,35 @@ pub async fn watch(app: AppHandle, id: String) {
                     );
                 }
             }
-        } else {
-            session = None;
         }
         if more {
             tokio::time::sleep(Duration::from_millis(25)).await;
             continue;
         }
-        // 其他账号的消息无需打断当前账号的定时重试。
-        let sleep = tokio::time::sleep(RETRY);
-        tokio::pin!(sleep);
-        loop {
-            tokio::select! {
-                _ = &mut sleep => break,
-                message = triggers.recv() => match message {
-                    Ok(account) if account != id => continue,
-                    _ => break,
-                },
-                _ = wake.recv() => { session = None; break; },
+        // 当前批次已全部处理完毕：立即登出释放 IMAP 连接，空闲期零连接零轮询。
+        drop_idle_session(&mut session).await;
+        if retry_needed {
+            let sleep = tokio::time::sleep(RETRY);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    _ = &mut sleep => break,
+                    message = triggers.recv() => match message {
+                        Ok(account) if account != id => continue,
+                        _ => break,
+                    },
+                    _ = wake.recv() => break,
+                }
+            }
+        } else {
+            loop {
+                tokio::select! {
+                    message = triggers.recv() => match message {
+                        Ok(account) if account != id => continue,
+                        _ => break,
+                    },
+                    _ = wake.recv() => break,
+                }
             }
         }
     }
@@ -2446,5 +2812,115 @@ mod tests {
             fs::write(ids.join(format!("{prefix}{name}.eml.json")), b"{}").unwrap();
         }
         assert_eq!(archived_uids(dir.path(), "a", 7), BTreeSet::from([1]));
+    }
+
+    #[test]
+    fn decide_from_headers_short_circuits_header_rules_without_body_fetch() {
+        let header = b"From: Billing <billing@corp.test>\r\nTo: me@corp.test\r\nSubject: Monthly Invoice #9\r\n\r\n";
+
+        // 1. FilterMode::None -> Save
+        assert_eq!(
+            Settings::default().decide_from_headers(header).unwrap(),
+            FilterDecision::Save
+        );
+
+        // 2. Header-only Fields Whitelist: decisive Save or Skip without body
+        let mut subject_white = Settings {
+            filter_mode: FilterMode::Whitelist,
+            keyword_scope: KeywordScope::Fields,
+            ..Default::default()
+        };
+        subject_white.field_keywords.subject = vec!["invoice".into()];
+        assert_eq!(
+            subject_white.decide_from_headers(header).unwrap(),
+            FilterDecision::Save
+        );
+        subject_white.field_keywords.subject = vec!["newsletter".into()];
+        assert_eq!(
+            subject_white.decide_from_headers(header).unwrap(),
+            FilterDecision::Skip
+        );
+
+        // 3. Any-scope Blacklist: header match immediately Skips; header miss NeedsBody
+        let any_black = Settings {
+            filter_mode: FilterMode::Blacklist,
+            keyword_scope: KeywordScope::Any,
+            keywords: vec!["billing@corp.test".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            any_black.decide_from_headers(header).unwrap(),
+            FilterDecision::Skip
+        );
+        let any_black_miss = Settings {
+            filter_mode: FilterMode::Blacklist,
+            keyword_scope: KeywordScope::Any,
+            keywords: vec!["secret-body-word".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            any_black_miss.decide_from_headers(header).unwrap(),
+            FilterDecision::NeedBody
+        );
+
+        // 4. Any-scope Whitelist: header match immediately Saves; header miss NeedsBody
+        let any_white = Settings {
+            filter_mode: FilterMode::Whitelist,
+            keyword_scope: KeywordScope::Any,
+            keywords: vec!["monthly".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            any_white.decide_from_headers(header).unwrap(),
+            FilterDecision::Save
+        );
+        let any_white_miss = Settings {
+            filter_mode: FilterMode::Whitelist,
+            keyword_scope: KeywordScope::Any,
+            keywords: vec!["only-in-body".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            any_white_miss.decide_from_headers(header).unwrap(),
+            FilterDecision::NeedBody
+        );
+    }
+
+    #[test]
+    fn verify_archived_local_validates_hash_supports_filters_and_detects_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let cp = Checkpoint {
+            uid_validity: 7,
+            last_uid: 2,
+        };
+        let raw1 = b"From: a@test\r\nSubject: Invoice 1\r\n\r\nbody one";
+        let raw2 = b"From: a@test\r\nSubject: Promo 2\r\n\r\nbody two";
+        let path1 = save_atomic(dir.path(), "acct", cp, 1, raw1).unwrap();
+        let _path2 = save_atomic(dir.path(), "acct", cp, 2, raw2).unwrap();
+
+        assert_eq!(
+            verify_archived_local(dir.path(), "acct", cp, 1, &Settings::default()).unwrap(),
+            Some(true)
+        );
+        let white = Settings {
+            filter_mode: FilterMode::Whitelist,
+            keyword_scope: KeywordScope::Any,
+            keywords: vec!["invoice".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            verify_archived_local(dir.path(), "acct", cp, 1, &white).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            verify_archived_local(dir.path(), "acct", cp, 2, &white).unwrap(),
+            Some(false)
+        );
+
+        // Same-length byte tampering must be caught by SHA-256!
+        let mut tampered = raw1.to_vec();
+        *tampered.last_mut().unwrap() ^= 0xff;
+        fs::write(&path1, &tampered).unwrap();
+        assert!(verify_archived_local(dir.path(), "acct", cp, 1, &Settings::default()).is_err());
     }
 }

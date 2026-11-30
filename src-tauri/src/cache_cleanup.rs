@@ -28,6 +28,7 @@ pub enum CacheKind {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct CacheEntry {
     pub kind: CacheKind,
     pub account: String,
@@ -43,6 +44,15 @@ pub struct CacheEntry {
 impl CacheEntry {
     pub fn matches(&self, cutoff: Option<i64>) -> bool {
         cutoff.is_none_or(|cutoff| self.date > 0 && self.date < cutoff)
+    }
+
+    pub fn last_accessed_ms(&self) -> Option<i64> {
+        self.paths
+            .iter()
+            .filter_map(|path| fs::symlink_metadata(path).ok())
+            .filter(|meta| meta.is_file() && !crate::private_fs::is_link(meta))
+            .filter_map(|meta| file_mtime_ms(&meta))
+            .max()
     }
 }
 
@@ -68,10 +78,17 @@ impl CleanupReport {
     }
 
     pub(crate) fn preview(entries: &[CacheEntry], cutoff: Option<i64>) -> Self {
+        Self::preview_filtered(entries, |entry| entry.matches(cutoff))
+    }
+
+    pub(crate) fn preview_filtered(
+        entries: &[CacheEntry],
+        mut should_remove: impl FnMut(&CacheEntry) -> bool,
+    ) -> Self {
         let mut report = Self::default();
         for entry in entries {
             report.unknown_date_count += u64::from(entry.date <= 0);
-            if entry.matches(cutoff) {
+            if should_remove(entry) {
                 report.count += 1;
                 report.bytes += entry.bytes;
             }
@@ -197,6 +214,143 @@ pub(crate) fn remove_entry(entry: &CacheEntry) -> CleanupReport {
     }
     result.removed_count = u64::from(removed_any && !failed);
     result
+}
+
+pub const INLINE_IMAGES_DIR: &str = "inline-images";
+const LEGACY_TEMP_INLINE_DIR: &str = "mailbeacon-images";
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Best-effort cleanup of legacy world-accessible `/tmp/mailbeacon-images` directory from older builds.
+pub(crate) fn sweep_legacy_temp_inline_images() {
+    let legacy = std::env::temp_dir().join(LEGACY_TEMP_INLINE_DIR);
+    let Ok(meta) = fs::symlink_metadata(&legacy) else {
+        return;
+    };
+    if crate::private_fs::is_link(&meta) || !meta.is_dir() {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(&legacy) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(fm) = fs::symlink_metadata(&p) {
+                if fm.is_file() && !crate::private_fs::is_link(&fm) {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir(&legacy);
+}
+
+/// Write an inline/remote image into app-private `<root>/inline-images/<sha256>.<ext>` (`0700` dir / `0600` file),
+/// deduplicating identical byte payloads by SHA-256.
+pub(crate) fn materialize_private_inline_image(
+    root: &Path,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<PathBuf> {
+    sweep_legacy_temp_inline_images();
+    let dir = root.join(INLINE_IMAGES_DIR);
+    crate::private_fs::create_private_dir(&dir)?;
+    let safe_ext: String = ext
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let final_ext = if safe_ext.is_empty() {
+        "png"
+    } else {
+        &safe_ext
+    };
+    let filename = format!("{}.{final_ext}", sha256_hex(bytes));
+    let path = dir.join(filename);
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        ensure!(
+            !crate::private_fs::is_link(&meta) && meta.is_file(),
+            "内嵌图片缓存路径异常"
+        );
+        if meta.len() == bytes.len() as u64 {
+            crate::private_fs::protect_file(&path)?;
+            let now = std::time::SystemTime::now();
+            let needs_touch = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_none_or(|age| age >= std::time::Duration::from_secs(60));
+            if needs_touch && let Ok(file) = fs::File::options().append(true).open(&path) {
+                let _ = file.set_modified(now);
+            }
+            return Ok(path);
+        }
+    }
+    crate::durable_fs::atomic_write(&path, bytes).context("写入私有图片缓存失败")?;
+    crate::private_fs::protect_file(&path)?;
+    Ok(path)
+}
+
+fn file_mtime_ms(meta: &fs::Metadata) -> Option<i64> {
+    let modified = meta.modified().ok()?;
+    let dur = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(dur.as_millis()).ok()
+}
+
+/// Clean materialized inline images under `<root>/inline-images`:
+/// - `cutoff: None` removes all regular files in `inline-images`;
+/// - `cutoff: Some(ms)` removes regular files whose mtime is older than `ms`.
+pub(crate) fn cleanup_inline_images(root: &Path, cutoff: Option<i64>) -> CleanupReport {
+    sweep_legacy_temp_inline_images();
+    let mut report = CleanupReport::default();
+    let dir = root.join(INLINE_IMAGES_DIR);
+    let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
+        return report;
+    };
+    if crate::private_fs::is_link(&dir_meta) || !dir_meta.is_dir() {
+        return report;
+    }
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return report;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if crate::private_fs::is_link(&meta) || !meta.is_file() {
+            continue;
+        }
+        let eligible = match cutoff {
+            None => true,
+            Some(cutoff_ms) => file_mtime_ms(&meta).is_some_and(|m| m > 0 && m < cutoff_ms),
+        };
+        if !eligible {
+            continue;
+        }
+        report.count += 1;
+        report.bytes += meta.len();
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                report.removed_count += 1;
+                report.freed_bytes += meta.len();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                report.failed_count += 1;
+            }
+        }
+    }
+    report
 }
 
 #[cfg(test)]
@@ -442,5 +596,25 @@ mod tests {
             .unwrap();
         assert_eq!(report.removed_count, 1);
         assert_eq!(fs::read(external).unwrap(), b"user archive");
+    }
+
+    #[test]
+    fn reused_inline_image_refreshes_stale_mtime_to_survive_sweep() {
+        let root = tempfile::tempdir().unwrap();
+        let img = materialize_private_inline_image(root.path(), "png", b"inline-bytes").unwrap();
+        let ten_days_ago =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 86_400);
+        fs::File::options()
+            .append(true)
+            .open(&img)
+            .unwrap()
+            .set_modified(ten_days_ago)
+            .unwrap();
+        // Viewing the mail again re-materializes the same image and refreshes mtime
+        materialize_private_inline_image(root.path(), "png", b"inline-bytes").unwrap();
+        let cutoff = chrono::Utc::now().timestamp_millis() - 7 * 86_400_000;
+        let report = cleanup_inline_images(root.path(), Some(cutoff));
+        assert_eq!(report.removed_count, 0);
+        assert!(img.exists());
     }
 }

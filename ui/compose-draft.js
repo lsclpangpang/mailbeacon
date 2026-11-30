@@ -101,6 +101,91 @@
     return `附件共 ${mb(total)} MB，超过 ${Math.round(max / 1024 / 1024)} MB 上限`;
   }
 
+  function attachmentNameSizeKey(item) {
+    const name = String(item?.name || "").trim().toLowerCase();
+    const size = item?.size;
+    if (!name || !Number.isFinite(size) || size < 0) return null;
+    return `${name}\0${size}`;
+  }
+
+  function dedupeIncomingAttachments(existingList = [], incomingList = []) {
+    const existing = Array.isArray(existingList) ? existingList : [];
+    const incoming = Array.isArray(incomingList) ? incomingList : [];
+    const seenKeys = new Set();
+    const seenNameSizes = new Set();
+    for (const item of existing) {
+      const normalized = item?.kind ? item : { kind: "file", token: item?.token, name: item?.name, size: item?.size };
+      seenKeys.add(attachmentKey(normalized));
+      const ns = attachmentNameSizeKey(normalized);
+      if (ns) seenNameSizes.add(ns);
+    }
+    const accepted = [];
+    const duplicates = [];
+    for (const raw of incoming) {
+      if (!raw) continue;
+      const item = raw.kind ? { ...raw } : { ...raw, kind: "file" };
+      const key = attachmentKey(item);
+      const ns = attachmentNameSizeKey(item);
+      if (seenKeys.has(key) || (ns && seenNameSizes.has(ns))) {
+        duplicates.push({ ...raw });
+      } else {
+        seenKeys.add(key);
+        if (ns) seenNameSizes.add(ns);
+        accepted.push({ ...raw });
+      }
+    }
+    return { accepted, duplicates };
+  }
+
+  function formatAttachmentBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n <= 0) return "0 B";
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) {
+      const kb = n / 1024;
+      return `${kb >= 10 ? Math.round(kb) : kb.toFixed(1).replace(/\.0$/, "")} KB`;
+    }
+    const mb = n / (1024 * 1024);
+    return Number.isInteger(mb) ? `${mb} MB` : `${mb.toFixed(1)} MB`;
+  }
+
+  function summarizeAttachments(list = [], limitBytes = 50 * 1024 * 1024) {
+    const items = Array.isArray(list) ? list : [];
+    const count = items.length;
+    const totalBytes = totalSize(items);
+    const formattedTotal = formatAttachmentBytes(totalBytes);
+    const formattedLimit = formatAttachmentBytes(limitBytes);
+    const overLimit = limitBytes > 0 && totalBytes > limitBytes;
+    const nearLimit = limitBytes > 0 && totalBytes >= limitBytes * 0.8;
+    const label = count > 0 ? `共 ${count} 个附件 · ${formattedTotal} / ${formattedLimit}` : "";
+    return { count, totalBytes, formattedTotal, formattedLimit, nearLimit, overLimit, label };
+  }
+
+  function stripQuotesAndSignature(plainText) {
+    const lines = String(plainText || "").replace(/\r\n?/g, "\n").split("\n");
+    const kept = [];
+    for (const line of lines) {
+      if (/^--\s*$/.test(line)) break;
+      if (/^-{5,}\s*(?:转发的邮件|Forwarded\s+message)/i.test(line)) break;
+      if (/^在\s+.+写道[:：]\s*$/.test(line) || /^On\s+.+wrote:\s*$/i.test(line)) break;
+      if (/^\s*>/.test(line)) continue;
+      kept.push(line);
+    }
+    return kept.join("\n");
+  }
+
+  function hasMissingAttachmentIntent(plainTextWithoutQuoteOrSignature, attachments = []) {
+    if (Array.isArray(attachments) && attachments.length > 0) return false;
+    const authored = stripQuotesAndSignature(plainTextWithoutQuoteOrSignature);
+    if (!authored.trim()) return false;
+    const scrubbed = authored
+      .replace(/(?:未附(?:上|带|加)?|没(?:有)?附(?:件|上|带)?|不含附件|无(?:需|须)?附件|无附件|不用附(?:件|上)|不附(?:上|带)?|暂不附(?:上|带)?|稍后附(?:上|发)?|另行附(?:上|发))/g, " ")
+      .replace(/\b(?:not\s+attached|no\s+attachments?|without\s+attachments?|nothing\s+attached)\b/gi, " ");
+    const zhCue = /(?:详见附件|请见附件|见附件|查收附件|查看附件|参阅附件|附件中|附件里|随信附上|特此附上|现附上|附上)/;
+    const enCue = /\b(?:see\s+attached|attached\s+files?|find\s+attached|please\s+find\s+the\s+attached|attached\s+herewith)\b/i;
+    return zhCue.test(scrubbed) || enCue.test(scrubbed);
+  }
+
   /** What the backend needs: tokens and message locations, no names or sizes. */
   const toRefs = (list) => list.map((a) => a.kind === "message"
     ? { kind: "message", accountId: a.accountId, receiveEpoch: a.receiveEpoch ?? 1, folder: a.folder, uid: a.uid, uidValidity: a.uidValidity ?? null, index: a.index }
@@ -152,7 +237,8 @@
 
   const api = {
     createAutosaver, attachmentKey, addAttachments, removeAttachment, totalSize,
-    limitMessage, toRefs, messageAttachments, draftFromView,
+    limitMessage, dedupeIncomingAttachments, summarizeAttachments, hasMissingAttachmentIntent,
+    toRefs, messageAttachments, draftFromView,
   };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.MailPulseDraft = api;

@@ -3,7 +3,15 @@
 
 use anyhow::{Result, anyhow, bail, ensure};
 use async_imap::Session;
-use std::future::Future;
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tokio::sync::{Notify, watch};
 
 use crate::{
     download_protocol::{ArchiveData, checked_command},
@@ -12,6 +20,269 @@ use crate::{
 };
 
 pub(crate) const CHUNK_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlightProgress {
+    pub received: u64,
+    pub total: Option<u32>,
+    pub resumed: u64,
+}
+
+type FlightKey = (String, String, u32, u32);
+type FlightOutcome = std::result::Result<(Arc<Vec<u8>>, i64), String>;
+
+struct FlightEntry {
+    progress_rx: watch::Receiver<FlightProgress>,
+    done_rx: watch::Receiver<Option<FlightOutcome>>,
+    promoted: Arc<AtomicBool>,
+    promote_notify: Arc<Notify>,
+}
+
+/// 按 `(namespace, folder, uid_validity, uid)` 合并同一封邮件的并发原文下载，
+/// 避免前景读信与后台预热/到达缓存并发踩删同一个 `.partial` 续传文件。
+#[derive(Clone, Default)]
+pub struct BodySingleflight {
+    flights: Arc<Mutex<HashMap<FlightKey, FlightEntry>>>,
+}
+
+pub enum FlightRole {
+    Leader(FlightLeader),
+    Follower(FlightFollower),
+}
+
+pub struct FlightLeader {
+    key: FlightKey,
+    flights: Arc<Mutex<HashMap<FlightKey, FlightEntry>>>,
+    progress_tx: watch::Sender<FlightProgress>,
+    done_tx: watch::Sender<Option<FlightOutcome>>,
+    promoted: Arc<AtomicBool>,
+    promote_notify: Arc<Notify>,
+    finished: bool,
+}
+
+#[allow(dead_code)]
+pub struct FlightFollower {
+    progress_rx: watch::Receiver<FlightProgress>,
+    done_rx: watch::Receiver<Option<FlightOutcome>>,
+    promoted: Arc<AtomicBool>,
+    promote_notify: Arc<Notify>,
+}
+
+fn flight_key(namespace: &str, folder: &str, uid_validity: u32, uid: u32) -> FlightKey {
+    let normalized = if folder.eq_ignore_ascii_case("INBOX") {
+        "INBOX".to_string()
+    } else {
+        folder.to_string()
+    };
+    (namespace.to_string(), normalized, uid_validity, uid)
+}
+
+#[allow(dead_code)]
+impl BodySingleflight {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn subscribe_progress(
+        &self,
+        namespace: &str,
+        folder: &str,
+        uid_validity: u32,
+        uid: u32,
+    ) -> Option<watch::Receiver<FlightProgress>> {
+        let key = flight_key(namespace, folder, uid_validity, uid);
+        self.flights
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(|entry| entry.progress_rx.clone())
+    }
+
+    pub fn acquire(
+        &self,
+        namespace: &str,
+        folder: &str,
+        uid_validity: u32,
+        uid: u32,
+        interactive: bool,
+    ) -> FlightRole {
+        let key = flight_key(namespace, folder, uid_validity, uid);
+        let mut guard = self.flights.lock().unwrap();
+        if let Some(entry) = guard.get(&key) {
+            if interactive && !entry.promoted.swap(true, Ordering::AcqRel) {
+                entry.promote_notify.notify_waiters();
+            }
+            return FlightRole::Follower(FlightFollower {
+                progress_rx: entry.progress_rx.clone(),
+                done_rx: entry.done_rx.clone(),
+                promoted: entry.promoted.clone(),
+                promote_notify: entry.promote_notify.clone(),
+            });
+        }
+        let (progress_tx, progress_rx) = watch::channel(FlightProgress::default());
+        let (done_tx, done_rx) = watch::channel(None);
+        let promoted = Arc::new(AtomicBool::new(interactive));
+        let promote_notify = Arc::new(Notify::new());
+        guard.insert(
+            key.clone(),
+            FlightEntry {
+                progress_rx,
+                done_rx,
+                promoted: promoted.clone(),
+                promote_notify: promote_notify.clone(),
+            },
+        );
+        FlightRole::Leader(FlightLeader {
+            key,
+            flights: self.flights.clone(),
+            progress_tx,
+            done_tx,
+            promoted,
+            promote_notify,
+            finished: false,
+        })
+    }
+
+    pub fn promote(&self, namespace: &str, folder: &str, uid_validity: u32, uid: u32) -> bool {
+        let key = flight_key(namespace, folder, uid_validity, uid);
+        let guard = self.flights.lock().unwrap();
+        let Some(entry) = guard.get(&key) else {
+            return false;
+        };
+        if !entry.promoted.swap(true, Ordering::AcqRel) {
+            entry.promote_notify.notify_waiters();
+        }
+        true
+    }
+
+    pub fn join_if_in_flight(
+        &self,
+        namespace: &str,
+        folder: &str,
+        uid_validity: u32,
+        uid: u32,
+        interactive: bool,
+    ) -> Option<FlightFollower> {
+        let key = flight_key(namespace, folder, uid_validity, uid);
+        let guard = self.flights.lock().unwrap();
+        let entry = guard.get(&key)?;
+        if interactive && !entry.promoted.swap(true, Ordering::AcqRel) {
+            entry.promote_notify.notify_waiters();
+        }
+        Some(FlightFollower {
+            progress_rx: entry.progress_rx.clone(),
+            done_rx: entry.done_rx.clone(),
+            promoted: entry.promoted.clone(),
+            promote_notify: entry.promote_notify.clone(),
+        })
+    }
+
+    pub fn is_in_flight(&self, namespace: &str, folder: &str, uid_validity: u32, uid: u32) -> bool {
+        let key = flight_key(namespace, folder, uid_validity, uid);
+        self.flights.lock().unwrap().contains_key(&key)
+    }
+}
+
+#[allow(dead_code)]
+impl FlightLeader {
+    pub fn is_promoted(&self) -> bool {
+        self.promoted.load(Ordering::Acquire)
+    }
+
+    pub async fn promoted(&self) {
+        if self.is_promoted() {
+            return;
+        }
+        let notified = self.promote_notify.notified();
+        if self.is_promoted() {
+            return;
+        }
+        notified.await;
+    }
+
+    pub fn report_progress(&self, received: u64, total: Option<u32>, resumed: u64) {
+        let _ = self.progress_tx.send(FlightProgress {
+            received,
+            total,
+            resumed,
+        });
+    }
+
+    pub fn subscribe_progress(&self) -> watch::Receiver<FlightProgress> {
+        self.progress_tx.subscribe()
+    }
+
+    pub fn finish(mut self, result: Result<(Vec<u8>, i64)>) -> Result<(Arc<Vec<u8>>, i64)> {
+        self.finished = true;
+        self.flights.lock().unwrap().remove(&self.key);
+        match result {
+            Ok((raw, date)) => {
+                let shared = Arc::new(raw);
+                let _ = self.done_tx.send(Some(Ok((shared.clone(), date))));
+                Ok((shared, date))
+            }
+            Err(error) => {
+                let msg = format!("{error:#}");
+                let _ = self.done_tx.send(Some(Err(msg)));
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for FlightLeader {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.flights.lock().unwrap().remove(&self.key);
+            let _ = self.done_tx.send(Some(Err("邮件下载已取消".into())));
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl FlightFollower {
+    pub fn promote(&self) {
+        if !self.promoted.swap(true, Ordering::AcqRel) {
+            self.promote_notify.notify_waiters();
+        }
+    }
+
+    pub fn subscribe_progress(&self) -> watch::Receiver<FlightProgress> {
+        self.progress_rx.clone()
+    }
+
+    pub async fn wait_with_progress(
+        mut self,
+        mut on_progress: impl FnMut(FlightProgress),
+    ) -> Result<(Arc<Vec<u8>>, i64)> {
+        let initial = *self.progress_rx.borrow_and_update();
+        if initial.received > 0 || initial.total.is_some() {
+            on_progress(initial);
+        }
+        loop {
+            if let Some(outcome) = self.done_rx.borrow_and_update().clone() {
+                return outcome.map_err(|msg| anyhow!("{msg}"));
+            }
+            tokio::select! {
+                changed = self.done_rx.changed() => {
+                    if changed.is_err() {
+                        bail!("邮件下载已中断");
+                    }
+                }
+                changed = self.progress_rx.changed() => {
+                    if changed.is_ok() {
+                        let current = *self.progress_rx.borrow_and_update();
+                        on_progress(current);
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn wait(self) -> Result<(Arc<Vec<u8>>, i64)> {
+        self.wait_with_progress(|_| {}).await
+    }
+}
 
 fn next_chunk_size(current: usize, elapsed: std::time::Duration) -> usize {
     if elapsed < std::time::Duration::from_secs(1) {
@@ -32,6 +303,7 @@ fn unsupported(error: &anyhow::Error) -> bool {
     })
 }
 
+#[cfg(test)]
 pub(crate) async fn fetch<T, F, Fut>(
     session: &mut Session<T>,
     uid: u32,
@@ -608,5 +880,71 @@ mod tests {
             .unwrap();
         assert_eq!(raw, b"mail");
         assert!(!commands.lock().unwrap()[2].contains("<0."));
+    }
+
+    #[tokio::test]
+    async fn singleflight_coalesces_concurrent_callers_promotes_and_streams_progress() {
+        let sf = BodySingleflight::new();
+        let leader = match sf.acquire("acct\u{1f}receive:1", "inbox", 7, 42, false) {
+            FlightRole::Leader(l) => l,
+            FlightRole::Follower(_) => panic!("first caller must be leader"),
+        };
+        assert!(!leader.is_promoted());
+        assert!(sf.is_in_flight("acct\u{1f}receive:1", "INBOX", 7, 42));
+
+        // Second concurrent interactive caller joins the same flight and promotes it
+        let follower = match sf.acquire("acct\u{1f}receive:1", "INBOX", 7, 42, true) {
+            FlightRole::Follower(f) => f,
+            FlightRole::Leader(_) => panic!("second caller must be follower"),
+        };
+        assert!(leader.is_promoted());
+        leader.promoted().await;
+
+        let seen_progress = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen_progress.clone();
+        let waiter = tokio::spawn(async move {
+            follower
+                .wait_with_progress(move |p| seen_clone.lock().unwrap().push(p))
+                .await
+                .unwrap()
+        });
+
+        tokio::task::yield_now().await;
+        leader.report_progress(64, Some(128), 0);
+        tokio::task::yield_now().await;
+        leader.report_progress(128, Some(128), 0);
+        let (leader_raw, leader_date) = leader
+            .finish(Ok((b"coalesced-body".to_vec(), 12345)))
+            .unwrap();
+
+        let (follower_raw, follower_date) = waiter.await.unwrap();
+        assert!(Arc::ptr_eq(&leader_raw, &follower_raw));
+        assert_eq!(&*follower_raw, b"coalesced-body");
+        assert_eq!(leader_date, 12345);
+        assert_eq!(follower_date, 12345);
+        assert!(!sf.is_in_flight("acct\u{1f}receive:1", "INBOX", 7, 42));
+        assert!(
+            seen_progress
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.total == Some(128))
+        );
+    }
+
+    #[tokio::test]
+    async fn singleflight_dropped_leader_unblocks_followers_without_deadlock() {
+        let sf = BodySingleflight::new();
+        let leader = match sf.acquire("acct", "INBOX", 7, 99, false) {
+            FlightRole::Leader(l) => l,
+            FlightRole::Follower(_) => panic!("expected leader"),
+        };
+        let follower = match sf.acquire("acct", "INBOX", 7, 99, false) {
+            FlightRole::Follower(f) => f,
+            FlightRole::Leader(_) => panic!("expected follower"),
+        };
+        drop(leader);
+        assert!(follower.wait().await.is_err());
+        assert!(!sf.is_in_flight("acct", "INBOX", 7, 99));
     }
 }

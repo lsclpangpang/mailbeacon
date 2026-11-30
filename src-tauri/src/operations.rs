@@ -7,7 +7,11 @@ use async_imap::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::Path, sync::Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Mutex,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -157,33 +161,108 @@ impl Journal {
     }
 }
 
-fn one_uid(values: &[UidSetMember]) -> Option<u32> {
-    match values {
-        [UidSetMember::Uid(uid)] if *uid > 0 => Some(*uid),
-        [UidSetMember::UidRange(r)] if r.start() == r.end() && *r.start() > 0 => Some(*r.start()),
-        _ => None,
+const MAX_BATCH_UIDS: usize = 250;
+const MAX_OPERATION_ITEMS: usize = 2000;
+
+fn expand_uid_members(values: &[UidSetMember], max_len: usize) -> Option<Vec<u32>> {
+    if values.is_empty() || max_len == 0 || max_len > MAX_OPERATION_ITEMS {
+        return None;
     }
+    let mut total: u64 = 0;
+    for member in values {
+        let len = match member {
+            UidSetMember::Uid(u) => {
+                if *u == 0 {
+                    return None;
+                }
+                1
+            }
+            UidSetMember::UidRange(r) => {
+                let (start, end) = (*r.start(), *r.end());
+                if start == 0 || end == 0 || start > end {
+                    return None;
+                }
+                u64::from(end) - u64::from(start) + 1
+            }
+        };
+        total = total.checked_add(len)?;
+        if total > max_len as u64 {
+            return None;
+        }
+    }
+    let mut out = Vec::with_capacity(total as usize);
+    let mut seen = HashSet::with_capacity(total as usize);
+    for member in values {
+        match member {
+            UidSetMember::Uid(u) => {
+                if !seen.insert(*u) {
+                    return None;
+                }
+                out.push(*u);
+            }
+            UidSetMember::UidRange(r) => {
+                for u in *r.start()..=*r.end() {
+                    if !seen.insert(u) {
+                        return None;
+                    }
+                    out.push(u);
+                }
+            }
+        }
+    }
+    Some(out)
 }
-fn copy_mapping(code: &ResponseCode<'_>, expected: u32) -> Option<(u32, u32)> {
+
+fn copy_mappings(code: &ResponseCode<'_>, expected: &[u32]) -> Option<(u32, HashMap<u32, u32>)> {
     match code {
         ResponseCode::CopyUid(validity, from, to)
-            if *validity > 0 && one_uid(from) == Some(expected) =>
+            if *validity > 0 && !expected.is_empty() && expected.len() <= MAX_OPERATION_ITEMS =>
         {
-            Some((*validity, one_uid(to)?))
+            let from_uids = expand_uid_members(from, expected.len())?;
+            let to_uids = expand_uid_members(to, expected.len())?;
+            if from_uids.is_empty() || from_uids.len() != to_uids.len() {
+                return None;
+            }
+            let expected_set: HashSet<u32> = expected.iter().copied().collect();
+            if from_uids.iter().any(|u| !expected_set.contains(u)) {
+                return None;
+            }
+            let map: HashMap<u32, u32> = from_uids.into_iter().zip(to_uids).collect();
+            Some((*validity, map))
         }
         _ => None,
     }
 }
+
+#[cfg(test)]
+fn copy_mapping(code: &ResponseCode<'_>, expected: u32) -> Option<(u32, u32)> {
+    let (validity, map) = copy_mappings(code, &[expected])?;
+    Some((validity, *map.get(&expected)?))
+}
+
+#[cfg(test)]
 #[derive(Default)]
 struct Reply {
     mapping: Option<(u32, u32)>,
     flags: Option<Vec<String>>,
 }
+
+#[derive(Default)]
+struct BatchReply {
+    mappings: Option<(u32, HashMap<u32, u32>)>,
+    flags_by_uid: HashMap<u32, Vec<String>>,
+}
+
 // Preserve tagged AND untagged COPYUID, but only after the matching tagged OK.
-async fn command<T: Stream>(s: &mut Session<T>, text: &str, uid: u32) -> Result<Reply> {
+async fn batch_command<T: Stream>(
+    s: &mut Session<T>,
+    text: &str,
+    expected_uids: &[u32],
+) -> Result<BatchReply> {
+    let expected_set: HashSet<u32> = expected_uids.iter().copied().collect();
     tokio::time::timeout(imap::OP_TIMEOUT, async {
         let tag = s.run_command(text).await?;
-        let mut reply = Reply::default();
+        let mut reply = BatchReply::default();
         loop {
             let next = s
                 .read_response()
@@ -199,7 +278,7 @@ async fn command<T: Stream>(s: &mut Session<T>, text: &str, uid: u32) -> Result<
                         bail!("服务器未确认操作成功：{outcome:?}");
                     }
                     if let Some(code) = &outcome.code {
-                        reply.mapping = copy_mapping(code, uid).or(reply.mapping);
+                        reply.mappings = copy_mappings(code, expected_uids).or(reply.mappings);
                     }
                     return Ok(reply);
                 }
@@ -212,26 +291,43 @@ async fn command<T: Stream>(s: &mut Session<T>, text: &str, uid: u32) -> Result<
                     outcome,
                 } => {
                     if let Some(code) = &outcome.code {
-                        reply.mapping = copy_mapping(code, uid).or(reply.mapping);
+                        reply.mappings = copy_mappings(code, expected_uids).or(reply.mappings);
                     }
                 }
-                Response::Fetch(_, attrs)
-                    if attrs
-                        .iter()
-                        .any(|a| matches!(a,AttributeValue::Uid(u) if *u == uid)) =>
-                {
-                    reply.flags = attrs.iter().find_map(|a| match a {
-                        AttributeValue::Flags(flags) => {
-                            Some(flags.iter().map(ToString::to_string).collect())
-                        }
+                Response::Fetch(_, attrs) => {
+                    let uid = attrs.iter().find_map(|a| match a {
+                        AttributeValue::Uid(u) if expected_set.contains(u) => Some(*u),
                         _ => None,
                     });
+                    if let Some(uid) = uid {
+                        let flags = attrs
+                            .iter()
+                            .find_map(|a| match a {
+                                AttributeValue::Flags(flags) => {
+                                    Some(flags.iter().map(ToString::to_string).collect())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        reply.flags_by_uid.insert(uid, flags);
+                    }
                 }
                 _ => {}
             }
         }
     })
     .await?
+}
+
+#[cfg(test)]
+async fn command<T: Stream>(s: &mut Session<T>, text: &str, uid: u32) -> Result<Reply> {
+    let mut batch = batch_command(s, text, &[uid]).await?;
+    Ok(Reply {
+        mapping: batch
+            .mappings
+            .and_then(|(v, m)| m.get(&uid).copied().map(|dst| (v, dst))),
+        flags: batch.flags_by_uid.remove(&uid),
+    })
 }
 async fn validity<T: Stream>(s: &mut Session<T>, folder: &str) -> Result<u32> {
     let result = tokio::time::timeout(
@@ -252,6 +348,7 @@ async fn validity<T: Stream>(s: &mut Session<T>, folder: &str) -> Result<u32> {
 }
 // Once a modifying command has been issued, any failure is conservatively unknown.
 // COPY + STORE + EXPUNGE can partially succeed even when a later command says NO.
+#[cfg(test)]
 async fn mutate<T: Stream>(
     s: &mut Session<T>,
     source: &MessageRef,
@@ -403,14 +500,20 @@ async fn mutate<T: Stream>(
 }
 
 #[derive(Debug)]
-struct MutationError(ItemResult);
-impl std::fmt::Display for MutationError {
+struct BatchMutationError(Vec<ItemResult>);
+impl std::fmt::Display for BatchMutationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0.message)
+        let msg = self
+            .0
+            .first()
+            .map(|r| r.message.as_str())
+            .unwrap_or("批量操作未确认完成");
+        write!(f, "{msg}")
     }
 }
-impl std::error::Error for MutationError {}
+impl std::error::Error for BatchMutationError {}
 
+#[cfg(test)]
 async fn mutate_indexed<T: Stream>(
     session: &mut Session<T>,
     index: Option<&crate::search_index::SearchIndex>,
@@ -468,101 +571,782 @@ async fn mutate_indexed<T: Stream>(
     outcome
 }
 
-async fn run_item(
-    state: &AppState,
-    request: &Request,
-    source: &MessageRef,
-    undo: Option<&Undo>,
-) -> ItemResult {
-    // The account gate is held from identity validation through the durable checkpoint.
-    let account = match state.account(&source.account_id) {
-        Ok((a, _)) => a,
-        Err(e) => return ItemResult::new(source, "failed", e),
-    };
-    if account.receive_epoch != source.receive_epoch {
-        return ItemResult::new(source, "failed", "收信服务器已变化，请刷新后重新选择");
+/// Execute a homogeneous group `(account_id, receive_epoch, folder, uid_validity)` in `O(1)`
+/// IMAP round-trips (`<= MAX_BATCH_UIDS` per command) while preserving exact per-UID safety.
+/// Returns `(results, Option<(selected_folder, selected_validity)>, connection_healthy)`.
+async fn mutate_batch<T: Stream>(
+    s: &mut Session<T>,
+    sources: &[MessageRef],
+    epoch: u64,
+    action: &str,
+    value: Option<bool>,
+    target: Option<&str>,
+    confirmed: bool,
+    expected_target_validity: Option<u32>,
+    cached_selected_validity: Option<u32>,
+) -> (Vec<ItemResult>, Option<(String, u32)>, bool) {
+    if sources.is_empty() {
+        return (Vec::new(), None, true);
     }
-    if state.is_pop3(&source.account_id).unwrap_or(false) {
-        if request.action == "seen" && source.folder == "INBOX" && source.uid > 0 {
-            if let Some(value) = request.value {
-                return match state
-                    .pop3_mailbox(&source.account_id)
-                    .set_read_confirmed(&[source.uid], value)
-                    .await
-                {
-                    Ok(()) => ItemResult::new(source, "succeeded", "已保存本地已读状态"),
-                    Err(e) => ItemResult::new(source, "failed", format!("{e:#}")),
-                };
+    for src in sources {
+        if let Err(e) = src.validate() {
+            return (
+                sources
+                    .iter()
+                    .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
+                    .collect(),
+                None,
+                true,
+            );
+        }
+        if src.receive_epoch != epoch {
+            return (
+                sources
+                    .iter()
+                    .map(|m| ItemResult::new(m, "failed", "账户收信服务器已变化，请刷新后重新选择"))
+                    .collect(),
+                None,
+                true,
+            );
+        }
+    }
+    let folder = &sources[0].folder;
+    let expected_validity = sources[0].uid_validity;
+
+    // 1. Optional undo target UIDVALIDITY check (forces re-selecting source afterwards).
+    let mut reuse_selected = cached_selected_validity;
+    if let Some(expected) = expected_target_validity {
+        let Some(target_folder) = target else {
+            return (
+                sources
+                    .iter()
+                    .map(|m| ItemResult::new(m, "failed", "缺少撤销目标"))
+                    .collect(),
+                None,
+                true,
+            );
+        };
+        reuse_selected = None;
+        match validity(s, target_folder).await {
+            Ok(actual) => {
+                if actual != expected {
+                    return (
+                        sources
+                            .iter()
+                            .map(|m| ItemResult::new(m, "failed", "原文件夹已被替换，无法安全撤销"))
+                            .collect(),
+                        Some((target_folder.to_string(), actual)),
+                        true,
+                    );
+                }
+            }
+            Err(e) => {
+                let healthy = !download_protocol::connection_problem(&e);
+                return (
+                    sources
+                        .iter()
+                        .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
+                        .collect(),
+                    None,
+                    healthy,
+                );
             }
         }
-        return ItemResult::new(source, "failed", "POP3 不支持此操作");
     }
-    let src = source.clone();
+
+    // 2. Ensure source mailbox is selected with matching UIDVALIDITY (0 RTT when already selected).
+    let (actual_validity, mut selected_after) = match reuse_selected {
+        Some(v) if v == expected_validity => (v, Some((folder.clone(), v))),
+        _ => match validity(s, folder).await {
+            Ok(v) => (v, Some((folder.clone(), v))),
+            Err(e) => {
+                let healthy = !download_protocol::connection_problem(&e);
+                return (
+                    sources
+                        .iter()
+                        .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
+                        .collect(),
+                    None,
+                    healthy,
+                );
+            }
+        },
+    };
+    if let Err(e) = sources[0].validate_current(epoch, actual_validity) {
+        return (
+            sources
+                .iter()
+                .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
+                .collect(),
+            selected_after,
+            true,
+        );
+    }
+
+    // Pre-validate action parameters once for the whole batch.
+    if action == "seen" || action == "flagged" {
+        if value.is_none() {
+            return (
+                sources
+                    .iter()
+                    .map(|m| ItemResult::new(m, "failed", "缺少标记值"))
+                    .collect(),
+                selected_after,
+                true,
+            );
+        }
+    } else {
+        if target.is_none() && !confirmed {
+            return (
+                sources
+                    .iter()
+                    .map(|m| ItemResult::new(m, "failed", "彻底删除前需要确认；尚未删除邮件"))
+                    .collect(),
+                selected_after,
+                true,
+            );
+        }
+        if let Some(target_folder) = target {
+            if imap::mailbox_eq(folder, target_folder) {
+                return (
+                    sources
+                        .iter()
+                        .map(|m| ItemResult::new(m, "failed", "邮件已在目标文件夹"))
+                        .collect(),
+                    selected_after,
+                    true,
+                );
+            }
+            if let Err(e) = download_protocol::quoted_mailbox(target_folder) {
+                return (
+                    sources
+                        .iter()
+                        .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
+                        .collect(),
+                    selected_after,
+                    true,
+                );
+            }
+        }
+    }
+
+    // Query capabilities once for move/delete batches.
+    let can_move = if action == "seen" || action == "flagged" {
+        false
+    } else {
+        match tokio::time::timeout(imap::OP_TIMEOUT, s.capabilities()).await {
+            Ok(Ok(caps)) => {
+                let can_move = caps.has_str("MOVE");
+                let uidplus = caps.has_str("UIDPLUS");
+                if (target.is_none() || !can_move) && !uidplus {
+                    return (
+                        sources
+                            .iter()
+                            .map(|m| {
+                                ItemResult::new(m, "failed", "服务器无法按单封安全删除，已停止操作")
+                            })
+                            .collect(),
+                        selected_after,
+                        true,
+                    );
+                }
+                can_move
+            }
+            Ok(Err(e)) => {
+                return (
+                    sources
+                        .iter()
+                        .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
+                        .collect(),
+                    None,
+                    false,
+                );
+            }
+            Err(_) => {
+                return (
+                    sources
+                        .iter()
+                        .map(|m| ItemResult::new(m, "failed", "读取服务器能力超时"))
+                        .collect(),
+                    None,
+                    false,
+                );
+            }
+        }
+    };
+
+    let mut all_results = Vec::with_capacity(sources.len());
+    let mut healthy = true;
+    for (chunk_idx, chunk) in sources.chunks(MAX_BATCH_UIDS).enumerate() {
+        if !healthy {
+            all_results.extend(chunk.iter().map(|m| {
+                ItemResult::new(
+                    m,
+                    "failed",
+                    "前序批次连接异常中断，尚未执行本批邮件；请刷新后重试",
+                )
+            }));
+            let _ = chunk_idx;
+            continue;
+        }
+        let (chunk_results, chunk_healthy) =
+            mutate_chunk(s, chunk, action, value, target, can_move).await;
+        if !chunk_healthy {
+            healthy = false;
+            selected_after = None;
+        }
+        all_results.extend(chunk_results);
+    }
+    (all_results, selected_after, healthy)
+}
+
+async fn mutate_chunk<T: Stream>(
+    s: &mut Session<T>,
+    chunk: &[MessageRef],
+    action: &str,
+    value: Option<bool>,
+    target: Option<&str>,
+    can_move: bool,
+) -> (Vec<ItemResult>, bool) {
+    let uids: Vec<u32> = chunk.iter().map(|m| m.uid).collect();
+    let set = imap::uid_set(&uids);
+    let preflight = match batch_command(s, &format!("UID FETCH {set} (UID FLAGS)"), &uids).await {
+        Ok(r) => r,
+        Err(e) => {
+            let healthy = !download_protocol::connection_problem(&e);
+            return (
+                chunk
+                    .iter()
+                    .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
+                    .collect(),
+                healthy,
+            );
+        }
+    };
+
+    let mut results: Vec<Option<ItemResult>> = vec![None; chunk.len()];
+    let mut active_indices = Vec::with_capacity(chunk.len());
+    for (idx, src) in chunk.iter().enumerate() {
+        if preflight.flags_by_uid.contains_key(&src.uid) {
+            active_indices.push(idx);
+        } else {
+            results[idx] = Some(ItemResult::new(src, "failed", "原邮件已不存在，请刷新列表"));
+        }
+    }
+    if active_indices.is_empty() {
+        return (results.into_iter().map(|r| r.unwrap()).collect(), true);
+    }
+
+    if action == "seen" || action == "flagged" {
+        let desired = value.unwrap_or(false);
+        let flag = if action == "seen" {
+            "\\Seen"
+        } else {
+            "\\Flagged"
+        };
+        let mut need_store = Vec::new();
+        for idx in active_indices {
+            let src = &chunk[idx];
+            let has_flag = preflight
+                .flags_by_uid
+                .get(&src.uid)
+                .is_some_and(|f| f.iter().any(|x| x.eq_ignore_ascii_case(flag)));
+            if has_flag == desired {
+                results[idx] = Some(ItemResult::new(src, "succeeded", "已完成"));
+            } else {
+                need_store.push(idx);
+            }
+        }
+        if need_store.is_empty() {
+            return (results.into_iter().map(|r| r.unwrap()).collect(), true);
+        }
+        let store_uids: Vec<u32> = need_store.iter().map(|&i| chunk[i].uid).collect();
+        let store_set = imap::uid_set(&store_uids);
+        let op = if desired { "+" } else { "-" };
+        if let Err(e) = batch_command(
+            s,
+            &format!("UID STORE {store_set} {op}FLAGS.SILENT ({flag})"),
+            &store_uids,
+        )
+        .await
+        {
+            let msg = format!("{e:#}");
+            for idx in need_store {
+                results[idx] = Some(ItemResult::new(&chunk[idx], "unknown", &msg));
+            }
+            return (
+                results.into_iter().map(|r| r.unwrap()).collect(),
+                !download_protocol::connection_problem(&e),
+            );
+        }
+        let after = match batch_command(
+            s,
+            &format!("UID FETCH {store_set} (UID FLAGS)"),
+            &store_uids,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                for idx in need_store {
+                    results[idx] = Some(ItemResult::new(&chunk[idx], "unknown", &msg));
+                }
+                return (
+                    results.into_iter().map(|r| r.unwrap()).collect(),
+                    !download_protocol::connection_problem(&e),
+                );
+            }
+        };
+        for idx in need_store {
+            let src = &chunk[idx];
+            match after.flags_by_uid.get(&src.uid) {
+                None => {
+                    results[idx] = Some(ItemResult::new(src, "unknown", "标记后邮件已消失"));
+                }
+                Some(flags) if flags.iter().any(|x| x.eq_ignore_ascii_case(flag)) != desired => {
+                    results[idx] = Some(ItemResult::new(
+                        src,
+                        "unknown",
+                        "服务器未保留请求的标记，请刷新核对",
+                    ));
+                }
+                Some(_) => {
+                    results[idx] = Some(ItemResult::new(src, "succeeded", "已完成"));
+                }
+            }
+        }
+        return (results.into_iter().map(|r| r.unwrap()).collect(), true);
+    }
+
+    // Move / Copy+Delete / Permanent Delete path
+    let active_uids: Vec<u32> = active_indices.iter().map(|&i| chunk[i].uid).collect();
+    let active_set = imap::uid_set(&active_uids);
+    let mut copy_map: Option<(u32, HashMap<u32, u32>)> = None;
+    let mut delete_indices = active_indices.clone();
+
+    if let Some(target_folder) = target {
+        let mailbox = download_protocol::quoted_mailbox(target_folder).unwrap();
+        let verb = if can_move { "MOVE" } else { "COPY" };
+        let reply = match batch_command(
+            s,
+            &format!("UID {verb} {active_set} {mailbox}"),
+            &active_uids,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                for idx in active_indices {
+                    results[idx] = Some(ItemResult::new(&chunk[idx], "unknown", &msg));
+                }
+                return (
+                    results.into_iter().map(|r| r.unwrap()).collect(),
+                    !download_protocol::connection_problem(&e),
+                );
+            }
+        };
+        let Some((dest_validity, map)) = reply.mappings else {
+            let msg = if can_move {
+                "服务器未返回可靠的移动编号，结果待确认；请刷新目标文件夹核对，勿重复操作"
+            } else {
+                "服务器未返回可靠的复制编号，副本可能已建立；已保留原邮件，请核对后再处理"
+            };
+            for idx in active_indices {
+                results[idx] = Some(ItemResult::new(&chunk[idx], "unknown", msg));
+            }
+            return (results.into_iter().map(|r| r.unwrap()).collect(), true);
+        };
+        // Only UIDs with verified COPYUID receipts proceed to source deletion/verification.
+        let mut verified = Vec::with_capacity(active_indices.len());
+        for idx in active_indices {
+            if map.contains_key(&chunk[idx].uid) {
+                verified.push(idx);
+            } else {
+                let msg = if can_move {
+                    "服务器未返回该邮件的移动编号，结果待确认；请刷新目标文件夹核对，勿重复操作"
+                } else {
+                    "服务器未返回该邮件的复制编号，已保留原邮件，请核对后再处理"
+                };
+                results[idx] = Some(ItemResult::new(&chunk[idx], "unknown", msg));
+            }
+        }
+        copy_map = Some((dest_validity, map));
+        delete_indices = verified;
+    }
+
+    if delete_indices.is_empty() {
+        return (results.into_iter().map(|r| r.unwrap()).collect(), true);
+    }
+    let delete_uids: Vec<u32> = delete_indices.iter().map(|&i| chunk[i].uid).collect();
+    let delete_set = imap::uid_set(&delete_uids);
+
+    if target.is_none() || !can_move {
+        if let Err(e) = batch_command(
+            s,
+            &format!("UID STORE {delete_set} +FLAGS.SILENT (\\Deleted)"),
+            &delete_uids,
+        )
+        .await
+        {
+            let msg = format!("{e:#}");
+            for idx in delete_indices {
+                results[idx] = Some(ItemResult::new(&chunk[idx], "unknown", &msg));
+            }
+            return (
+                results.into_iter().map(|r| r.unwrap()).collect(),
+                !download_protocol::connection_problem(&e),
+            );
+        }
+        if let Err(e) = batch_command(s, &format!("UID EXPUNGE {delete_set}"), &delete_uids).await {
+            let msg = format!("{e:#}");
+            for idx in delete_indices {
+                results[idx] = Some(ItemResult::new(&chunk[idx], "unknown", &msg));
+            }
+            return (
+                results.into_iter().map(|r| r.unwrap()).collect(),
+                !download_protocol::connection_problem(&e),
+            );
+        }
+    }
+
+    let after = match batch_command(
+        s,
+        &format!("UID FETCH {delete_set} (UID FLAGS)"),
+        &delete_uids,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("{e:#}");
+            for idx in delete_indices {
+                results[idx] = Some(ItemResult::new(&chunk[idx], "unknown", &msg));
+            }
+            return (
+                results.into_iter().map(|r| r.unwrap()).collect(),
+                !download_protocol::connection_problem(&e),
+            );
+        }
+    };
+
+    for idx in delete_indices {
+        let src = &chunk[idx];
+        if after.flags_by_uid.contains_key(&src.uid) {
+            results[idx] = Some(ItemResult::new(
+                src,
+                "unknown",
+                "服务器未移除原邮件，请刷新核对，勿重复操作",
+            ));
+        } else {
+            let undo = target.and_then(|folder| {
+                let (uid_validity, map) = copy_map.as_ref()?;
+                let &dst_uid = map.get(&src.uid)?;
+                Some(Undo {
+                    original: src.clone(),
+                    destination: MessageRef {
+                        folder: folder.into(),
+                        uid_validity: *uid_validity,
+                        uid: dst_uid,
+                        ..src.clone()
+                    },
+                })
+            });
+            results[idx] = Some(ItemResult {
+                undo,
+                ..ItemResult::new(src, "succeeded", "已完成")
+            });
+        }
+    }
+    (results.into_iter().map(|r| r.unwrap()).collect(), true)
+}
+
+async fn mutate_batch_indexed<T: Stream>(
+    session: &mut Session<T>,
+    index: Option<&crate::search_index::SearchIndex>,
+    sources: &[MessageRef],
+    epoch: u64,
+    action: &str,
+    value: Option<bool>,
+    target: Option<&str>,
+    confirmed: bool,
+    expected_target_validity: Option<u32>,
+    cached_selected_validity: Option<u32>,
+) -> (Vec<ItemResult>, Option<(String, u32)>, bool) {
+    let (mut outcomes, selected_after, healthy) = mutate_batch(
+        session,
+        sources,
+        epoch,
+        action,
+        value,
+        target,
+        confirmed,
+        expected_target_validity,
+        cached_selected_validity,
+    )
+    .await;
+    let Some(first) = sources.first() else {
+        return (outcomes, selected_after, healthy);
+    };
+    if matches!(action, "seen" | "flagged") {
+        let succeeded_uids: Vec<u32> = outcomes
+            .iter()
+            .filter(|o| o.status == "succeeded")
+            .map(|o| o.source.uid)
+            .collect();
+        if !succeeded_uids.is_empty() {
+            if let Some(index) = index {
+                match index.confirm_source_flags_batch(
+                    &first.account_id,
+                    first.receive_epoch,
+                    &first.folder,
+                    first.uid_validity,
+                    &succeeded_uids,
+                    (action == "seen").then_some(value.unwrap_or(false)),
+                    (action == "flagged").then_some(value.unwrap_or(false)),
+                ) {
+                    Ok(revision) => {
+                        for item in &mut outcomes {
+                            if item.status == "succeeded" {
+                                item.flags_revision = Some(revision);
+                            }
+                        }
+                    }
+                    Err(error) => eprintln!("更新批量标记后的索引失败：{error:#}"),
+                }
+            }
+        }
+    } else {
+        let any_unknown = outcomes.iter().any(|o| o.status == "unknown");
+        let succeeded_uids: Vec<u32> = outcomes
+            .iter()
+            .filter(|o| o.status == "succeeded")
+            .map(|o| o.source.uid)
+            .collect();
+        if (any_unknown || !succeeded_uids.is_empty())
+            && let Some(index) = index
+        {
+            let namespace = crate::mail_ref::namespace(&first.account_id, first.receive_epoch);
+            if any_unknown {
+                if let Err(error) = index.invalidate_folder(&namespace, &first.folder) {
+                    eprintln!("失效移动后的源索引失败：{error:#}");
+                }
+            } else {
+                for &uid in &succeeded_uids {
+                    if let Err(error) =
+                        index.remove_confirmed(&namespace, &first.folder, first.uid_validity, uid)
+                    {
+                        eprintln!("更新移动后的源索引失败：{error:#}");
+                        break;
+                    }
+                }
+            }
+            if let Some(folder) = target {
+                if let Err(error) = index.invalidate_folder(&namespace, folder) {
+                    eprintln!("失效移动后的目标索引失败：{error:#}");
+                }
+            }
+        }
+    }
+    (outcomes, selected_after, healthy)
+}
+
+async fn run_group(
+    state: &AppState,
+    request: &Request,
+    sources: &[MessageRef],
+    expected_target_validity: Option<u32>,
+) -> Vec<ItemResult> {
+    let Some(first) = sources.first() else {
+        return Vec::new();
+    };
+    let account = match state.account(&first.account_id) {
+        Ok((a, _)) => a,
+        Err(e) => {
+            return sources
+                .iter()
+                .map(|s| ItemResult::new(s, "failed", &e))
+                .collect();
+        }
+    };
+    if account.receive_epoch != first.receive_epoch {
+        return sources
+            .iter()
+            .map(|s| ItemResult::new(s, "failed", "收信服务器已变化，请刷新后重新选择"))
+            .collect();
+    }
+    if state.is_pop3(&first.account_id).unwrap_or(false) {
+        if request.action == "seen"
+            && first.folder == "INBOX"
+            && sources.iter().all(|s| s.uid > 0)
+            && let Some(value) = request.value
+        {
+            let uids: Vec<u32> = sources.iter().map(|s| s.uid).collect();
+            return match state
+                .pop3_mailbox(&first.account_id)
+                .set_read_confirmed(&uids, value)
+                .await
+            {
+                Ok(()) => sources
+                    .iter()
+                    .map(|s| ItemResult::new(s, "succeeded", "已保存本地已读状态"))
+                    .collect(),
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    sources
+                        .iter()
+                        .map(|s| ItemResult::new(s, "failed", &msg))
+                        .collect()
+                }
+            };
+        }
+        return sources
+            .iter()
+            .map(|s| ItemResult::new(s, "failed", "POP3 不支持此操作"))
+            .collect();
+    }
+
+    let group_sources = sources.to_vec();
     let req = request.clone();
-    let expected = undo.map(|u| u.original.uid_validity);
     let index = state.search_index().ok().cloned();
+    let cached_folders = state
+        .folders
+        .lock()
+        .unwrap()
+        .get(&first.account_id)
+        .cloned()
+        .or_else(|| {
+            index.as_ref().and_then(|i| {
+                i.catalog_folders(&first.account_id, account.receive_epoch)
+                    .ok()
+            })
+        })
+        .unwrap_or_default();
+    let account_id = first.account_id.clone();
+
     let result = state
-        .with_cmd(&source.account_id, move |c, acct| {
+        .with_cmd(&account_id, move |c, acct| {
             Box::pin(async move {
-                c.selected = None; // mutate SELECTs both folders, never leave the lane's cached selection stale.
+                let mut refreshed_folders: Option<Vec<crate::imap::Folder>> = None;
                 let target = if req.action == "seen" || req.action == "flagged" {
                     None
                 } else {
-                    let folders = imap::list_folders(&mut c.s).await?;
-                    crate::resolve_move_target(
-                        &folders,
-                        &src.folder,
-                        &req.action,
-                        req.target.as_deref(),
-                    )?
+                    match (!cached_folders.is_empty()).then(|| {
+                        crate::resolve_move_target(
+                            &cached_folders,
+                            &group_sources[0].folder,
+                            &req.action,
+                            req.target.as_deref(),
+                        )
+                    }) {
+                        Some(Ok(resolved)) => resolved,
+                        _ => {
+                            let fresh = imap::list_folders(&mut c.s).await?;
+                            let resolved = crate::resolve_move_target(
+                                &fresh,
+                                &group_sources[0].folder,
+                                &req.action,
+                                req.target.as_deref(),
+                            )?;
+                            refreshed_folders = Some(fresh);
+                            resolved
+                        }
+                    }
                 };
-                let result = mutate_indexed(
+                let cached_selected = c
+                    .selected
+                    .as_ref()
+                    .filter(|sel| imap::mailbox_eq(&sel.folder, &group_sources[0].folder))
+                    .map(|sel| sel.uid_validity);
+                let (outcomes, selected_after, healthy) = mutate_batch_indexed(
                     &mut c.s,
                     index.as_deref(),
-                    &src,
+                    &group_sources,
                     acct.receive_epoch,
                     &req.action,
                     req.value,
                     target.as_deref(),
                     req.permanent_confirmed,
-                    expected,
+                    expected_target_validity,
+                    cached_selected,
                 )
                 .await;
-                if result.status != "succeeded" {
-                    return Err(MutationError(result).into());
+                match selected_after {
+                    Some((sel_folder, sel_validity)) => c.set_selected(sel_folder, sel_validity),
+                    None => c.clear_selected(),
                 }
-                Ok(result)
+                if !healthy {
+                    return Err(BatchMutationError(outcomes).into());
+                }
+                Ok((outcomes, refreshed_folders))
             })
         })
         .await;
+
     match result {
-        Ok(outcome) => {
-            if !matches!(request.action.as_str(), "seen" | "flagged") {
-                let namespace =
-                    crate::mail_ref::namespace(&source.account_id, source.receive_epoch);
-                let disk = {
-                    let mut cache = state.bodies.lock().unwrap();
-                    cache.retain(|((account, folder, _, uid), _)| {
-                        !(account == &namespace && folder == &source.folder && *uid == source.uid)
-                    });
-                    cache.disk.clone()
-                };
-                if let Some(disk) = disk {
-                    disk.remove(&namespace, &source.folder, Some(&[source.uid]));
+        Ok((outcomes, refreshed_folders)) => {
+            if let Some(fresh) = refreshed_folders {
+                if let Ok(index) = state.search_index() {
+                    let _ = index.save_folders(&first.account_id, first.receive_epoch, &fresh);
                 }
-                if source.folder.eq_ignore_ascii_case("INBOX") {
-                    if let Some(live) = state.live.lock().unwrap().get_mut(&source.account_id) {
-                        crate::remove_moved_inbox(live, &[source.uid]);
+                state
+                    .folders
+                    .lock()
+                    .unwrap()
+                    .insert(first.account_id.clone(), fresh);
+            }
+            if !matches!(request.action.as_str(), "seen" | "flagged") {
+                let moved_uids: Vec<u32> = outcomes
+                    .iter()
+                    .filter(|o| o.status == "succeeded")
+                    .map(|o| o.source.uid)
+                    .collect();
+                if !moved_uids.is_empty() {
+                    let moved_set: HashSet<u32> = moved_uids.iter().copied().collect();
+                    let namespace =
+                        crate::mail_ref::namespace(&first.account_id, first.receive_epoch);
+                    let disk = {
+                        let mut cache = state.bodies.lock().unwrap();
+                        cache.retain(|((account, folder, _, uid), _)| {
+                            !(account == &namespace
+                                && folder == &first.folder
+                                && moved_set.contains(uid))
+                        });
+                        cache.disk.clone()
+                    };
+                    if let Some(disk) = disk {
+                        disk.remove(&namespace, &first.folder, Some(&moved_uids));
+                    }
+                    if first.folder.eq_ignore_ascii_case("INBOX") {
+                        if let Some(live) = state.live.lock().unwrap().get_mut(&first.account_id) {
+                            crate::remove_moved_inbox(live, &moved_uids);
+                        }
                     }
                 }
             }
-            outcome
+            outcomes
         }
         Err(e) => e
-            .downcast_ref::<MutationError>()
+            .downcast_ref::<BatchMutationError>()
             .map(|e| e.0.clone())
-            .unwrap_or_else(|| ItemResult::new(source, "failed", format!("{e:#}"))),
+            .unwrap_or_else(|| {
+                let msg = format!("{e:#}");
+                sources
+                    .iter()
+                    .map(|s| ItemResult::new(s, "failed", &msg))
+                    .collect()
+            }),
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct GroupKey {
+    account_id: String,
+    receive_epoch: u64,
+    folder: String,
+    uid_validity: u32,
+    expected_target_validity: Option<u32>,
 }
 
 async fn execute(state: &AppState, request: Request, undo: &[Undo]) -> Result<Outcome> {
@@ -589,18 +1373,44 @@ async fn execute(state: &AppState, request: Request, undo: &[Undo]) -> Result<Ou
         undo_token: None,
         expires_at: 0,
     };
+
+    // Group items sharing (account_id, receive_epoch, folder, uid_validity, expected_target_validity)
+    // while preserving each item's exact slot in `outcome.items`.
+    let mut group_order: Vec<GroupKey> = Vec::new();
+    let mut groups: HashMap<GroupKey, Vec<(usize, MessageRef)>> = HashMap::new();
     for (i, source) in request.items.iter().enumerate() {
+        let expected_target_validity = undo
+            .iter()
+            .find(|u| u.destination == *source)
+            .map(|u| u.original.uid_validity);
+        let key = GroupKey {
+            account_id: source.account_id.clone(),
+            receive_epoch: source.receive_epoch,
+            folder: source.folder.clone(),
+            uid_validity: source.uid_validity,
+            expected_target_validity,
+        };
+        let entry = groups.entry(key.clone());
+        if matches!(entry, std::collections::hash_map::Entry::Vacant(_)) {
+            group_order.push(key);
+        }
+        entry.or_default().push((i, source.clone()));
+    }
+
+    for key in group_order {
+        let Some(entries) = groups.remove(&key) else {
+            continue;
+        };
         // The account repair writer cannot change credentials/endpoints during a mutation.
-        let _guard = state.account_gate(&source.account_id).read_owned().await;
-        outcome.items[i] = run_item(
-            state,
-            &request,
-            source,
-            undo.iter().find(|u| u.destination == *source),
-        )
-        .await;
+        let _guard = state.account_gate(&key.account_id).read_owned().await;
+        let sources: Vec<MessageRef> = entries.iter().map(|(_, s)| s.clone()).collect();
+        let results = run_group(state, &request, &sources, key.expected_target_validity).await;
+        for ((idx, _), item_result) in entries.into_iter().zip(results) {
+            outcome.items[idx] = item_result;
+        }
         journal.save(&outcome, false)?;
     }
+
     if undo.is_empty() && outcome.items.iter().any(|m| m.undo.is_some()) {
         outcome.undo_token = Some(request.operation_id.clone());
         outcome.expires_at = chrono::Utc::now().timestamp_millis() + 10_000;
@@ -625,18 +1435,38 @@ pub async fn undo_mail_operation(
         .take_undo(&token, chrono::Utc::now().timestamp_millis())
         .map_err(crate::err)?;
     let mut outcomes = Vec::new();
-    // Different source folders require separate requests, but each receipt is consumed once.
-    for (i, receipt) in receipts.iter().enumerate() {
+    // Batch receipts that share destination folder & original target folder into a single request.
+    let mut batch_order: Vec<(String, u64, String, u32, String, u32)> = Vec::new();
+    let mut batches: HashMap<(String, u64, String, u32, String, u32), Vec<Undo>> = HashMap::new();
+    for receipt in receipts {
+        let key = (
+            receipt.destination.account_id.clone(),
+            receipt.destination.receive_epoch,
+            receipt.destination.folder.clone(),
+            receipt.destination.uid_validity,
+            receipt.original.folder.clone(),
+            receipt.original.uid_validity,
+        );
+        let entry = batches.entry(key.clone());
+        if matches!(entry, std::collections::hash_map::Entry::Vacant(_)) {
+            batch_order.push(key);
+        }
+        entry.or_default().push(receipt);
+    }
+    for (i, key) in batch_order.into_iter().enumerate() {
+        let Some(group) = batches.remove(&key) else {
+            continue;
+        };
         let request = Request {
             operation_id: format!("undo:{token}:{i}"),
             action: "move".into(),
-            items: vec![receipt.destination.clone()],
+            items: group.iter().map(|r| r.destination.clone()).collect(),
             value: None,
-            target: Some(receipt.original.folder.clone()),
+            target: Some(key.4),
             permanent_confirmed: false,
         };
         outcomes.extend(
-            execute(&state, request, std::slice::from_ref(receipt))
+            execute(&state, request, &group)
                 .await
                 .map_err(crate::err)?
                 .items,
@@ -1347,5 +2177,128 @@ mod tests {
         .await;
         assert_eq!(result.status, "unknown");
         assert!(result.undo.is_none());
+    }
+
+    #[test]
+    fn batch_copyuid_expands_ranges_and_rejects_unbounded_or_mismatched_sets() {
+        use async_imap::imap_proto::{ResponseCode, rfc4315::UidSetMember};
+        let (_, map) = copy_mappings(
+            &ResponseCode::CopyUid(
+                9,
+                vec![UidSetMember::UidRange(1..=3), UidSetMember::Uid(7)],
+                vec![UidSetMember::UidRange(101..=104)],
+            ),
+            &[1, 2, 3, 7],
+        )
+        .unwrap();
+        assert_eq!(map.get(&1), Some(&101));
+        assert_eq!(map.get(&3), Some(&103));
+        assert_eq!(map.get(&7), Some(&104));
+
+        // DoS guard: 1..=u32::MAX must be rejected before allocating.
+        assert!(
+            copy_mappings(
+                &ResponseCode::CopyUid(
+                    9,
+                    vec![UidSetMember::UidRange(1..=u32::MAX)],
+                    vec![UidSetMember::UidRange(1..=u32::MAX)],
+                ),
+                &[1, 2],
+            )
+            .is_none()
+        );
+        // Unexpected UID outside `expected` must be rejected.
+        assert!(
+            copy_mappings(
+                &ResponseCode::CopyUid(
+                    9,
+                    vec![UidSetMember::UidRange(1..=3)],
+                    vec![UidSetMember::UidRange(11..=13)],
+                ),
+                &[1, 2],
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_flag_and_archive_execute_in_constant_round_trips_for_twenty_messages() {
+        let index = crate::search_index::SearchIndex::in_memory().unwrap();
+        let server =
+            crate::test_imap::state("IMAP4rev1 MOVE UIDPLUS", &[("INBOX", 7), ("Archive", 9)]);
+        let mut sources = Vec::new();
+        for uid in 1..=20 {
+            server.lock().unwrap().add(
+                "INBOX",
+                &format!("Subject: batch-{uid}\r\n\r\nbody-{uid}"),
+                &[],
+            );
+            sources.push(MessageRef {
+                account_id: "a".into(),
+                receive_epoch: 1,
+                folder: "INBOX".into(),
+                uid_validity: 7,
+                uid,
+            });
+        }
+        index_headers(&index, &server, "INBOX").await;
+        let mut session = crate::test_imap::session(server.clone()).await;
+        server.lock().unwrap().commands.clear();
+        // 1) Batch mark seen across 20 messages (cached_selected_validity = None -> 1 SELECT + 1 FETCH + 1 STORE + 1 FETCH = 4 commands!)
+        let (seen_outcomes, selected, healthy) = mutate_batch_indexed(
+            &mut session,
+            Some(&index),
+            &sources,
+            1,
+            "seen",
+            Some(true),
+            None,
+            false,
+            None,
+            None,
+        )
+        .await;
+        assert!(healthy);
+        assert_eq!(selected, Some(("INBOX".into(), 7)));
+        assert!(seen_outcomes.iter().all(|o| o.status == "succeeded"));
+        let seen_cmds = server.lock().unwrap().commands.len();
+        assert!(
+            seen_cmds <= 4,
+            "20-message flag batch must take <= 4 IMAP commands, got {seen_cmds}"
+        );
+
+        server.lock().unwrap().commands.clear();
+        // 2) Batch archive across 20 messages reusing selected INBOX (0 SELECT + 1 CAPABILITY + 1 FETCH + 1 MOVE + 1 FETCH = 4 commands!)
+        let (move_outcomes, _, healthy) = mutate_batch_indexed(
+            &mut session,
+            Some(&index),
+            &sources,
+            1,
+            "archive",
+            None,
+            Some("Archive"),
+            false,
+            None,
+            Some(7),
+        )
+        .await;
+        assert!(healthy);
+        assert_eq!(move_outcomes.len(), 20);
+        for (i, out) in move_outcomes.iter().enumerate() {
+            assert_eq!(out.status, "succeeded");
+            let undo = out
+                .undo
+                .as_ref()
+                .expect("each moved item gets COPYUID undo");
+            assert_eq!(undo.original.uid, (i + 1) as u32);
+            assert_eq!(undo.destination.folder, "Archive");
+            assert_eq!(undo.destination.uid_validity, 9);
+            assert_eq!(undo.destination.uid, (i + 1) as u32);
+        }
+        let move_cmds = server.lock().unwrap().commands.len();
+        assert!(
+            move_cmds <= 4,
+            "20-message archive batch reusing SELECT must take <= 4 IMAP commands, got {move_cmds}"
+        );
     }
 }

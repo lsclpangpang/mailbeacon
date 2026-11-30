@@ -42,6 +42,63 @@ fn automatic_policy_matches(current_days: u32, expected_days: Option<u32>) -> bo
     expected_days.is_none_or(|expected| expected > 0 && current_days == expected)
 }
 
+const AUTO_ACTIVE_PROTECT_MS: i64 = 7 * 86_400_000;
+
+fn auto_cleanup_protected(last_accessed_ms: Option<i64>, is_flagged: bool, now_ms: i64) -> bool {
+    is_flagged
+        || last_accessed_ms
+            .is_some_and(|ms| ms > 0 && ms >= now_ms.saturating_sub(AUTO_ACTIVE_PROTECT_MS))
+}
+
+fn flagged_keys_for_account(state: &AppState, id: &str, epoch: u64) -> HashSet<Key> {
+    let Ok(index) = &state.search_index else {
+        return HashSet::new();
+    };
+    let mut folders = vec!["INBOX".to_string()];
+    if let Ok(saved) = index.catalog_folders(id, epoch) {
+        for folder in saved {
+            if !folders.iter().any(|f| f == &folder.path) {
+                folders.push(folder.path);
+            }
+        }
+    }
+    let targets: Vec<search_index::SearchTarget> = folders
+        .into_iter()
+        .map(|folder| search_index::SearchTarget {
+            account_id: id.to_string(),
+            receive_epoch: epoch,
+            folder,
+        })
+        .collect();
+    let mut out = HashSet::new();
+    let mut cursor = None;
+    for _ in 0..20 {
+        let Ok(page) = index.search_page(&search_index::SearchRequest {
+            targets: targets.clone(),
+            flagged_only: true,
+            page_size: 500,
+            cursor,
+            ..Default::default()
+        }) else {
+            break;
+        };
+        for item in page.items {
+            if item.uid_validity > 0 && item.uid > 0 {
+                out.insert((
+                    body_store::folder_hash(&item.folder),
+                    item.uid_validity,
+                    item.uid,
+                ));
+            }
+        }
+        if !page.has_more || page.next_cursor.is_none() {
+            break;
+        }
+        cursor = page.next_cursor;
+    }
+    out
+}
+
 #[tauri::command]
 pub(crate) async fn preview_body_cache_cleanup(
     state: State<'_, AppState>,
@@ -123,8 +180,17 @@ async fn clear(
     }
     let now = chrono::Utc::now().timestamp_millis();
     let before = cutoff(days, now)?;
+    let is_auto = expected_auto_days.is_some();
+    let protected_flagged = if is_auto {
+        flagged_keys_for_account(state, id, epoch)
+    } else {
+        HashSet::new()
+    };
     let storage = mail_ref::namespace(id, epoch);
-    let root = state.store.lock().unwrap().dir().to_path_buf();
+    let (root, sole_account) = {
+        let store = state.store.lock().unwrap();
+        (store.dir().to_path_buf(), store.accounts.len() <= 1)
+    };
     let bodies = state.bodies.clone();
     let disk = state.body_store().context("邮件缓存不可用")?;
     let report = tokio::task::spawn_blocking(move || -> Result<CleanupReport> {
@@ -134,37 +200,64 @@ async fn clear(
         let mut keys = HashSet::new();
         let mut failed = HashSet::new();
         let mut unknown = HashSet::new();
-        let mut report = disk.cleanup_with(&storage, before, now, |entries| {
-            for entry in entries {
-                if entry.date <= 0 {
-                    unknown.insert(entry_key(entry));
+        let should_remove_entry = |entry: &CacheEntry| {
+            entry.matches(before)
+                && !(is_auto
+                    && auto_cleanup_protected(
+                        entry.last_accessed_ms(),
+                        protected_flagged.contains(&entry_key(entry)),
+                        now,
+                    ))
+        };
+        let mut report =
+            disk.cleanup_with_filter(&storage, before, now, should_remove_entry, |entries| {
+                let mut protected_keys = HashSet::new();
+                for entry in entries {
+                    let key = entry_key(entry);
+                    if entry.date <= 0 {
+                        unknown.insert(key.clone());
+                    }
+                    if should_remove_entry(entry) {
+                        keys.insert(key);
+                    } else if is_auto {
+                        protected_keys.insert(key);
+                    }
                 }
-                if entry.matches(before) {
-                    keys.insert(entry_key(entry));
+                let mut extra = CleanupReport::default();
+                for row in cache_attachments::candidates(&root, &storage, &disk) {
+                    let key = source_key(&row.source);
+                    if row.date <= 0 {
+                        unknown.insert(key.clone());
+                    }
+                    if !cache_attachments::matches(row.date, before) {
+                        continue;
+                    }
+                    if is_auto
+                        && (protected_keys.contains(&key) || protected_flagged.contains(&key))
+                    {
+                        continue;
+                    }
+                    keys.insert(key.clone());
+                    extra.count += 1;
+                    extra.bytes += row.bytes;
+                    if cache_attachments::remove(&row).is_ok() {
+                        extra.removed_count += 1;
+                        extra.freed_bytes += row.bytes;
+                    } else {
+                        extra.failed_count += 1;
+                        failed.insert(key);
+                    }
                 }
-            }
-            let mut extra = CleanupReport::default();
-            for row in cache_attachments::candidates(&root, &storage, &disk) {
-                let key = source_key(&row.source);
-                if row.date <= 0 {
-                    unknown.insert(key.clone());
-                }
-                if !cache_attachments::matches(row.date, before) {
-                    continue;
-                }
-                keys.insert(key.clone());
-                extra.count += 1;
-                extra.bytes += row.bytes;
-                if cache_attachments::remove(&row).is_ok() {
-                    extra.removed_count += 1;
-                    extra.freed_bytes += row.bytes;
-                } else {
-                    extra.failed_count += 1;
-                    failed.insert(key);
-                }
-            }
-            Ok(extra)
-        })?;
+                let inline_cutoff = match (before, sole_account) {
+                    (Some(ms), _) => Some(ms),
+                    (None, true) => None,
+                    (None, false) => Some((now - AUTO_ACTIVE_PROTECT_MS).max(0)),
+                };
+                let inline_imgs = crate::cache_cleanup::cleanup_inline_images(&root, inline_cutoff);
+                extra.bytes += inline_imgs.bytes;
+                extra.freed_bytes += inline_imgs.freed_bytes;
+                Ok(extra)
+            })?;
         for entry in disk.cache_entries(&storage)? {
             // A failed pending-data deletion may already have removed its JSON
             // date metadata. It is still a retained candidate, even though it
@@ -181,6 +274,10 @@ async fn clear(
             let key = (body_store::folder_hash(folder), *validity, *uid);
             if *date <= 0 {
                 unknown.insert(key.clone());
+            }
+            if is_auto {
+                // Memory entries represent recently opened interactive messages in this session.
+                return true;
             }
             if cache_attachments::matches(*date, before) {
                 keys.insert(key);
@@ -231,11 +328,15 @@ pub(crate) async fn worker(app: AppHandle) {
         let Some(state) = app.try_state::<AppState>() else {
             return;
         };
+        let store_root = state.store.lock().unwrap().dir().to_path_buf();
+        let stale_inline_cutoff = chrono::Utc::now().timestamp_millis() - 7 * 86_400_000;
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::cache_cleanup::cleanup_inline_images(&store_root, Some(stale_inline_cutoff))
+        })
+        .await;
         let accounts = state.store.lock().unwrap().accounts.clone();
         for acct in accounts {
-            if acct.receive_protocol != config::ReceiveProtocol::Imap
-                || acct.body_cache.auto_cleanup_days == 0
-            {
+            if acct.receive_protocol != config::ReceiveProtocol::Imap {
                 continue;
             }
             // Recheck after each await: settings may have changed while another
@@ -243,7 +344,35 @@ pub(crate) async fn worker(app: AppHandle) {
             let Ok(current) = state.configured_account(&acct.id) else {
                 continue;
             };
-            if current.receive_epoch != acct.receive_epoch
+            if current.receive_epoch != acct.receive_epoch {
+                continue;
+            }
+            if let Some(disk) = state.body_store() {
+                let storage = mail_ref::namespace(&current.id, current.receive_epoch);
+                let limit = current.body_cache.limit_bytes();
+                let index = state.search_index.clone().ok();
+                let _ = tokio::task::spawn_blocking(move || {
+                    disk.preset_limit(&storage, limit);
+                    if disk.usage(&storage).1 > limit {
+                        let flags = index
+                            .as_ref()
+                            .map(|idx| idx.important_flags_by_folder_hash(&storage))
+                            .unwrap_or_default();
+                        disk.prune_weighted(&storage, None, limit / 10 * 9, |fh, v, u| {
+                            flags
+                                .get(&(fh.to_string(), v, u))
+                                .copied()
+                                .unwrap_or((true, false))
+                        });
+                    }
+                })
+                .await;
+            }
+            let Ok(current) = state.configured_account(&acct.id) else {
+                continue;
+            };
+            if acct.body_cache.auto_cleanup_days == 0
+                || current.receive_epoch != acct.receive_epoch
                 || current.body_cache.auto_cleanup_days != acct.body_cache.auto_cleanup_days
             {
                 continue;
@@ -312,5 +441,28 @@ mod tests {
         // Explicit manual cleanup remains independent of automatic settings.
         assert!(automatic_policy_matches(0, None));
         assert!(automatic_policy_matches(90, None));
+    }
+
+    #[test]
+    fn auto_cleanup_protects_recently_accessed_and_starred_messages() {
+        let now = 2_000_000_000_000i64;
+        // Accessed 2 days ago -> protected even if unflagged
+        assert!(auto_cleanup_protected(
+            Some(now - 2 * 86_400_000),
+            false,
+            now
+        ));
+        // Accessed 10 days ago, unflagged -> eligible for auto cleanup
+        assert!(!auto_cleanup_protected(
+            Some(now - 10 * 86_400_000),
+            false,
+            now
+        ));
+        // Accessed 30 days ago, but starred -> protected
+        assert!(auto_cleanup_protected(
+            Some(now - 30 * 86_400_000),
+            true,
+            now
+        ));
     }
 }

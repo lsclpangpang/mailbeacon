@@ -298,7 +298,8 @@
           outbox:count(outbox.filter(r=>r.accountId===a.id).length)};
       })};
     },
-    refresh_sidebar_counts: ({accountId}) => {
+    refresh_sidebar_counts: ({accountId,force,folders}={}) => {
+      void force; void folders;
       const snapshot=handlers.get_sidebar_counts({accountId});
       emitProductivity('sidebarCounts',snapshot);return snapshot;
     },
@@ -326,13 +327,34 @@
     },
     cancel_buffered_send: ({sendId}) => {const entry=buffers.get(sendId);if(!entry)throw '发送记录不存在';const r=entry.record;if(r.status==='cancelled')return r;if(!['buffered','paused'].includes(r.status))throw '已开始发送，无法撤销';clearTimeout(entry.timer);delete entry.timer;r.status='cancelled';r.version++;sendChanged(r);return r;},
     send_buffered_now: ({sendId,expectedVersion}) => {const entry=buffers.get(sendId);if(!entry)throw '发送记录不存在';if(entry.record.version!==expectedVersion)throw '发送状态已更新';return startMockSubmission(entry);},
-    restore_buffered_send: ({sendId}) => {
-      const entry=buffers.get(sendId);if(entry?.record.status!=='cancelled')throw '请先撤销发送';
+    restore_buffered_send: ({sendId,includeAttachments=true}) => {
+      let entry=buffers.get(sendId);
+      if(!entry){
+        const record=sendRecords.find(r=>r.id===sendId&&['cancelled','rejected'].includes(r.status));
+        if(record){
+          entry={record,draft:{accountId:record.accountId,to:(record.recipients||[]).join(', '),subject:record.subject||'',body:sendRecordRaw.get(sendId)||'',attachments:[]},followupSeconds:null};
+          buffers.set(sendId,entry);
+        }
+      }
+      if(!entry||!['cancelled','rejected','paused'].includes(entry.record.status))throw '请先撤销发送';
+      if(entry.record.status==='paused'){clearTimeout(entry.timer);delete entry.timer;entry.record.status='cancelled';entry.record.version++;sendChanged(entry.record);}
       const accountId=entry.record.accountId,folder='__local_drafts';
       entry.draftRef ||= {accountId,receiveEpoch:accountFor(accountId).receiveEpoch,folder,uid:nextUid++,uidValidity:null,messageId:entry.record.messageId,superseded:[]};
       saveProductivity();const message=draftMessage(entry);
-      return {record:entry.record,message,attachments:message.attachments.map(a=>({token:`mock-restored-${sendId}-${a.index}`,name:a.name,size:a.size})),draftRef:entry.draftRef,requestReceipt:!!entry.draft.requestReceipt,followupSeconds:entry.followupSeconds};
+      const attachments=includeAttachments===false?[]:message.attachments.map(a=>({token:`mock-restored-${sendId}-${a.index}`,name:a.name,size:a.size}));
+      return {record:entry.record,message,attachments,draftRef:entry.draftRef,requestReceipt:!!entry.draft.requestReceipt,followupSeconds:entry.followupSeconds};
     },
+    verify_unknown_send: ({id,sendId}) => {
+      const targetId = sendId || id;
+      const record = sendRecords.find(r=>r.id===targetId);
+      if(!record)throw '发送记录不存在';
+      const sentList = mailboxes[record.accountId]?.get('Sent') || [];
+      if(record.messageId && sentList.some(m=>m.messageId===record.messageId)){
+        record.status='accepted';record.copyStatus='saved';record.error=null;record.version=(record.version||0)+1;sendChanged(record);
+      }
+      return record;
+    },
+    notify_network_change: () => null,
     list_mail_reminders: ({accountId}={}) => reminders.filter(r=>!accountId||r.accountId===accountId).sort((a,b)=>a.dueAt-b.dueAt),
     set_mail_snooze: ({source,dueAt,id,expectedVersion}) => {
       const mail=exactSource(source);if(dueAt<=Date.now())throw '请选择未来时间';if(['sent','drafts','junk','trash','outbox'].includes(folders[source.accountId].find(f=>f.path===source.folder)?.role))throw '此文件夹不支持稍后处理';
@@ -430,6 +452,18 @@
       return all.filter(hit).sort((a, b) => a.date - b.date);
     },
     prefetch_message: () => false,
+    prefetch_message_view: ({ source }) => {
+      try {
+        if (!source || source.uidValidity !== 20261019 || source.receiveEpoch !== 1) return null;
+        const old = find(source.accountId, source.uid, source.folder)?.seen;
+        const message = handlers.get_message(source);
+        if (find(source.accountId, source.uid, source.folder)) find(source.accountId, source.uid, source.folder).seen = old;
+        message.receiptTo = null;
+        return message;
+      } catch {
+        return null;
+      }
+    },
     get_message: ({ accountId, folder, uid }) => {
       if(folder==='__local_drafts'){
         const entry=[...buffers.values()].find(e=>e.draftRef?.accountId===accountId&&e.draftRef.uid===uid);
@@ -775,6 +809,30 @@
     contacts_export: () => "/Users/me/Documents/MailBeacon 通讯录.vcf",
     clean_html: ({ html }) => html.replace(/<(script|style|iframe)[\s\S]*?<\/\1>/gi, "").replace(/\son\w+="[^"]*"/gi, ""),
     pick_inline_image: () => "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aB9sAAAAASUVORK5CYII=",
+    fetch_mail_image: ({ accountId = null, url } = {}) => {
+      if (!url || !/^https?:\/\//i.test(String(url))) throw "无效的远程图片地址";
+      window.__lastFetchedMailImage = { accountId, url };
+      if (String(url).includes("fail-image")) throw "演示：远程图片加载失败";
+      return { dataUrl: mockPng, mime: "image/png" };
+    },
+    open_inline_image: ({ src, accountId = null } = {}) => {
+      if (!src || !String(src).trim()) throw "无效的图片地址";
+      window.__lastOpenedInlineImage = { src, accountId };
+      return null;
+    },
+    save_inline_image: ({ src, accountId = null, suggestedName = null } = {}) => {
+      if (!src || !String(src).trim()) throw "无效的图片地址";
+      const base = String(suggestedName || "image.png").replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").trim() || "image.png";
+      const file = /\.[a-z0-9]{2,5}$/i.test(base) ? base : `${base}.png`;
+      let path = `/Users/me/Downloads/${file}`;
+      for (let i = 1; manualDownloadPaths.has(path); i++) {
+        const dot = file.lastIndexOf(".");
+        path = `/Users/me/Downloads/${file.slice(0, dot)} (${i})${file.slice(dot)}`;
+      }
+      manualDownloadPaths.add(path);
+      window.__lastSavedInlineImage = { src, accountId, suggestedName, path };
+      return path;
+    },
     test_account_connection: ({ accountId, input }) => {
       const existing = accounts.find(a => a.id === accountId);
       if (input.proxy) applyMockProxy(existing?.proxy, input.proxy);
@@ -852,6 +910,7 @@
       invoke: async (cmd, args) => {
         // 测试用：window.__mockFail = { list_folders: "连接失败" } 让某个命令失败
         if (window.__mockFail?.[cmd]) throw window.__mockFail[cmd];
+        if (cmd === "list_saved_folders" && window.__mockFail?.list_folders) throw window.__mockFail.list_folders;
         await new Promise((r) => setTimeout(r, 30));
         if (!handlers[cmd]) throw `mock: 未实现 ${cmd}`;
         return structuredClone(await handlers[cmd](args || {}));

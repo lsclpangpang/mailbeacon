@@ -407,6 +407,7 @@ fn refused(e: &anyhow::Error) -> bool {
 /// 在已选中的文件夹里执行规则：先改标记再移动（标记跟着邮件走）。
 /// 没执行成功的批次只记下原因、继续下一批，不能让一条坏规则卡住收信；
 /// 超时或断线时返回错误，由调用方丢掉这条连接、重连后再执行。
+#[cfg(test)]
 pub async fn execute<T>(
     s: &mut async_imap::Session<T>,
     batches: &[(Actions, Vec<u32>)],

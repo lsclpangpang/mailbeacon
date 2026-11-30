@@ -11,7 +11,7 @@ pub(super) struct PendingFlags {
 impl SearchIndex {
     /// Capture before a server read; a confirmed mutation advances this generation.
     pub(crate) fn flags_revision(&self, account: &str, folder: &str) -> u64 {
-        self.revisions
+        self.flags_revisions
             .lock()
             .unwrap()
             .get(&(account.into(), folder.into()))
@@ -37,6 +37,30 @@ impl SearchIndex {
         )
     }
 
+    /// Apply a confirmed batch flag mutation to exact identities in one transaction.
+    pub(crate) fn confirm_source_flags_batch(
+        &self,
+        account_id: &str,
+        receive_epoch: u64,
+        folder: &str,
+        uid_validity: u32,
+        uids: &[u32],
+        seen: Option<bool>,
+        flagged: Option<bool>,
+    ) -> Result<u64> {
+        if account_id.is_empty() || folder.is_empty() || receive_epoch == 0 || uid_validity == 0 {
+            anyhow::bail!("邮件身份尚未确认，请联网刷新后重试");
+        }
+        self.set_flags_at_validity(
+            &namespace(account_id, receive_epoch),
+            folder,
+            uids,
+            seen,
+            flagged,
+            Some(uid_validity),
+        )
+    }
+
     /// Reject a delayed FLAGS read atomically with its index update. False also means
     /// its corresponding UI event must not be published.
     pub(crate) fn update_flags_if_current(
@@ -47,7 +71,7 @@ impl SearchIndex {
         revision: u64,
         flags: &[(u32, bool, bool)],
     ) -> Result<bool> {
-        let revisions = self.revisions.lock().unwrap();
+        let revisions = self.flags_revisions.lock().unwrap();
         if validity == 0
             || revisions
                 .get(&(account.into(), folder.into()))
@@ -126,7 +150,7 @@ impl SearchIndex {
         revision: Option<u64>,
         summaries: &mut [Summary],
     ) -> Result<bool> {
-        let revisions = self.revisions.lock().unwrap();
+        let revisions = self.flags_revisions.lock().unwrap();
         let current_revision = revisions
             .get(&(account.into(), folder.into()))
             .copied()

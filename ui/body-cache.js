@@ -86,7 +86,158 @@
     }));
   }
 
-  const api = { DEFAULTS, CLEANUP_DAYS, settingsOf, fromForm, cleanupDays, cleanupChoice, cleanupSize, statusText, bar, canRefresh, archiveRows };
+  const DEFAULT_VIEW_CACHE_MAX_ENTRIES = 24;
+  const DEFAULT_VIEW_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+  const DEFAULT_VIEW_CACHE_MAX_SINGLE_BYTES = 8 * 1024 * 1024;
+
+  function viewCacheKey(source) {
+    if (!source || !source.accountId || !source.folder || source.uid == null) return null;
+    const epoch = Number.isSafeInteger(source.receiveEpoch) && source.receiveEpoch > 0 ? source.receiveEpoch : 1;
+    const validity = Number.isSafeInteger(source.uidValidity) && source.uidValidity > 0 ? source.uidValidity : 0;
+    return `${source.accountId}|${epoch}|${source.folder}|${validity}|${source.uid}`;
+  }
+
+  function estimateViewBytes(view) {
+    if (!view || typeof view !== "object") return 0;
+    let chars = (view.html?.length || 0) + (view.text?.length || 0) + (view.replyHtml?.length || 0) + (view.subject?.length || 0);
+    if (Array.isArray(view.attachments)) {
+      for (const att of view.attachments) chars += (att?.name?.length || 0) + 32;
+    }
+    return chars * 2 + 1024;
+  }
+
+  function cloneCachedView(view, source) {
+    return {
+      ...view,
+      source: source ? { ...source } : view.source ? { ...view.source } : undefined,
+      attachments: Array.isArray(view.attachments) ? view.attachments.map((a) => ({ ...a })) : view.attachments,
+    };
+  }
+
+  /**
+   * 字节 + 条数双阈值真 LRU 前端视图缓存：
+   * - 仅缓存完整、在线已确认身份（!partial && !downloadDeferred && !localOnly）的视图；
+   * - 单封超过 maxSingleBytes（默认 8 MiB）的大内联图邮件留在后端缓存，防止撑爆 WebView 堆内存；
+   * - 支持按单封、文件夹代际、账号代际精确失效。
+   */
+  function createViewCache({
+    maxEntries = DEFAULT_VIEW_CACHE_MAX_ENTRIES,
+    maxBytes = DEFAULT_VIEW_CACHE_MAX_BYTES,
+    maxSingleBytes = DEFAULT_VIEW_CACHE_MAX_SINGLE_BYTES,
+  } = {}) {
+    const entries = new Map();
+    let totalBytes = 0;
+
+    function removeKey(k) {
+      const existing = entries.get(k);
+      if (!existing) return false;
+      entries.delete(k);
+      totalBytes = Math.max(0, totalBytes - existing.bytes);
+      return true;
+    }
+
+    function evictIfNeeded() {
+      for (const k of entries.keys()) {
+        if (entries.size <= maxEntries && totalBytes <= maxBytes) break;
+        removeKey(k);
+      }
+    }
+
+    return {
+      get(source) {
+        const k = viewCacheKey(source);
+        if (!k) return null;
+        const hit = entries.get(k);
+        if (!hit) return null;
+        // 真 LRU：读命中移至 Map 末尾（最近访问）
+        entries.delete(k);
+        entries.set(k, hit);
+        return cloneCachedView(hit.view, hit.source);
+      },
+      has(source) {
+        const k = viewCacheKey(source);
+        return !!k && entries.has(k);
+      },
+      put(source, view) {
+        const k = viewCacheKey(source);
+        if (!k || !view || typeof view !== "object") return false;
+        if (view.partial || view.downloadDeferred || view.localOnly || view.syncError || view.downloadError) return false;
+        if (view.uidValidity != null && source.uidValidity != null && view.uidValidity !== source.uidValidity) return false;
+        const bytes = estimateViewBytes(view);
+        if (bytes > maxSingleBytes || bytes > maxBytes || maxEntries <= 0) {
+          removeKey(k);
+          return false;
+        }
+        removeKey(k);
+        const normalizedSource = {
+          accountId: source.accountId,
+          receiveEpoch: Number.isSafeInteger(source.receiveEpoch) && source.receiveEpoch > 0 ? source.receiveEpoch : 1,
+          folder: source.folder,
+          uidValidity: Number.isSafeInteger(source.uidValidity) && source.uidValidity > 0 ? source.uidValidity : 0,
+          uid: source.uid,
+        };
+        entries.set(k, {
+          source: normalizedSource,
+          view: cloneCachedView(view, normalizedSource),
+          bytes,
+        });
+        totalBytes += bytes;
+        evictIfNeeded();
+        return true;
+      },
+      deleteMessage(accountId, folder, uid) {
+        let removed = 0;
+        for (const [k, entry] of [...entries]) {
+          if (entry.source.accountId === accountId && entry.source.folder === folder && entry.source.uid === uid) {
+            if (removeKey(k)) removed++;
+          }
+        }
+        return removed;
+      },
+      invalidateFolderGeneration(accountId, folder, keepUidValidity = null) {
+        let removed = 0;
+        for (const [k, entry] of [...entries]) {
+          if (entry.source.accountId !== accountId || entry.source.folder !== folder) continue;
+          if (keepUidValidity != null && entry.source.uidValidity === keepUidValidity) continue;
+          if (removeKey(k)) removed++;
+        }
+        return removed;
+      },
+      invalidateAccount(accountId, keepReceiveEpoch = null) {
+        let removed = 0;
+        for (const [k, entry] of [...entries]) {
+          if (entry.source.accountId !== accountId) continue;
+          if (keepReceiveEpoch != null && entry.source.receiveEpoch === keepReceiveEpoch) continue;
+          if (removeKey(k)) removed++;
+        }
+        return removed;
+      },
+      clear() {
+        entries.clear();
+        totalBytes = 0;
+      },
+      stats() {
+        return { size: entries.size, totalBytes, maxEntries, maxBytes, maxSingleBytes };
+      },
+    };
+  }
+
+  const api = {
+    DEFAULTS,
+    CLEANUP_DAYS,
+    settingsOf,
+    fromForm,
+    cleanupDays,
+    cleanupChoice,
+    cleanupSize,
+    statusText,
+    bar,
+    canRefresh,
+    archiveRows,
+    viewCacheKey,
+    estimateViewBytes,
+    createViewCache,
+  };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.MailBeaconBodyCache = api;
 })(typeof window !== "undefined" ? window : globalThis);
