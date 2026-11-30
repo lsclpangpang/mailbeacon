@@ -384,3 +384,102 @@ for (const kind of ['reader', 'quote']) {
     assert.equal(calls.filter((c) => c.cmd === 'fetch_mail_image').length, 1, 'frame.onload must not re-run hydrateRemoteImages');
   });
 }
+
+test('reader strips 1x1 and webhook open-tracking pixels before mounting srcdoc and never requests or counts them as failed images', async () => {
+  const calls = [];
+  const realImg = {
+    tagName: 'IMG',
+    complete: true,
+    naturalWidth: 0,
+    dataset: {},
+    getAttribute: (name) => (name === 'src' ? 'https://s3.ap-southeast-1.amazonaws.com/pigeon/logo.png' : name === 'width' ? '105' : ''),
+    hasAttribute: () => false,
+    src: 'https://s3.ap-southeast-1.amazonaws.com/pigeon/logo.png',
+    toggleAttribute() {},
+  };
+  let spyRemoved = 0;
+  const spyImg = {
+    tagName: 'IMG',
+    complete: true,
+    naturalWidth: 0,
+    dataset: {},
+    getAttribute: (name) => {
+      if (name === 'src') return 'https://1308011998-sg.callback.suredeliverses.com/api/webhook?upn=16XDTs';
+      if (name === 'width' || name === 'height') return '1';
+      if (name === 'style') return 'height:1px !important;width:1px !important;';
+      return '';
+    },
+    hasAttribute: () => false,
+    remove() { spyRemoved++; },
+    src: 'https://1308011998-sg.callback.suredeliverses.com/api/webhook?upn=16XDTs',
+    toggleAttribute() {},
+  };
+  const frame = {
+    style: { height: '200px' },
+    isConnected: true,
+    contentDocument: {
+      body: {},
+      documentElement: { scrollHeight: 640 },
+      addEventListener() {},
+      querySelectorAll: (sel) => (sel === 'img' ? [realImg, spyImg] : []),
+    },
+  };
+  const source = fs.readFileSync(require.resolve('../ui/app.js'), 'utf8');
+  const context = vm.createContext({
+    window: {
+      MailBeaconSearch: require('../ui/mail-search.js'),
+      MailBeaconSelection: require('../ui/mail-selection.js'),
+      MailBeaconOperations: require('../ui/mail-operations.js'),
+      MailBeaconViews: require('../ui/views.js'),
+      MailBeaconPrefs: require('../ui/prefs.js'),
+      MailBeaconBodyCache: require('../ui/body-cache.js'),
+      MailBeaconRules: require('../ui/rules.js'),
+      MailBeaconThreads: require('../ui/threads.js'),
+      MailBeaconExtras: require('../ui/compose-extras.js'),
+      __TAURI__: {
+        core: {
+          invoke: async (cmd, input) => {
+            calls.push({ cmd, input });
+            if (cmd === 'fetch_mail_image') {
+              if (String(input.url).includes('suredeliverses.com')) throw new Error('服务器返回的不是有效图片');
+              return { dataUrl: 'data:image/png;base64,iVBORw0KGgo=', mime: 'image/png' };
+            }
+          },
+        },
+        event: { listen: async () => {} },
+      },
+      MailPulseQuote: require('../ui/compose-quote.js'),
+    },
+    document: { querySelector: (sel) => (sel === '#mail-frame' ? frame : null), addEventListener() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    setTimeout,
+    clearTimeout,
+    console,
+  });
+  context.window.MailBeaconPlatform = require('../ui/platform.js').forPlatform('macos');
+  vm.runInContext(source.slice(0, source.indexOf('(async function boot()')) + '\nglobalThis.api = { S, mountFrame };', context);
+  vm.runInContext('S.accounts = [{ id: "g1", email: "me@gmail.com", proxy: { enabled: true, kind: "socks5", host: "127.0.0.1", port: 7897 } }]; S.showImages.add("from:noreply@email-service.bybit.com");', context);
+
+  const html = '<img src="https://s3.ap-southeast-1.amazonaws.com/pigeon/logo.png" width="105">'
+    + '<img src="https://assets.claude.ai/dark.png" alt="Anthropic" class="dark-logo" width="201" style="display:none">'
+    + '<img src="https://1308011998-sg.callback.suredeliverses.com/api/webhook?upn=16XDTs" alt="" height="1" width="1" style="height:1px !important;width:1px !important;">';
+  context.api.mountFrame(
+    { html, hasRemote: true, from: { addr: 'noreply@email-service.bybit.com' } },
+    { accountId: 'g1', folder: 'INBOX', uid: 597 }
+  );
+
+  assert.match(frame.srcdoc, /bybit|pigeon\/logo\.png/);
+  assert.match(frame.srcdoc, /assets\.claude\.ai\/dark\.png/, 'must keep dark-mode logos');
+  assert.doesNotMatch(frame.srcdoc, /suredeliverses\.com/, 'must strip tracking pixel from srcdoc before browser can request it');
+
+  frame.onload();
+  await new Promise((r) => setTimeout(r, 20));
+
+  const fetchedUrls = calls.filter((c) => c.cmd === 'fetch_mail_image').map((c) => c.input.url);
+  assert.deepEqual(fetchedUrls, ['https://s3.ap-southeast-1.amazonaws.com/pigeon/logo.png'], 'backend image fetcher must never be called for tracking pixels');
+  assert.equal(spyRemoved, 1, 'any residual tracking pixel node in DOM is removed');
+  const imgState = context.api.S.remoteImageStates.get('g1|INBOX|597');
+  assert.notEqual(imgState?.state, 'error', 'must not record an image failure state for stripped tracking pixels');
+  assert.equal(imgState?.failed ?? 0, 0, 'failed count must remain 0');
+});

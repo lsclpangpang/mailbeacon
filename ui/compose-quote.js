@@ -215,9 +215,81 @@
         element.setAttribute("rel", "noopener noreferrer");
       }
     };
+    const isRemotePixelUrl = (raw) => {
+      const s = normalizeUrl(raw);
+      return /^https?:\/\/[^/?#]+/i.test(s) ? s : "";
+    };
+    const parseHtmlDim = (raw) => {
+      const s = String(raw ?? "").trim().toLowerCase();
+      if (!s || s === "auto") return null;
+      if (s.endsWith("%")) {
+        const n = Number(s.slice(0, -1).trim());
+        return Number.isFinite(n) ? (n <= 0 ? 0 : 2) : null;
+      }
+      const n = Number(s.endsWith("px") ? s.slice(0, -2).trim() : s);
+      if (!Number.isFinite(n)) return null;
+      return n <= 0 ? 0 : n <= 1 ? 1 : 2;
+    };
+    const parseCssDim = (raw) => {
+      const s = String(raw ?? "").trim().toLowerCase().replace(/!important\s*$/, "").trim();
+      if (!s || /^(?:auto|none|initial|inherit|unset)$/.test(s)) return null;
+      const m = /^([+-]?(?:\d+\.?\d*|\.\d+))\s*(px|pt|pc|cm|mm|in|em|rem|vw|vh|%)?$/.exec(s);
+      if (!m) return null;
+      const val = Number(m[1]), unit = m[2] || "";
+      if (!Number.isFinite(val)) return null;
+      if (val <= 0) return 0;
+      return (!unit || unit === "px") && val <= 1 ? 1 : 2;
+    };
+    const isKnownTrackerUrl = (url) => {
+      const m = /^https?:\/\/([^/?#:]+)(?::\d+)?(\/[^?#]*)?/i.exec(url);
+      if (!m) return false;
+      const host = m[1].toLowerCase(), path = (m[2] || "/").toLowerCase();
+      if (host.endsWith(".emltrk.com") || host.endsWith(".eoapxl.com") || host.endsWith(".awstrack.me")
+        || host === "ac.mmstat.com" || host.endsWith(".mmstat.com") || host.includes(".open.kit-mail")) return true;
+      if ((host.endsWith(".suredeliverses.com") || host.endsWith(".qcloudmail.com")) && path.includes("/api/webhook")) return true;
+      return path.includes("/wf/open") || path.includes("/track/open")
+        || path.includes("/notifications/beacon/") || path.includes("/email_open_log_pic")
+        || path.includes("/registeremailopened") || path.includes("/trace/v1/report");
+    };
+    const isTrackingPixelElement = (el) => {
+      let primary = "";
+      for (const name of ["src", "data-mp-remote-src", "data-src", "data-original"]) {
+        const u = isRemotePixelUrl(el.getAttribute(name) || "");
+        if (u) { primary = u; break; }
+      }
+      if (!primary) return false;
+      if (el.hasAttribute("data-tracking") || isKnownTrackerUrl(primary)) return true;
+      let effW = parseHtmlDim(el.getAttribute("width")), effH = parseHtmlDim(el.getAttribute("height")), hidden = false;
+      const style = String(el.getAttribute("style") || "").replace(/\/\*[\s\S]*?\*\//g, "");
+      for (const decl of style.split(";")) {
+        const idx = decl.indexOf(":");
+        if (idx < 1) continue;
+        const prop = decl.slice(0, idx).trim().toLowerCase();
+        const rawVal = decl.slice(idx + 1);
+        const val = rawVal.trim().toLowerCase().replace(/!important\s*$/, "").trim();
+        if (prop === "width") { const d = parseCssDim(rawVal); if (d != null) effW = d; }
+        else if (prop === "height") { const d = parseCssDim(rawVal); if (d != null) effH = d; }
+        else if (prop === "max-width") { const d = parseCssDim(rawVal); if ((d === 0 || d === 1) && effW !== 0) effW = d; }
+        else if (prop === "max-height") { const d = parseCssDim(rawVal); if ((d === 0 || d === 1) && effH !== 0) effH = d; }
+        else if (prop === "min-width") { if (parseCssDim(rawVal) === 2) effW = 2; }
+        else if (prop === "min-height") { if (parseCssDim(rawVal) === 2) effH = 2; }
+        else if (prop === "display" && val === "none") hidden = true;
+        else if (prop === "visibility" && val === "hidden") hidden = true;
+        else if (prop === "opacity" && val !== "" && Number(val) <= 0) hidden = true;
+      }
+      if ((effW === 0 || effW === 1) && (effH === 0 || effH === 1)) return true;
+      if (hidden || effW === 0 || effH === 0) {
+        const hasLarge = effW === 2 || effH === 2;
+        const hasHook = Boolean((el.getAttribute("class") || "").trim() || (el.getAttribute("id") || "").trim());
+        const hasAlt = Boolean((el.getAttribute("alt") || "").trim());
+        if (!hasLarge && !hasHook && !hasAlt) return true;
+      }
+      return false;
+    };
     for (const element of [...fragment.querySelectorAll("*")]) {
       if (!fragment.contains(element)) continue;
       if (remove.has(element.localName) || element.namespaceURI !== "http://www.w3.org/1999/xhtml") { element.remove(); continue; }
+      if (element.localName === "img" && isTrackingPixelElement(element)) { element.remove(); continue; }
       if (!allowed.has(element.localName) && element.localName !== "mailpulse-body") { unwrap(element); continue; }
       sanitizeElement(element);
       if (element.localName === "style") element.textContent = sanitizeCss(element.textContent);
