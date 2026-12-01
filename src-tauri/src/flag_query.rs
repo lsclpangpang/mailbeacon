@@ -76,6 +76,32 @@ fn effective_pending_flags(
     Ok((seen, flagged))
 }
 
+fn invalidate_gmail_label_sidebar_status(
+    tx: &Connection,
+    storage: &str,
+    labels: &HashSet<String>,
+) -> rusqlite::Result<()> {
+    if labels.is_empty() {
+        return Ok(());
+    }
+    let catalog: Vec<(String, String, String)> = {
+        let mut stmt =
+            tx.prepare("SELECT folder, name, role FROM mail_folder_snapshot WHERE account_id=?1")?;
+        let rows = stmt.query_map([storage], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (path, name, role) in catalog {
+        let f = imap::Folder { path, name, role };
+        if imap::gmail_label_for_folder(&f).is_some_and(|lbl| labels.contains(&lbl)) {
+            tx.execute(
+                "DELETE FROM mail_sidebar_status WHERE account_id=?1 AND folder=?2",
+                params![storage, f.path],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn clear_pending_in_tx(
     tx: &Connection,
     account: &str,
@@ -166,6 +192,7 @@ impl SearchIndex {
     }
 
     /// Apply a confirmed batch flag mutation to exact identities in one transaction.
+    #[allow(dead_code)]
     pub(crate) fn confirm_source_flags_batch(
         &self,
         account_id: &str,
@@ -548,15 +575,6 @@ impl SearchIndex {
             });
         } else {
             unindexed = true;
-            staged.push(StagedRowUpdate {
-                folder: source.folder.clone(),
-                uid_validity: source.uid_validity,
-                uid: source.uid,
-                seen: true,
-                flagged: false,
-                gm_msgid: None,
-                gm_labels: None,
-            });
         }
 
         if !gm_msgid.is_empty() {
@@ -976,20 +994,26 @@ impl SearchIndex {
         let mut revisions = self.revisions.lock().unwrap();
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        let targets: Vec<(String, u32, u32)> = {
+        let targets: Vec<(String, u32, u32, String)> = {
             let mut stmt = tx.prepare(
-                "SELECT folder, uid_validity, uid FROM mail_index
+                "SELECT folder, uid_validity, uid, gm_labels FROM mail_index
                  WHERE account_id=?1 AND gm_msgid=?2",
             )?;
             let rows = stmt.query_map(params![storage, gm_msgid], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let mut removed_per_folder: HashMap<(String, u32), usize> = HashMap::new();
-        for (folder, uv, uid) in targets {
+        let mut touched_labels: HashSet<String> = HashSet::new();
+        for (folder, uv, uid, raw_labels) in targets {
             if keep_folder.is_some_and(|keep| imap::mailbox_eq(&folder, keep)) {
                 continue;
+            }
+            if !raw_labels.is_empty()
+                && let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw_labels)
+            {
+                touched_labels.extend(parsed);
             }
             if skip_exact.is_some_and(|(sf, suv, suid)| folder == sf && uv == suv && uid == suid) {
                 continue;
@@ -1002,6 +1026,7 @@ impl SearchIndex {
                 *removed_per_folder.entry((folder, uv)).or_default() += n;
             }
         }
+        invalidate_gmail_label_sidebar_status(&tx, storage, &touched_labels)?;
         let now = chrono::Utc::now().timestamp_millis();
         let mut affected = Vec::new();
         for ((folder, uv), removed) in removed_per_folder {
@@ -1157,6 +1182,10 @@ impl SearchIndex {
                 gm_labels: Some(s.gm_labels),
             });
         }
+
+        let touched_label_set: HashSet<String> =
+            add_norm.iter().chain(remove_norm.iter()).cloned().collect();
+        invalidate_gmail_label_sidebar_status(&tx, &storage, &touched_label_set)?;
 
         tx.commit()?;
         drop(conn);

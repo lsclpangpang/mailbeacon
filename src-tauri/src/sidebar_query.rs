@@ -29,6 +29,7 @@ impl SearchIndex {
         ))
     }
 
+    #[allow(dead_code)]
     pub fn record_sidebar_status_if_current(
         &self,
         account: &str,
@@ -282,8 +283,22 @@ impl SearchIndex {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
+        let status: Option<(u64, i64)> = match meta {
+            Some((validity, _, _, _, _)) => conn
+                .query_row(
+                    "SELECT total,updated_at FROM mail_sidebar_status WHERE account_id=?1 AND folder=?2 AND uid_validity=?3",
+                    params![key, folder, validity],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?,
+            None => None,
+        };
+        let own_headers_ready = meta.is_some_and(|(_, complete, total, recorded_indexed, _)| {
+            complete || (total > 0 && recorded_indexed == total)
+        });
 
-        if meta.is_none()
+        if status.is_none()
+            && !own_headers_ready
             && let Some((all_mail, all_uv, label)) =
                 query::gmail_projection_for_folder_conn(&conn, &key, folder)?
         {
@@ -347,13 +362,6 @@ impl SearchIndex {
         let Some((validity, complete, total, recorded_indexed, at)) = meta else {
             return Ok(FolderCounts::unknown(folder));
         };
-        let status: Option<(u64, i64)> = conn
-            .query_row(
-                "SELECT total,updated_at FROM mail_sidebar_status WHERE account_id=?1 AND folder=?2 AND uid_validity=?3",
-                params![key, folder, validity],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
         let (indexed, flagged, parsed): (u64, u64, u64) = conn.query_row(
             "SELECT COUNT(*),COALESCE(SUM(i.flagged=1),0),COALESCE(SUM(EXISTS(SELECT 1 FROM attachment_sources s WHERE s.storage_account=i.account_id AND s.folder=i.folder AND s.uid_validity=i.uid_validity AND s.uid=i.uid AND s.parser_version=?4)),0) FROM mail_index i WHERE i.account_id=?1 AND i.folder=?2 AND i.uid_validity=?3",
             params![key, folder, validity, crate::attachment_index::PARSER_VERSION],

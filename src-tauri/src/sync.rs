@@ -158,6 +158,8 @@ pub enum Event<'a> {
         flags_revision: Option<u64>,
         min_uid: u32,
         items: Vec<FlagState>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        partial: bool,
     },
     #[serde(rename_all = "camelCase")]
     Unread {
@@ -676,14 +678,17 @@ async fn run(
     if acct.receive_protocol == ReceiveProtocol::Pop3 {
         return run_pop3(app, acct, secrets, cursor, wake_rx, checks).await;
     }
-    let mut s = imap::login_with_proxy(acct, &secrets.password, secrets.proxy_password()).await?;
-    let use_idle = imap::has_capability(&mut s, "IDLE").await?;
+    let (mut s, caps) =
+        imap::login_with_proxy_and_caps(acct, &secrets.password, secrets.proxy_password()).await?;
+    let use_idle = caps.idle;
     let mb = timeout(OP_TIMEOUT, s.select(INBOX))
         .await?
         .context("打开收件箱失败")?;
     let validity = mb.uid_validity.unwrap_or(0);
     // 打开已缓存邮件时直接用这个 UIDVALIDITY 读本地，不用再等一次 SELECT
     if let Some(state) = app.try_state::<crate::AppState>() {
+        state.set_server_caps(&acct.id, caps);
+        state.pending_flag_flusher.wake(app, &acct.id);
         state.remember_body_validity(&acct.id, INBOX, validity);
         if state.connection_is_current(acct) {
             if let Some(next) = mb.uid_next {
@@ -717,7 +722,7 @@ async fn run(
 
     if unchanged_reconnect {
         cursor.idle_fallbacks = 0;
-        refresh_inbox_flags(app, acct, &mut s, cursor).await?;
+        refresh_inbox_flags(app, acct, &mut s, cursor, caps).await?;
     } else {
         // 首次连接或断线期间有新邮件/重建时发完整首屏：顺带纠正断线期间在别处做的删除和已读
         let flags_revision = app
@@ -727,7 +732,8 @@ async fn run(
         let mut first = if uids.is_empty() {
             Vec::new()
         } else {
-            imap::fetch_summaries(&mut s, &imap::uid_set(&uids), &acct.id, INBOX).await?
+            imap::fetch_summaries_with_caps(&mut s, &imap::uid_set(&uids), &acct.id, INBOX, caps)
+                .await?
         };
         for m in &mut first {
             m.receive_epoch = acct.receive_epoch;
@@ -812,7 +818,7 @@ async fn run(
         if cursor.rule_flags_floor.is_some() {
             // A deferred source can be older than the newest page. Confirm its
             // removal now, including when recovery happened during reconnect.
-            refresh_inbox_flags(app, acct, &mut s, cursor).await?;
+            refresh_inbox_flags(app, acct, &mut s, cursor, caps).await?;
         } else {
             let unread_revision = app
                 .try_state::<crate::AppState>()
@@ -848,7 +854,12 @@ async fn run(
             },
         },
     );
-    check_extra_folders(app, acct, &mut s, cursor).await?;
+    if caps.gmail_ext
+        && let Some(state) = app.try_state::<crate::AppState>()
+    {
+        state.schedule_gmail_all_mail_delta(app, acct);
+    }
+    check_extra_folders(app, acct, &mut s, cursor, caps).await?;
     cursor.last_extra_check = Some(Instant::now());
 
     loop {
@@ -887,7 +898,7 @@ async fn run(
             };
             let result = tokio::select! {
                 _ = wake_rx.recv() => return Ok(()),
-                res = refresh(app, acct, &mut s, cursor, full) => res,
+                res = refresh(app, acct, &mut s, cursor, full, caps) => res,
             };
             if let Some(reply) = manual {
                 answer_checks(reply, checks, &result);
@@ -901,7 +912,7 @@ async fn run(
             if need_extra {
                 tokio::select! {
                     _ = wake_rx.recv() => return Ok(()),
-                    res = check_extra_folders(app, acct, &mut s, cursor) => res?,
+                    res = check_extra_folders(app, acct, &mut s, cursor, caps) => res?,
                 }
                 cursor.last_extra_check = Some(Instant::now());
             }
@@ -917,7 +928,7 @@ async fn run(
                 _ = wake_rx.recv() => return Ok(()),
                 res = async {
                     match timeout(OP_TIMEOUT, s.noop()).await.context("NOOP 超时") {
-                        Ok(Ok(_)) => refresh(app, acct, &mut s, cursor, true).await,
+                        Ok(Ok(_)) => refresh(app, acct, &mut s, cursor, true, caps).await,
                         Ok(Err(e)) => Err(e.into()),
                         Err(e) => Err(e),
                     }
@@ -935,7 +946,7 @@ async fn run(
             if need_extra {
                 tokio::select! {
                     _ = wake_rx.recv() => return Ok(()),
-                    res = check_extra_folders(app, acct, &mut s, cursor) => res?,
+                    res = check_extra_folders(app, acct, &mut s, cursor, caps) => res?,
                 }
                 cursor.last_extra_check = Some(Instant::now());
             }
@@ -954,6 +965,7 @@ async fn refresh(
     s: &mut Imap,
     cursor: &mut Cursor,
     full: bool,
+    caps: imap::ServerCaps,
 ) -> Result<usize> {
     // 服务器的主动通知（EXISTS/EXPUNGE 等）这里不逐条处理，清空避免通道堆满。
     while s.unsolicited_responses.try_recv().is_ok() {}
@@ -965,7 +977,7 @@ async fn refresh(
     let mut fresh: Vec<_> = if new_uids.is_empty() {
         Vec::new()
     } else {
-        imap::fetch_summaries(s, &imap::uid_set(&new_uids), &acct.id, INBOX)
+        imap::fetch_summaries_with_caps(s, &imap::uid_set(&new_uids), &acct.id, INBOX, caps)
             .await?
             .into_iter()
             .filter(|m| m.uid > cursor.last_uid)
@@ -1041,7 +1053,13 @@ async fn refresh(
     if !full && !has_fresh && !rules_changed && cursor.rule_flags_floor.is_none() {
         return Ok(received);
     }
-    refresh_inbox_flags(app, acct, s, cursor).await?;
+    refresh_inbox_flags(app, acct, s, cursor, caps).await?;
+    if caps.gmail_ext
+        && (has_fresh || full || rules_changed)
+        && let Some(state) = app.try_state::<crate::AppState>()
+    {
+        state.schedule_gmail_all_mail_delta(app, acct);
+    }
     Ok(received)
 }
 
@@ -1050,16 +1068,28 @@ async fn refresh_inbox_flags(
     acct: &Account,
     s: &mut Imap,
     cursor: &mut Cursor,
+    caps: imap::ServerCaps,
 ) -> Result<()> {
     let flags_revision = app
         .try_state::<crate::AppState>()
         .and_then(|state| state.flags_revision(acct, INBOX));
-    let items = imap::fetch_flags(s, &format!("{}:*", cursor.min_uid)).await?;
-    // 列表和搜索结果直接读本地索引，服务器上的已读/星标要同步写回
+    let full_range_caps = imap::ServerCaps {
+        condstore: false,
+        ..caps
+    };
+    let mut items =
+        imap::fetch_flags_with_caps(s, &format!("{}:*", cursor.min_uid), full_range_caps, None)
+            .await?;
+    // 列表和搜索结果直接读本地索引，服务器上的已读/星标要同步写回（同时保护本地待写标记并同步 Gmail 兄弟副本）
     let current = if let Some(state) = app.try_state::<crate::AppState>() {
-        let flags: Vec<(u32, bool, bool)> =
-            items.iter().map(|f| (f.uid, f.seen, f.flagged)).collect();
-        state.index_flags_if_current(acct, INBOX, cursor.uid_validity, flags_revision, &flags)
+        state.index_flag_states_if_current(
+            app,
+            acct,
+            INBOX,
+            cursor.uid_validity,
+            flags_revision,
+            &mut items,
+        )
     } else {
         false
     };
@@ -1073,6 +1103,7 @@ async fn refresh_inbox_flags(
                 flags_revision,
                 min_uid: cursor.min_uid,
                 items,
+                partial: false,
             },
         );
         let count = imap::inbox_unseen_count(s).await?;
@@ -1261,6 +1292,7 @@ async fn check_extra_folders(
     acct: &Account,
     s: &mut Imap,
     cursor: &mut Cursor,
+    caps: imap::ServerCaps,
 ) -> Result<()> {
     let state = app.state::<crate::AppState>();
     retry_folder_changes(app, acct, &mut cursor.folder_changes);
@@ -1300,7 +1332,7 @@ async fn check_extra_folders(
         notify(app, acct, &folder, &label, &fresh);
     }
     if let Some(next) = inbox_next {
-        refresh(app, acct, s, cursor, true).await?;
+        refresh(app, acct, s, cursor, true, caps).await?;
         // 中间的 UID 可能已经被删掉，拉不到；跳过去，免得以后每次都以为有新邮件
         cursor.last_uid = cursor.last_uid.max(next - 1);
     }
@@ -1603,6 +1635,7 @@ mod tests {
                 gm_msgid: None,
                 gm_labels: None,
             }],
+            partial: false,
         })
         .unwrap();
         assert_eq!(flags["folder"], "INBOX");

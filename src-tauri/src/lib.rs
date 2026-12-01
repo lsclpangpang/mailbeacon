@@ -389,6 +389,12 @@ fn list_headers_ready(progress: &search_index::Progress) -> bool {
     progress.complete || (progress.total > 0 && progress.indexed == progress.total)
 }
 
+#[derive(Default)]
+struct BackgroundDeltaJob {
+    running: bool,
+    dirty: bool,
+}
+
 pub struct AppState {
     compose_recovery: compose_recovery::ComposeRecovery,
     send_buffer_wake: tokio::sync::Notify,
@@ -466,6 +472,10 @@ pub struct AppState {
     cache_warm: Arc<Mutex<HashMap<String, WarmJob>>>,
     cache_arrivals: Arc<cache_arrival::Manager>,
     cache_cleanup_wake: tokio::sync::Notify,
+    server_caps: Mutex<HashMap<String, imap::ServerCaps>>,
+    pending_flag_flusher: mail_read_commands::PendingFlagFlusher,
+    gmail_delta_jobs: Mutex<HashMap<String, BackgroundDeltaJob>>,
+    freshness_jobs: Mutex<HashMap<String, Instant>>,
     wake: broadcast::Sender<()>,
     /// 界面「收取」按钮的请求，交给各账号的收信连接处理
     checks: sync::CheckMail,
@@ -517,8 +527,15 @@ impl AppState {
         }
         attachment_preview::cancel_account(account_id);
         self.cache_arrivals.stop(account_id);
+        self.pending_flag_flusher.stop(account_id);
+        self.server_caps.lock().unwrap().remove(account_id);
         let old_key = mail_ref::namespace(account_id, old_epoch);
         let prefix = format!("{old_key}|");
+        self.gmail_delta_jobs.lock().unwrap().remove(&old_key);
+        self.freshness_jobs
+            .lock()
+            .unwrap()
+            .retain(|key, _| !key.starts_with(&prefix));
         self.bodies.lock().unwrap().remove_account(&old_key);
         if let Some(disk) = self.body_store() {
             disk.clear_resume_account(&old_key);
@@ -611,12 +628,24 @@ impl AppState {
         }
     }
 
+    pub(crate) fn set_server_caps(&self, account_id: &str, caps: imap::ServerCaps) {
+        self.server_caps
+            .lock()
+            .unwrap()
+            .insert(account_id.to_string(), caps);
+    }
+
+    pub(crate) fn server_caps(&self, account_id: &str) -> Option<imap::ServerCaps> {
+        self.server_caps.lock().unwrap().get(account_id).copied()
+    }
+
     pub(crate) fn flags_revision(&self, acct: &Account, folder: &str) -> Option<u64> {
         self.search_index().ok().map(|index| {
             index.flags_revision(&mail_ref::namespace(&acct.id, acct.receive_epoch), folder)
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn index_flags_if_current(
         &self,
         acct: &Account,
@@ -639,6 +668,77 @@ impl AppState {
             flags,
         ) {
             Ok(current) => current,
+            Err(error) => {
+                eprintln!("刷新本地索引的标记失败（{folder}）：{error:#}");
+                false
+            }
+        }
+    }
+
+    pub(crate) fn index_flag_states_if_current(
+        &self,
+        app: &AppHandle,
+        acct: &Account,
+        folder: &str,
+        validity: u32,
+        revision: Option<u64>,
+        items: &mut [imap::FlagState],
+    ) -> bool {
+        if !self.connection_is_current(acct) {
+            return false;
+        }
+        let (Ok(index), Some(revision)) = (self.search_index(), revision) else {
+            return false;
+        };
+        let storage = mail_ref::namespace(&acct.id, acct.receive_epoch);
+        match index.update_flag_states_if_current(&storage, folder, validity, revision, items) {
+            Ok((current, updates)) => {
+                if current && !updates.is_empty() {
+                    let mut by_sibling_folder: HashMap<
+                        (String, u32),
+                        (u64, u32, Vec<imap::FlagState>),
+                    > = HashMap::new();
+                    for u in updates {
+                        if imap::mailbox_eq(&u.folder, folder) {
+                            if let Some(target) = items.iter_mut().find(|i| i.uid == u.uid) {
+                                target.seen = u.seen;
+                                target.flagged = u.flagged;
+                                if u.gm_labels.is_some() {
+                                    target.gm_labels = u.gm_labels;
+                                }
+                            }
+                        } else {
+                            let entry = by_sibling_folder
+                                .entry((u.folder, u.uid_validity))
+                                .or_insert_with(|| (u.flags_revision, u.uid, Vec::new()));
+                            entry.0 = entry.0.max(u.flags_revision);
+                            entry.1 = entry.1.min(u.uid);
+                            entry.2.push(imap::FlagState {
+                                uid: u.uid,
+                                seen: u.seen,
+                                flagged: u.flagged,
+                                gm_msgid: u.gm_msgid,
+                                gm_labels: u.gm_labels,
+                            });
+                        }
+                    }
+                    for ((sib_folder, sib_uv), (sib_rev, min_uid, sib_items)) in by_sibling_folder {
+                        sync::emit(
+                            app,
+                            Event::Flags {
+                                account_id: &acct.id,
+                                folder: &sib_folder,
+                                uid_validity: sib_uv,
+                                flags_revision: Some(sib_rev),
+                                min_uid,
+                                items: sib_items,
+                                partial: true,
+                            },
+                        );
+                    }
+                }
+                current
+            }
             Err(error) => {
                 eprintln!("刷新本地索引的标记失败（{folder}）：{error:#}");
                 false
@@ -1662,9 +1762,20 @@ impl AppState {
         F: for<'c> FnOnce(&'c mut Cmd, &'c Account) -> BoxFuture<'c, Result<T>>,
     {
         let (acct, secrets) = self.account(id)?;
-        let connect = || imap::login_with_proxy(&acct, &secrets.password, secrets.proxy_password());
-        let result =
-            sync::connection_scope(&acct, self.lanes.with_cmd(id, &acct, connect, f)).await;
+        let connect =
+            || imap::login_with_proxy_and_caps(&acct, &secrets.password, secrets.proxy_password());
+        let mut observed_caps = None;
+        let result = sync::connection_scope(
+            &acct,
+            self.lanes.with_cmd_caps(id, &acct, connect, |c, acct| {
+                observed_caps = Some(c.caps);
+                f(c, acct)
+            }),
+        )
+        .await;
+        if let Some(caps) = observed_caps {
+            self.set_server_caps(id, caps);
+        }
         anyhow::ensure!(
             self.connection_is_current(&acct),
             "账户连接配置已更新，请重试"
@@ -1678,9 +1789,20 @@ impl AppState {
         F: for<'c> FnOnce(&'c mut Cmd, &'c Account) -> BoxFuture<'c, Result<T>>,
     {
         let (acct, secrets) = self.account(id)?;
-        let connect = || imap::login_with_proxy(&acct, &secrets.password, secrets.proxy_password());
-        let result =
-            sync::connection_scope(&acct, self.lanes.with_cmd_low(id, &acct, connect, f)).await;
+        let connect =
+            || imap::login_with_proxy_and_caps(&acct, &secrets.password, secrets.proxy_password());
+        let mut observed_caps = None;
+        let result = sync::connection_scope(
+            &acct,
+            self.lanes.with_cmd_low_caps(id, &acct, connect, |c, acct| {
+                observed_caps = Some(c.caps);
+                f(c, acct)
+            }),
+        )
+        .await;
+        if let Some(caps) = observed_caps {
+            self.set_server_caps(id, caps);
+        }
         anyhow::ensure!(
             self.connection_is_current(&acct),
             "账户连接配置已更新，请重试"
@@ -1694,8 +1816,20 @@ impl AppState {
         F: for<'c> FnOnce(&'c mut Cmd, &'c Account) -> BoxFuture<'c, Result<T>>,
     {
         let (acct, secrets) = self.account(id)?;
-        let connect = || imap::login_with_proxy(&acct, &secrets.password, secrets.proxy_password());
-        let result = sync::connection_scope(&acct, self.lanes.with_bg(id, &acct, connect, f)).await;
+        let connect =
+            || imap::login_with_proxy_and_caps(&acct, &secrets.password, secrets.proxy_password());
+        let mut observed_caps = None;
+        let result = sync::connection_scope(
+            &acct,
+            self.lanes.with_bg_caps(id, &acct, connect, |c, acct| {
+                observed_caps = Some(c.caps);
+                f(c, acct)
+            }),
+        )
+        .await;
+        if let Some(caps) = observed_caps {
+            self.set_server_caps(id, caps);
+        }
         anyhow::ensure!(
             self.connection_is_current(&acct),
             "账户连接配置已更新，请重试"
@@ -1709,10 +1843,13 @@ impl AppState {
         F: for<'c> FnOnce(&'c mut Cmd, &'c Account) -> BoxFuture<'c, Result<T>>,
     {
         let (acct, secrets) = self.account(id)?;
-        let connect = || imap::login_with_proxy(&acct, &secrets.password, secrets.proxy_password());
+        let connect =
+            || imap::login_with_proxy_and_caps(&acct, &secrets.password, secrets.proxy_password());
+        let mut observed_caps = None;
         let result = sync::connection_scope(
             &acct,
-            self.lanes.with_reader(id, &acct, connect, |c, acct| {
+            self.lanes.with_reader_caps(id, &acct, connect, |c, acct| {
+                observed_caps = Some(c.caps);
                 // These are reader/command connections, never the independent
                 // IDLE listener. Reset the timer at each operation boundary.
                 c.s.get_mut().set_download_timeout(true);
@@ -1720,6 +1857,9 @@ impl AppState {
             }),
         )
         .await;
+        if let Some(caps) = observed_caps {
+            self.set_server_caps(id, caps);
+        }
         anyhow::ensure!(
             self.connection_is_current(&acct),
             "账户连接配置已更新，请重试"
@@ -1820,8 +1960,36 @@ impl AppState {
             Event::Unread {
                 account_id, count, ..
             } => live.entry(account_id.to_string()).or_default().unread = *count,
-            Event::Flags { .. }
-            | Event::AutoDownload { .. }
+            Event::Flags {
+                account_id,
+                folder,
+                min_uid,
+                items,
+                partial,
+                ..
+            } => {
+                if let Some(l) = live.get_mut(*account_id) {
+                    let is_inbox = folder.eq_ignore_ascii_case("INBOX");
+                    if is_inbox && !*partial {
+                        l.inbox
+                            .retain(|m| m.uid < *min_uid || items.iter().any(|f| f.uid == m.uid));
+                    }
+                    for f in items {
+                        for m in &mut l.inbox {
+                            if (is_inbox && m.uid == f.uid)
+                                || (f.gm_msgid.is_some() && m.gm_msgid == f.gm_msgid)
+                            {
+                                m.seen = f.seen;
+                                m.flagged = f.flagged;
+                                if let Some(ref labels) = f.gm_labels {
+                                    m.gm_labels = labels.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Event::AutoDownload { .. }
             | Event::BulkDownload { .. }
             | Event::RuleError { .. }
             | Event::SearchIndex { .. }
@@ -1846,6 +2014,467 @@ impl AppState {
         if let Some(old) = self.watchers.lock().unwrap().insert(id, handle) {
             old.abort();
         }
+    }
+
+    /// Gmail 实时增量同步 `[Gmail]/All Mail`：把连接初始化、INBOX 新信到达、已读/星标变化或手动收取
+    /// 合并为单账号单飞的 `with_bg` 后台增量同步，保持「所有邮件」及各 Gmail 标签投影视图实时更新。
+    pub(crate) fn schedule_gmail_all_mail_delta(&self, app: &AppHandle, acct: &Account) {
+        if acct.receive_protocol == config::ReceiveProtocol::Pop3 {
+            return;
+        }
+        let key = mail_ref::namespace(&acct.id, acct.receive_epoch);
+        {
+            let mut jobs = self.gmail_delta_jobs.lock().unwrap();
+            let job = jobs.entry(key.clone()).or_default();
+            if job.running {
+                job.dirty = true;
+                return;
+            }
+            job.running = true;
+            job.dirty = false;
+        }
+        let app = app.clone();
+        let account_id = acct.id.clone();
+        let epoch = acct.receive_epoch;
+        tauri::async_runtime::spawn(async move {
+            loop {
+                run_gmail_all_mail_delta_once(&app, &account_id, epoch).await;
+                let Some(state) = app.try_state::<AppState>() else {
+                    return;
+                };
+                let mut jobs = state.gmail_delta_jobs.lock().unwrap();
+                let Some(job) = jobs.get_mut(&key) else {
+                    return;
+                };
+                if job.dirty {
+                    job.dirty = false;
+                    continue;
+                }
+                job.running = false;
+                return;
+            }
+        });
+    }
+
+    /// 打开任意非 `INBOX` 文件夹命中本地快照时，若上次校验距今 >= 15s，异步在 `with_bg` 做 1-RTT
+    /// `STATUS` 新鲜度检查；若有变更则执行 `sync_folder_delta` 并通知前端无缝刷新。
+    pub(crate) fn maybe_verify_folder_freshness(
+        &self,
+        app: &AppHandle,
+        account_id: &str,
+        folder: &str,
+    ) {
+        if folder.is_empty()
+            || folder.starts_with("__")
+            || folder.eq_ignore_ascii_case("INBOX")
+            || self.is_pop3(account_id).unwrap_or(true)
+        {
+            return;
+        }
+        let Ok(acct) = self.configured_account(account_id) else {
+            return;
+        };
+        let Ok(index) = self.search_index().cloned() else {
+            return;
+        };
+        let storage = mail_ref::namespace(account_id, acct.receive_epoch);
+
+        // 若该文件夹已走 Gmail All Mail 投影，则直接检查 All Mail 新鲜度
+        if let Ok(Some((all_mail, _))) = index.gmail_all_mail_source(account_id, acct.receive_epoch)
+        {
+            let is_trash_or_junk = self
+                .folders
+                .lock()
+                .unwrap()
+                .get(account_id)
+                .and_then(|list| list.iter().find(|f| imap::mailbox_eq(&f.path, folder)))
+                .is_some_and(|f| matches!(f.role.as_str(), "trash" | "junk"));
+            if !is_trash_or_junk {
+                if index
+                    .meta_age(&storage, &all_mail)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|age| age < Duration::from_secs(15))
+                {
+                    return;
+                }
+                self.schedule_gmail_all_mail_delta(app, &acct);
+                return;
+            }
+        }
+
+        if index
+            .meta_age(&storage, folder)
+            .ok()
+            .flatten()
+            .is_some_and(|age| age < Duration::from_secs(15))
+        {
+            return;
+        }
+        let job_key = format!("{storage}|{folder}");
+        {
+            let mut jobs = self.freshness_jobs.lock().unwrap();
+            if jobs
+                .get(&job_key)
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(10))
+            {
+                return;
+            }
+            jobs.insert(job_key.clone(), Instant::now());
+        }
+
+        let app = app.clone();
+        let account_id = account_id.to_string();
+        let folder = folder.to_string();
+        let epoch = acct.receive_epoch;
+        tauri::async_runtime::spawn(async move {
+            verify_folder_freshness_once(&app, &index, &account_id, epoch, &folder).await;
+        });
+    }
+}
+
+async fn run_gmail_all_mail_delta_once(app: &AppHandle, account_id: &str, epoch: u64) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let Ok(acct) = state.configured_account(account_id) else {
+        return;
+    };
+    if acct.receive_epoch != epoch || acct.receive_protocol == config::ReceiveProtocol::Pop3 {
+        return;
+    }
+    let Ok(index) = state.search_index().cloned() else {
+        return;
+    };
+    let storage = mail_ref::namespace(account_id, epoch);
+
+    let mut all_mail_opt = state
+        .folders
+        .lock()
+        .unwrap()
+        .get(account_id)
+        .and_then(|list| {
+            list.iter()
+                .find(|f| f.role == "all")
+                .map(|f| f.path.clone())
+        })
+        .or_else(|| {
+            index
+                .saved_folders(account_id, epoch)
+                .ok()
+                .and_then(|list| {
+                    list.iter()
+                        .find(|f| f.role == "all")
+                        .map(|f| f.path.clone())
+                })
+        });
+
+    if all_mail_opt.is_none() {
+        let idx = index.clone();
+        let acct_id = account_id.to_string();
+        if let Ok(Some(found)) = state
+            .with_bg(account_id, move |c, cur| {
+                Box::pin(async move {
+                    if cur.receive_epoch != epoch || !c.caps.gmail_ext {
+                        return Ok(None);
+                    }
+                    let (folders, statuses) =
+                        imap::list_folders_with_status_info(&mut c.s, Some(c.caps)).await?;
+                    let all_mail = folders
+                        .iter()
+                        .find(|f| f.role == "all")
+                        .map(|f| f.path.clone());
+                    let _ = idx.save_folders(&acct_id, epoch, &folders);
+                    for s in statuses {
+                        if let Ok(rev) = idx.sidebar_status_revision(&acct_id, epoch, &s.folder) {
+                            let _ = idx.record_sidebar_status_full_if_current(
+                                &acct_id,
+                                epoch,
+                                &s.folder,
+                                s.validity,
+                                s.messages,
+                                s.uid_next,
+                                s.highest_modseq,
+                                rev,
+                            );
+                        }
+                    }
+                    Ok(Some((folders, all_mail)))
+                })
+            })
+            .await
+        {
+            let (folders, found_all) = found;
+            state
+                .folders
+                .lock()
+                .unwrap()
+                .insert(account_id.to_string(), folders);
+            all_mail_opt = found_all;
+        }
+    }
+
+    let Some(all_mail) = all_mail_opt else {
+        return;
+    };
+
+    let ready = index
+        .progress(&storage, &all_mail)
+        .map(|p| list_headers_ready(&p))
+        .unwrap_or(false);
+    if !ready {
+        state.ensure_list_index(app, account_id, &all_mail, false);
+        return;
+    }
+
+    let idx = index.clone();
+    let storage_ref = storage.clone();
+    let all_mail_ref = all_mail.clone();
+    let acct_id = account_id.to_string();
+    let outcome = state
+        .with_bg(account_id, move |c, cur| {
+            Box::pin(async move {
+                anyhow::ensure!(cur.receive_epoch == epoch, "账号代际已变更");
+                let caps = c.caps;
+                let rev = idx.sidebar_status_revision(&acct_id, epoch, &all_mail_ref)?;
+                if let Ok(status_info) =
+                    imap::mailbox_status_info(&mut c.s, &all_mail_ref, caps).await
+                {
+                    let _ = idx.record_sidebar_status_full_if_current(
+                        &acct_id,
+                        epoch,
+                        &all_mail_ref,
+                        status_info.validity,
+                        status_info.messages,
+                        status_info.uid_next,
+                        status_info.highest_modseq,
+                        rev,
+                    );
+                    if !idx.folder_needs_delta_sync(&acct_id, epoch, &all_mail_ref)? {
+                        let _ = idx.touch_meta_updated_at(
+                            &storage_ref,
+                            &all_mail_ref,
+                            status_info.validity,
+                        );
+                        return Ok(None);
+                    }
+                }
+                let delta = search_index::sync_folder_delta(
+                    &mut c.s,
+                    &idx,
+                    &storage_ref,
+                    &all_mail_ref,
+                    caps,
+                )
+                .await?;
+                if delta.validity > 0 {
+                    c.set_selected(all_mail_ref, delta.validity);
+                } else {
+                    c.clear_selected();
+                }
+                Ok(Some(delta))
+            })
+        })
+        .await;
+
+    match outcome {
+        Ok(Some(delta)) => {
+            if state
+                .configured_account(account_id)
+                .ok()
+                .is_none_or(|a| a.receive_epoch != epoch)
+            {
+                return;
+            }
+            if delta.full_rebuild_needed {
+                state.ensure_list_index(app, account_id, &all_mail, true);
+                return;
+            }
+            emit_delta_outcome(app, &state, account_id, &all_mail, delta, true);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("增量同步 Gmail 所有邮件失败（{account_id}）：{error:#}");
+        }
+    }
+}
+
+async fn verify_folder_freshness_once(
+    app: &AppHandle,
+    index: &Arc<search_index::SearchIndex>,
+    account_id: &str,
+    epoch: u64,
+    folder: &str,
+) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    if state
+        .configured_account(account_id)
+        .ok()
+        .is_none_or(|a| a.receive_epoch != epoch)
+    {
+        return;
+    }
+    let storage = mail_ref::namespace(account_id, epoch);
+    let idx = index.clone();
+    let storage_ref = storage.clone();
+    let folder_ref = folder.to_string();
+    let acct_id = account_id.to_string();
+
+    let outcome = state
+        .with_bg(account_id, move |c, cur| {
+            Box::pin(async move {
+                anyhow::ensure!(cur.receive_epoch == epoch, "账号代际已变更");
+                let caps = c.caps;
+                let rev = idx.sidebar_status_revision(&acct_id, epoch, &folder_ref)?;
+                if let Ok(status_info) =
+                    imap::mailbox_status_info(&mut c.s, &folder_ref, caps).await
+                {
+                    let _ = idx.record_sidebar_status_full_if_current(
+                        &acct_id,
+                        epoch,
+                        &folder_ref,
+                        status_info.validity,
+                        status_info.messages,
+                        status_info.uid_next,
+                        status_info.highest_modseq,
+                        rev,
+                    );
+                    if !idx.folder_needs_delta_sync(&acct_id, epoch, &folder_ref)? {
+                        let _ = idx.touch_meta_updated_at(
+                            &storage_ref,
+                            &folder_ref,
+                            status_info.validity,
+                        );
+                        return Ok(None);
+                    }
+                }
+                let delta = search_index::sync_folder_delta(
+                    &mut c.s,
+                    &idx,
+                    &storage_ref,
+                    &folder_ref,
+                    caps,
+                )
+                .await?;
+                if delta.validity > 0 {
+                    c.set_selected(folder_ref, delta.validity);
+                } else {
+                    c.clear_selected();
+                }
+                Ok(Some(delta))
+            })
+        })
+        .await;
+
+    if let Ok(Some(delta)) = outcome {
+        if state
+            .configured_account(account_id)
+            .ok()
+            .is_none_or(|a| a.receive_epoch != epoch)
+        {
+            return;
+        }
+        if delta.full_rebuild_needed {
+            state.ensure_list_index(app, account_id, folder, true);
+            return;
+        }
+        emit_delta_outcome(app, &state, account_id, folder, delta, false);
+    }
+}
+
+fn emit_delta_outcome(
+    app: &AppHandle,
+    state: &AppState,
+    account_id: &str,
+    folder: &str,
+    delta: search_index::DeltaOutcome,
+    is_gmail_all_mail: bool,
+) {
+    let changed_structure = delta.added > 0 || delta.removed > 0;
+    let changed_flags = !delta.propagated.is_empty();
+    if !changed_structure && !changed_flags {
+        return;
+    }
+
+    let mut by_folder: HashMap<(String, u32), (u64, u32, Vec<imap::FlagState>)> = HashMap::new();
+    for u in delta.propagated {
+        let entry = by_folder
+            .entry((u.folder, u.uid_validity))
+            .or_insert_with(|| (u.flags_revision, u.uid, Vec::new()));
+        entry.0 = entry.0.max(u.flags_revision);
+        entry.1 = entry.1.min(u.uid);
+        entry.2.push(imap::FlagState {
+            uid: u.uid,
+            seen: u.seen,
+            flagged: u.flagged,
+            gm_msgid: u.gm_msgid,
+            gm_labels: u.gm_labels,
+        });
+    }
+
+    for ((target_folder, uv), (rev, min_uid, items)) in by_folder {
+        sync::emit(
+            app,
+            Event::Flags {
+                account_id,
+                folder: &target_folder,
+                uid_validity: uv,
+                flags_revision: Some(rev),
+                min_uid,
+                items,
+                partial: true,
+            },
+        );
+    }
+
+    if changed_structure || is_gmail_all_mail {
+        sync::emit(
+            app,
+            Event::ListIndex {
+                account_id,
+                folder,
+                error: None,
+            },
+        );
+        if is_gmail_all_mail {
+            let projected_folders: Vec<String> = state
+                .folders
+                .lock()
+                .unwrap()
+                .get(account_id)
+                .map(|list| {
+                    list.iter()
+                        .filter(|f| {
+                            !imap::mailbox_eq(&f.path, folder)
+                                && !f.path.eq_ignore_ascii_case("INBOX")
+                                && !matches!(f.role.as_str(), "trash" | "junk")
+                        })
+                        .map(|f| f.path.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for pf in projected_folders {
+                sync::emit(
+                    app,
+                    Event::FolderChanged {
+                        account_id,
+                        folder: &pf,
+                    },
+                );
+            }
+        }
+        sidebar_counts::schedule_refresh(
+            app.clone(),
+            account_id.to_string(),
+            false,
+            if is_gmail_all_mail {
+                Vec::new()
+            } else {
+                vec![folder.to_string()]
+            },
+        );
     }
 }
 
@@ -2249,6 +2878,16 @@ async fn remove_account(state: State<'_, AppState>, account_id: String) -> CmdRe
     }
     state.checks.remove(&account_id);
     state.cache_arrivals.stop(&account_id);
+    state.pending_flag_flusher.stop(&account_id);
+    state.server_caps.lock().unwrap().remove(&account_id);
+    let old_key = mail_ref::namespace(&account_id, receive_epoch);
+    let prefix = format!("{old_key}|");
+    state.gmail_delta_jobs.lock().unwrap().remove(&old_key);
+    state
+        .freshness_jobs
+        .lock()
+        .unwrap()
+        .retain(|key, _| !key.starts_with(&prefix));
     if let Some(h) = state.watchers.lock().unwrap().remove(&account_id) {
         h.abort();
     }
@@ -2416,15 +3055,23 @@ struct MessagePage {
     /// SELECT 确认的代次，空远端页也要让界面及时丢弃旧代列表。
     #[serde(skip_serializing_if = "Option::is_none")]
     uid_validity: Option<u32>,
+    /// 本页快照对应的单调文件夹标记代数，防止被动旧事件覆盖已确认已读/星标。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flags_revision: Option<u64>,
 }
 
 impl MessagePage {
     fn whole(items: Vec<Summary>) -> Self {
+        Self::whole_with_revision(items, None)
+    }
+
+    fn whole_with_revision(items: Vec<Summary>, flags_revision: Option<u64>) -> Self {
         Self {
             items,
             complete: true,
             more: false,
             uid_validity: None,
+            flags_revision,
         }
     }
 
@@ -2434,12 +3081,24 @@ impl MessagePage {
             complete: false,
             more,
             uid_validity: None,
+            flags_revision: None,
         }
     }
 
+    #[allow(dead_code)]
     fn remote(items: Vec<Summary>, more: bool, uid_validity: u32) -> Self {
+        Self::remote_with_revision(items, more, uid_validity, None)
+    }
+
+    fn remote_with_revision(
+        items: Vec<Summary>,
+        more: bool,
+        uid_validity: u32,
+        flags_revision: Option<u64>,
+    ) -> Self {
         Self {
             uid_validity: Some(uid_validity),
+            flags_revision,
             ..Self::partial(items, more)
         }
     }
@@ -2501,13 +3160,9 @@ async fn list_messages(
         &folder,
         before.is_none() && !flagged_only && !unread_only,
     );
+    let storage = state.receive_namespace(&account_id).map_err(err)?;
     let cached = state.search_index().and_then(|index| {
-        index.list_request_snapshot(
-            &state.receive_namespace(&account_id)?,
-            &folder,
-            before,
-            force_refresh,
-        )
+        index.list_request_snapshot_with_revision(&storage, &folder, before, force_refresh)
     });
     if force_refresh {
         if let Err(error) = &cached {
@@ -2515,34 +3170,34 @@ async fn list_messages(
         }
         state.ensure_list_index(&app, &account_id, &folder, true);
     }
-    // 摘要已经完整索引到本地时直接读本地库：几千封的收件箱不用再一页一页
-    // 从服务器取，列表一次就能全显示。索引由后台任务增量维护，新邮件、改
-    // 标记、移动/删除都会马上写回；索引还没建好时照旧走下面的服务器分页。
+    // 摘要已经完整索引到本地时直接读本地库：几千封的收件箱或「所有邮件」不用再一页一页
+    // 从服务器取，列表一次就能全显示。非 INBOX 文件夹若超过新鲜度阈值会在后台做 1-RTT STATUS 校验。
     if before.is_none() && !force_refresh {
-        if let Ok(Some(items)) = cached {
+        if let Ok(Some((items, snapshot_rev))) = cached {
             if !(unread_only || flagged_only) {
-                return Ok(MessagePage::whole(items));
+                state.maybe_verify_folder_freshness(&app, &account_id, &folder);
+                return Ok(MessagePage::whole_with_revision(items, Some(snapshot_rev)));
             }
-            // 「所有未读 / 已标星」要跟侧栏的实时未读数对得上：先用索引状态
-            // 圈出候选（通常几百封），再用服务器最新标记确认一次，不必为整个
-            // 文件夹（几万封）拉一遍标记；服务器取不到就先用索引状态。
+            // 「所有未读 / 已标星」跟侧栏实时计数保持一致：先筛本地候选，在线时再对候选 UID 确认一次
+            // 服务器标记（写回时经过 `update_flag_states_if_current` 严格保护尚未刷完的 `mail_pending_flags`）。
             let mut candidates: Vec<Summary> = items
                 .into_iter()
                 .filter(|m| if unread_only { !m.seen } else { m.flagged })
                 .collect();
+            let mut final_rev = snapshot_rev;
             let uids: Vec<u32> = candidates.iter().map(|m| m.uid).collect();
             if !uids.is_empty() {
-                let path = folder.clone();
+                let target_folder = candidates[0].folder.clone();
                 let index = state.search_index().ok().cloned();
                 let expected = candidates[0].clone();
-                let flags = state
+                let refreshed = state
                     .with_cmd(&account_id, |c, acct| {
                         Box::pin(async move {
-                            let validity = c.ensure_selected(&path).await?;
+                            let validity = c.ensure_selected(&target_folder).await?;
                             if acct.receive_epoch != expected.receive_epoch
                                 || validity != expected.uid_validity
                             {
-                                let fresh_validity = c.force_select(&path).await?;
+                                let fresh_validity = c.force_select(&target_folder).await?;
                                 if acct.receive_epoch != expected.receive_epoch
                                     || fresh_validity != expected.uid_validity
                                 {
@@ -2552,32 +3207,49 @@ async fn list_messages(
                             let storage = mail_ref::namespace(&acct.id, acct.receive_epoch);
                             let revision = index
                                 .as_ref()
-                                .map(|index| index.flags_revision(&storage, &path));
-                            let flags = imap::fetch_flags(&mut c.s, &imap::uid_set(&uids)).await?;
-                            // Keep the snapshot write inside the same command lane as
-                            // the FETCH: a later mutation must be the last index writer.
+                                .map(|index| index.flags_revision(&storage, &target_folder));
+                            let check_caps = imap::ServerCaps {
+                                condstore: false,
+                                ..c.caps
+                            };
+                            let flags = imap::fetch_flags_with_caps(
+                                &mut c.s,
+                                &imap::uid_set(&uids),
+                                check_caps,
+                                None,
+                            )
+                            .await?;
                             if let (Some(index), Some(revision)) = (index.as_ref(), revision) {
-                                let updates: Vec<_> =
-                                    flags.iter().map(|f| (f.uid, f.seen, f.flagged)).collect();
-                                index.update_flags_if_current(
-                                    &storage, &path, validity, revision, &updates,
+                                index.update_flag_states_if_current(
+                                    &storage,
+                                    &target_folder,
+                                    validity,
+                                    revision,
+                                    &flags,
                                 )?;
                             }
-                            Ok(flags)
+                            Ok(())
                         })
                     })
                     .await;
-                if let Ok(flags) = flags {
-                    let by_uid: HashMap<u32, imap::FlagState> =
-                        flags.into_iter().map(|f| (f.uid, f)).collect();
-                    candidates.retain(|m| {
-                        by_uid
-                            .get(&m.uid)
-                            .is_some_and(|f| if unread_only { !f.seen } else { f.flagged })
-                    });
+                if refreshed.is_ok()
+                    && let Ok(index) = state.search_index()
+                    && let Ok(Some((reloaded, rev))) =
+                        index.list_request_snapshot_with_revision(&storage, &folder, None, false)
+                {
+                    candidates = reloaded
+                        .into_iter()
+                        .filter(|m| if unread_only { !m.seen } else { m.flagged })
+                        .collect();
+                    final_rev = rev;
                 }
+            } else {
+                state.maybe_verify_folder_freshness(&app, &account_id, &folder);
             }
-            return Ok(MessagePage::whole(candidates));
+            return Ok(MessagePage::whole_with_revision(
+                candidates,
+                Some(final_rev),
+            ));
         }
     }
     // 这个文件夹还没建过摘要索引：后台补一份（只摘要），下次打开就能读本地
@@ -2600,6 +3272,10 @@ async fn list_messages(
         .with_cmd(&account_id, |c, acct| {
             Box::pin(async move {
                 let storage = mail_ref::namespace(&acct.id, acct.receive_epoch);
+                let was_selected = c
+                    .selected
+                    .as_ref()
+                    .is_some_and(|sel| imap::mailbox_eq(&sel.folder, &folder));
                 let validity = if force_refresh {
                     let v =
                         select_list_snapshot(&mut c.s, index.as_deref(), &storage, &folder).await?;
@@ -2607,31 +3283,49 @@ async fn list_messages(
                     v
                 } else {
                     let v = c.ensure_selected(&folder).await?;
+                    if was_selected {
+                        // RFC 3501：复用已 SELECT 连接时先发一次轻量 NOOP 暴露新到达邮件
+                        let _ = tokio::time::timeout(imap::OP_TIMEOUT, c.s.noop()).await;
+                    }
                     if let Some(index) = index.as_deref() {
                         index.record_snapshot(&storage, &folder, v)?;
                     }
                     v
                 };
+                let pre_rev = index
+                    .as_ref()
+                    .map(|index| index.flags_revision(&storage, &folder));
                 let (uids, more) =
                     imap::page_uids_matching_limited(&mut c.s, criteria, before, page).await?;
                 if uids.is_empty() {
-                    return Ok((Vec::new(), false, validity));
+                    return Ok((Vec::new(), false, validity, pre_rev));
                 }
-                let mut items =
-                    imap::fetch_summaries(&mut c.s, &imap::uid_set(&uids), &acct.id, &folder)
-                        .await?;
+                let mut items = imap::fetch_summaries_with_caps(
+                    &mut c.s,
+                    &imap::uid_set(&uids),
+                    &acct.id,
+                    &folder,
+                    c.caps,
+                )
+                .await?;
                 for m in &mut items {
                     m.receive_epoch = acct.receive_epoch;
                     m.uid_validity = validity;
                 }
+                let mut out_rev = pre_rev;
                 if let Some(index) = index {
-                    let _ = index.upsert_summaries(&storage, &folder, validity, &items);
+                    let _ = index.upsert_snapshot_summaries(
+                        &storage, &folder, validity, pre_rev, &mut items,
+                    );
+                    out_rev = Some(index.flags_revision(&storage, &folder));
                 }
-                Ok((items, more, validity))
+                Ok((items, more, validity, out_rev))
             })
         })
         .await
-        .map(|(items, more, validity)| MessagePage::remote(items, more, validity))
+        .map(|(items, more, validity, rev)| {
+            MessagePage::remote_with_revision(items, more, validity, rev)
+        })
         .map_err(err)
 }
 
@@ -4354,9 +5048,21 @@ async fn prefetch_message_view(
 
 /// 前端监听到浏览器 online/offline 或网络切换事件时通知后端立即失效半开旧连接并唤醒收信。
 #[tauri::command]
-fn notify_network_change(state: State<'_, AppState>) -> CmdResult<()> {
+fn notify_network_change(state: State<'_, AppState>, app: AppHandle) -> CmdResult<()> {
     state.lanes.bump_network_epoch();
     let _ = state.wake.send(());
+    let imap_ids: Vec<String> = state
+        .store
+        .lock()
+        .unwrap()
+        .accounts
+        .iter()
+        .filter(|a| a.receive_protocol != config::ReceiveProtocol::Pop3)
+        .map(|a| a.id.clone())
+        .collect();
+    for id in imap_ids {
+        state.pending_flag_flusher.wake(&app, &id);
+    }
     Ok(())
 }
 
@@ -7462,6 +8168,10 @@ pub fn run() {
                 cache_warm: Arc::default(),
                 cache_arrivals,
                 cache_cleanup_wake: tokio::sync::Notify::new(),
+                server_caps: Mutex::default(),
+                pending_flag_flusher: mail_read_commands::PendingFlagFlusher::default(),
+                gmail_delta_jobs: Mutex::default(),
+                freshness_jobs: Mutex::default(),
                 wake,
                 checks: sync::CheckMail::default(),
             });

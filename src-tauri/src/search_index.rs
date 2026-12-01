@@ -659,6 +659,7 @@ impl SearchIndex {
 
     /// Shared with list_messages: only an explicit first-page refresh invalidates
     /// coverage. Pagination and index-completion reloads must not restart indexing.
+    #[allow(dead_code)]
     pub(crate) fn list_request_snapshot(
         &self,
         account: &str,

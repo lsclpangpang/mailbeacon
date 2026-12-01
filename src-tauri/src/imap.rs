@@ -195,6 +195,7 @@ pub async fn login_with_proxy_and_caps(
     Ok((s, parsed_caps))
 }
 
+#[allow(dead_code)]
 pub async fn has_capability(s: &mut Imap, cap: &str) -> Result<bool> {
     Ok(timeout(OP_TIMEOUT, s.capabilities()).await??.has_str(cap))
 }
@@ -1468,6 +1469,7 @@ where
 }
 
 /// 兼容既有调用方的三元组接口 `(folder, validity, total)`。
+#[allow(dead_code)]
 pub async fn list_folders_with_status<T>(
     s: &mut Session<T>,
 ) -> Result<(Vec<Folder>, Vec<(String, u32, u32)>)>

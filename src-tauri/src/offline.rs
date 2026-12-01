@@ -12,6 +12,10 @@ pub struct SnapshotMessage {
     pub snapshot_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flags_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gm_msgid: Option<String>,
 }
 
 /// A damaged local file must never become a successful online cache hit either.
@@ -35,13 +39,26 @@ pub async fn read_snapshot(
         bail!("该邮件来自更换收信服务器前的旧账户快照，请重新选择当前邮箱邮件");
     }
     let (snapshot_at, full) = index.snapshot_reference(source)?;
+    let storage = namespace(&source.account_id, source.receive_epoch);
     let key = (
-        namespace(&source.account_id, source.receive_epoch),
+        storage.clone(),
         source.folder.clone(),
         source.uid_validity,
         source.uid,
     );
-    let Some((raw, date)) = cached_body(cache, &key).await else {
+    let mut found = cached_body(cache, &key).await;
+    if found.is_none()
+        && let Ok(siblings) = index.sibling_sources_by_gm_msgid(source)
+    {
+        for sib in siblings {
+            let sib_key = (storage.clone(), sib.folder, sib.uid_validity, sib.uid);
+            if let Some(hit) = cached_body(cache, &sib_key).await {
+                found = Some(hit);
+                break;
+            }
+        }
+    }
+    let Some((raw, date)) = found else {
         bail!(if full {
             "此邮件的本地正文已清理或归档目录不在线；联网后可重新下载"
         } else {
@@ -54,6 +71,7 @@ pub async fn read_snapshot(
     // Disk/archive reads can yield while synchronization replaces the folder's
     // generation. Do not publish bytes whose snapshot identity has since expired.
     index.snapshot_reference(source)?;
+    let gm_msgid = index.snapshot_summary(source).ok().and_then(|s| s.gm_msgid);
     message.uid_validity = Some(source.uid_validity);
     // Offline reading never asks for or sends an MDN receipt.
     message.receipt_to = None;
@@ -64,5 +82,7 @@ pub async fn read_snapshot(
         read_marked: false,
         snapshot_at,
         sync_error: None,
+        flags_revision: None,
+        gm_msgid,
     })
 }
