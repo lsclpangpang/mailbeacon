@@ -774,6 +774,7 @@ impl Mailbox {
             message_id: meta.message_id.clone(),
             in_reply_to: meta.in_reply_to.clone(),
             references: meta.references.clone(),
+            ..Default::default()
         })
     }
 }
@@ -1234,6 +1235,7 @@ pub fn summary_from_raw(
         message_id,
         in_reply_to,
         references,
+        ..Default::default()
     })
 }
 

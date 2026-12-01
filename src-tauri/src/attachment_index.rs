@@ -343,29 +343,70 @@ pub fn query(conn: &Connection, input: &Query) -> Result<Page> {
             catalog_incomplete: vec![],
         });
     }
-    let mut sql = format!(
-        "SELECT a.item FROM attachment_metadata a JOIN mail_index_meta m ON a.storage_account=m.account_id AND a.folder=m.folder AND a.uid_validity=m.uid_validity WHERE ({})",
-        clauses.join(" OR ")
-    );
+    let mut filter_sql = format!("WHERE ({})", clauses.join(" OR "));
     for (field, value) in [
         ("filename", &normalized.query),
         ("sender", &normalized.sender),
     ] {
         if !value.trim().is_empty() {
-            sql.push_str(&format!(" AND instr(lower(a.{field}),?)>0"));
+            filter_sql.push_str(&format!(" AND instr(lower(a.{field}),?)>0"));
             values.push(value.trim().to_lowercase().into());
         }
     }
-    match normalized.kind.as_str(){"pdf"=>sql.push_str(" AND lower(a.mime)='application/pdf'"),"image"=>sql.push_str(" AND lower(a.mime) LIKE 'image/%'"),"spreadsheet"=>sql.push_str(" AND (lower(a.mime) LIKE '%spreadsheet%' OR lower(a.mime) LIKE '%excel%' OR lower(a.mime)='text/csv')"),"other"=>sql.push_str(" AND lower(a.mime) NOT LIKE 'image/%' AND lower(a.mime)!='application/pdf' AND lower(a.mime) NOT LIKE '%spreadsheet%' AND lower(a.mime) NOT LIKE '%excel%' AND lower(a.mime)!='text/csv'"),_=>{}}
+    match normalized.kind.as_str(){"pdf"=>filter_sql.push_str(" AND lower(a.mime)='application/pdf'"),"image"=>filter_sql.push_str(" AND lower(a.mime) LIKE 'image/%'"),"spreadsheet"=>filter_sql.push_str(" AND (lower(a.mime) LIKE '%spreadsheet%' OR lower(a.mime) LIKE '%excel%' OR lower(a.mime)='text/csv')"),"other"=>filter_sql.push_str(" AND lower(a.mime) NOT LIKE 'image/%' AND lower(a.mime)!='application/pdf' AND lower(a.mime) NOT LIKE '%spreadsheet%' AND lower(a.mime) NOT LIKE '%excel%' AND lower(a.mime)!='text/csv'"),_=>{}}
     if let Some(v) = normalized.after {
-        sql.push_str(" AND a.message_date>=?");
+        filter_sql.push_str(" AND a.message_date>=?");
         values.push(v.into());
     }
     if let Some(v) = normalized.before {
-        sql.push_str(" AND a.message_date<?");
+        filter_sql.push_str(" AND a.message_date<?");
         values.push(v.into());
     }
-    sql.push_str(" ORDER BY a.message_date DESC,a.storage_account,a.folder,a.uid_validity,a.uid DESC,a.part_id LIMIT ? OFFSET ?");
+    let sql = format!(
+        "WITH matched AS (
+            SELECT a.item AS item,
+                   a.message_date AS message_date,
+                   a.storage_account AS storage_account,
+                   a.folder AS folder,
+                   a.uid_validity AS uid_validity,
+                   a.uid AS uid,
+                   a.part_id AS part_id,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY a.storage_account,
+                           CASE WHEN i.gm_msgid != '' THEN 'gm:' || i.gm_msgid
+                                ELSE 'raw:' || a.folder || char(31) || a.uid_validity || char(31) || a.uid
+                           END,
+                           a.part_id
+                       ORDER BY
+                           CASE
+                               WHEN upper(a.folder) = 'INBOX' THEN 0
+                               WHEN EXISTS (
+                                   SELECT 1 FROM mail_folder_snapshot fs
+                                   WHERE fs.account_id = a.storage_account
+                                     AND fs.folder = a.folder
+                                     AND fs.role = 'all'
+                               ) THEN 1
+                               ELSE 2
+                           END ASC,
+                           a.uid DESC
+                   ) AS rn
+            FROM attachment_metadata a
+            JOIN mail_index i
+              ON a.storage_account = i.account_id
+             AND a.folder = i.folder
+             AND a.uid_validity = i.uid_validity
+             AND a.uid = i.uid
+            JOIN mail_index_meta m
+              ON i.account_id = m.account_id
+             AND i.folder = m.folder
+             AND i.uid_validity = m.uid_validity
+            {filter_sql}
+        )
+        SELECT item FROM matched
+        WHERE rn = 1
+        ORDER BY message_date DESC, storage_account, folder, uid_validity, uid DESC, part_id
+        LIMIT ? OFFSET ?"
+    );
     values.push(((normalized.page_size + 1) as i64).into());
     values.push(i64::try_from(offset)?.into());
     let mut stmt = conn.prepare(&sql)?;
@@ -457,6 +498,7 @@ mod tests {
             message_id: String::new(),
             in_reply_to: String::new(),
             references: vec![],
+            ..Default::default()
         };
         index.record_snapshot(&key, "INBOX", 7).unwrap();
         index

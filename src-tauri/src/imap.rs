@@ -97,6 +97,39 @@ pub fn extra_ca_pem() -> Option<Vec<u8>> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServerCaps {
+    pub gmail_ext: bool,
+    pub condstore: bool,
+    pub list_status: bool,
+    pub idle: bool,
+    pub uidplus: bool,
+    pub r#move: bool,
+}
+
+impl ServerCaps {
+    pub fn from_imap(caps: &async_imap::types::Capabilities) -> Self {
+        Self {
+            gmail_ext: caps.has_str("X-GM-EXT-1"),
+            condstore: caps.has_str("CONDSTORE"),
+            list_status: caps.has_str("LIST-STATUS"),
+            idle: caps.has_str("IDLE"),
+            uidplus: caps.has_str("UIDPLUS"),
+            r#move: caps.has_str("MOVE"),
+        }
+    }
+}
+
+pub async fn server_caps<T>(s: &mut Session<T>) -> Result<ServerCaps>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let caps = timeout(OP_TIMEOUT, s.capabilities())
+        .await
+        .context("查询服务器能力超时")??;
+    Ok(ServerCaps::from_imap(&caps))
+}
+
 #[allow(dead_code)]
 pub async fn login(acct: &Account, pass: &str) -> Result<Imap> {
     login_with_proxy(acct, pass, None).await
@@ -107,6 +140,14 @@ pub async fn login_with_proxy(
     pass: &str,
     proxy_pass: Option<&str>,
 ) -> Result<Imap> {
+    Ok(login_with_proxy_and_caps(acct, pass, proxy_pass).await?.0)
+}
+
+pub async fn login_with_proxy_and_caps(
+    acct: &Account,
+    pass: &str,
+    proxy_pass: Option<&str>,
+) -> Result<(Imap, ServerCaps)> {
     let host = acct.imap_host.as_str();
     let tcp = crate::proxy::connect_tcp(
         Some(&acct.proxy),
@@ -142,6 +183,7 @@ pub async fn login_with_proxy(
 
     // 163/126 要求登录后先发 ID 表明客户端身份，否则 SELECT 会报 "Unsafe Login"。
     let caps = timeout(OP_TIMEOUT, s.capabilities()).await??;
+    let parsed_caps = ServerCaps::from_imap(&caps);
     if caps.has_str("ID") {
         let ident = [
             ("name", Some("MailBeacon")),
@@ -150,7 +192,7 @@ pub async fn login_with_proxy(
         ];
         let _ = timeout(OP_TIMEOUT, s.id(ident)).await;
     }
-    Ok(s)
+    Ok((s, parsed_caps))
 }
 
 pub async fn has_capability(s: &mut Imap, cap: &str) -> Result<bool> {
@@ -183,6 +225,13 @@ pub struct Summary {
     pub message_id: String,
     pub in_reply_to: String,
     pub references: Vec<String>,
+    /// Gmail X-GM-MSGID / X-GM-THRID（u64 以十进制字符串序列化，避免 JS 2^53 精度丢失）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gm_msgid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gm_thrid: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gm_labels: Vec<String>,
 }
 
 impl Default for Summary {
@@ -205,6 +254,9 @@ impl Default for Summary {
             message_id: String::new(),
             in_reply_to: String::new(),
             references: Vec::new(),
+            gm_msgid: None,
+            gm_thrid: None,
+            gm_labels: Vec::new(),
         }
     }
 }
@@ -258,15 +310,94 @@ pub fn thread_headers(p: Option<&mailbeacon_parser::Message<'_>>) -> (String, St
     )
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FlagState {
     pub uid: u32,
     pub seen: bool,
     pub flagged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gm_msgid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gm_labels: Option<Vec<String>>,
 }
 
 const SUMMARY_ITEMS: &str = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER])";
+const GMAIL_SUMMARY_ITEMS: &str =
+    "(UID FLAGS INTERNALDATE X-GM-MSGID X-GM-THRID X-GM-LABELS BODY.PEEK[HEADER])";
+
+/// 规范化 `AttributeValue::GmailLabels` 返回的原始标签：
+/// 1. 反转义 `imap-proto` `quoted_utf8` 未处理的 `\\` -> `\` 与 `\"` -> `"`；
+/// 2. 不区分大小写规范化 Gmail 系统标签；
+/// 3. 自定义标签保持原始 MUTF-7 字符串，以便与 `Folder.path` 精确对应。
+pub fn normalize_gmail_label(raw: &str) -> String {
+    let unescaped = if raw.contains("\\\\") || raw.contains("\\\"") {
+        let mut out = String::with_capacity(raw.len());
+        let mut chars = raw.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        raw.to_string()
+    };
+    match unescaped.to_ascii_lowercase().as_str() {
+        "\\inbox" => "\\Inbox".into(),
+        "\\starred" => "\\Starred".into(),
+        "\\important" => "\\Important".into(),
+        "\\sent" => "\\Sent".into(),
+        "\\draft" | "\\drafts" => "\\Draft".into(),
+        "\\trash" => "\\Trash".into(),
+        "\\spam" | "\\junk" => "\\Spam".into(),
+        "\\muted" => "\\Muted".into(),
+        _ => unescaped,
+    }
+}
+
+/// 将文件夹映射为从 `[Gmail]/All Mail` 投影时对应的规范化 `X-GM-LABELS` 值。
+/// `"all"`（超集容器）及 `"trash"` / `"junk"`（All Mail 不包含）返回 `None`。
+pub fn gmail_label_for_folder(folder: &Folder) -> Option<String> {
+    match folder.role.as_str() {
+        "inbox" => Some("\\Inbox".into()),
+        "starred" => Some("\\Starred".into()),
+        "important" => Some("\\Important".into()),
+        "sent" => Some("\\Sent".into()),
+        "drafts" => Some("\\Draft".into()),
+        "all" | "trash" | "junk" => None,
+        _ => Some(folder.path.clone()),
+    }
+}
+
+/// 将规范化 Gmail 标签格式化为 `UID STORE ... +/-X-GM-LABELS[.SILENT] (...)` 的协议字面量。
+#[allow(dead_code)]
+pub fn format_gmail_label_wire(label: &str) -> Result<String> {
+    if label.chars().any(char::is_control) {
+        bail!("Gmail 标签包含无效控制字符");
+    }
+    if matches!(
+        label,
+        "\\Inbox" | "\\Starred" | "\\Sent" | "\\Draft" | "\\Trash" | "\\Spam" | "\\Muted"
+    ) {
+        Ok(label.to_string())
+    } else {
+        Ok(format!(
+            "\"{}\"",
+            label.replace('\\', "\\\\").replace('"', "\\\"")
+        ))
+    }
+}
 
 fn first_addr(a: Option<&Address>) -> (String, String) {
     a.and_then(|a| a.first())
@@ -289,6 +420,17 @@ fn addr_names(a: Option<&Address>) -> String {
     .unwrap_or_default()
 }
 
+#[derive(Default)]
+struct SummaryFetchEntry {
+    header: Option<Vec<u8>>,
+    date: i64,
+    flags: Option<(bool, bool)>,
+    deleted: bool,
+    gm_msgid: Option<u64>,
+    gm_thrid: Option<u64>,
+    gm_labels: Option<Vec<String>>,
+}
+
 /// 按 UID 拉取邮件摘要，`set` 是 IMAP UID 集合，如 "120:*" 或 "3,5,9"。
 pub async fn fetch_summaries<T>(
     s: &mut Session<T>,
@@ -299,45 +441,95 @@ pub async fn fetch_summaries<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
 {
-    let fetches = timeout(OP_TIMEOUT * 3, async {
-        s.uid_fetch(set, SUMMARY_ITEMS)
-            .await?
-            .try_collect::<Vec<_>>()
-            .await
-    })
-    .await
-    .context("拉取邮件列表超时")??;
+    fetch_summaries_with_caps(s, set, acct_id, folder, ServerCaps::default()).await
+}
 
-    let parser = MessageParser::default();
-    let mut out = Vec::with_capacity(fetches.len());
-    for m in &fetches {
-        let Some(uid) = m.uid else { continue };
-        // 老邮件可能把 GBK 字节直接塞进邮件头（不是 RFC 2047 编码），先修再解析，
-        // 否则发件人/主题会变成一串「�」
-        let header_fix = m.header().map(crate::mime::fix_headers);
-        let parsed = header_fix.as_ref().and_then(|h| parser.parse_headers(h));
-        let p = parsed.as_ref();
-        let mut seen = false;
-        let mut flagged = false;
-        let mut deleted = false;
-        for f in m.flags() {
-            match f {
-                Flag::Seen => seen = true,
-                Flag::Flagged => flagged = true,
-                Flag::Deleted => deleted = true,
-                _ => {}
+/// 按服务器能力拉取邮件摘要：仅当 `caps.gmail_ext` 为真时请求 `X-GM-MSGID` / `X-GM-THRID` / `X-GM-LABELS`。
+pub async fn fetch_summaries_with_caps<T>(
+    s: &mut Session<T>,
+    set: &str,
+    acct_id: &str,
+    folder: &str,
+    caps: ServerCaps,
+) -> Result<Vec<Summary>>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    if set.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let items = if caps.gmail_ext {
+        GMAIL_SUMMARY_ITEMS
+    } else {
+        SUMMARY_ITEMS
+    };
+    let cmd = format!("UID FETCH {set} {items}");
+    let responses = timeout(OP_TIMEOUT * 3, checked_command(s, &cmd))
+        .await
+        .context("拉取邮件列表超时")??;
+
+    let mut by_uid: std::collections::HashMap<u32, SummaryFetchEntry> =
+        std::collections::HashMap::new();
+    for resp in responses {
+        if let ArchiveData::Message {
+            uid: Some(uid),
+            header,
+            date,
+            flags,
+            deleted,
+            gm_msgid,
+            gm_thrid,
+            gm_labels,
+            ..
+        } = resp
+        {
+            let entry = by_uid.entry(uid).or_default();
+            if let Some(h) = header {
+                entry.header = Some(h);
+            }
+            if entry.date == 0 && date != 0 {
+                entry.date = date;
+            }
+            if let Some(f) = flags {
+                entry.flags = Some(f);
+            }
+            entry.deleted |= deleted;
+            if let Some(id) = gm_msgid {
+                entry.gm_msgid = Some(id);
+            }
+            if let Some(tid) = gm_thrid {
+                entry.gm_thrid = Some(tid);
+            }
+            if let Some(labels) = gm_labels {
+                entry.gm_labels = Some(labels);
             }
         }
-        // 已标记删除、等待清除的邮件（如草稿的旧版本）其他客户端也不显示
-        if deleted {
+    }
+
+    let parser = MessageParser::default();
+    let mut out = Vec::with_capacity(by_uid.len());
+    for (uid, entry) in by_uid {
+        if entry.deleted || entry.header.is_none() {
             continue;
         }
-        let date = m
-            .internal_date()
-            .map(|d| d.timestamp_millis())
-            .or_else(|| p.and_then(|p| p.date()).map(|d| d.to_timestamp() * 1000))
-            .unwrap_or(0);
-        out.push(build_summary(p, uid, seen, flagged, date, acct_id, folder));
+        // 老邮件可能把 GBK 字节直接塞进邮件头（不是 RFC 2047 编码），先修再解析，
+        // 否则发件人/主题会变成一串「�」
+        let header_fix = entry.header.as_deref().map(crate::mime::fix_headers);
+        let parsed = header_fix.as_ref().and_then(|h| parser.parse_headers(h));
+        let p = parsed.as_ref();
+        let (seen, flagged) = entry.flags.unwrap_or((false, false));
+        let date = if entry.date != 0 {
+            entry.date
+        } else {
+            p.and_then(|p| p.date())
+                .map(|d| d.to_timestamp() * 1000)
+                .unwrap_or(0)
+        };
+        let mut summary = build_summary(p, uid, seen, flagged, date, acct_id, folder);
+        summary.gm_msgid = entry.gm_msgid.map(|v| v.to_string());
+        summary.gm_thrid = entry.gm_thrid.map(|v| v.to_string());
+        summary.gm_labels = entry.gm_labels.unwrap_or_default();
+        out.push(summary);
     }
     out.sort_by_key(|m| std::cmp::Reverse(m.uid));
     Ok(out)
@@ -379,6 +571,9 @@ fn build_summary(
         message_id,
         in_reply_to,
         references,
+        gm_msgid: None,
+        gm_thrid: None,
+        gm_labels: Vec::new(),
     }
 }
 
@@ -400,23 +595,99 @@ pub async fn fetch_flags<T>(s: &mut Session<T>, set: &str) -> Result<Vec<FlagSta
 where
     T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
 {
-    let fetches = timeout(OP_TIMEOUT, async {
-        s.uid_fetch(set, "(UID FLAGS)")
-            .await?
-            .try_collect::<Vec<_>>()
+    fetch_flags_with_caps(s, set, ServerCaps::default(), None).await
+}
+
+pub async fn fetch_flags_with_caps<T>(
+    s: &mut Session<T>,
+    set: &str,
+    caps: ServerCaps,
+    changed_since: Option<u64>,
+) -> Result<Vec<FlagState>>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    if set.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let items = match (caps.gmail_ext, caps.condstore) {
+        (false, false) => "(UID FLAGS)",
+        (false, true) => "(UID FLAGS MODSEQ)",
+        (true, false) => "(UID FLAGS X-GM-MSGID X-GM-LABELS)",
+        (true, true) => "(UID FLAGS X-GM-MSGID X-GM-LABELS MODSEQ)",
+    };
+    let base_cmd = format!("UID FETCH {set} {items}");
+    let responses = if let Some(ms) = changed_since.filter(|&ms| caps.condstore && ms > 0) {
+        let cond_cmd = format!("{base_cmd} (CHANGEDSINCE {ms})");
+        match timeout(OP_TIMEOUT, checked_command(s, &cond_cmd))
             .await
-    })
-    .await
-    .context("同步邮件状态超时")??;
-    Ok(fetches
-        .iter()
-        .filter_map(|m| {
-            let uid = m.uid?;
-            let flags: Vec<_> = m.flags().collect();
+            .context("同步邮件状态超时")?
+        {
+            Ok(res) => res,
+            Err(e)
+                if e.downcast_ref::<async_imap::error::Error>()
+                    .is_some_and(|ie| {
+                        matches!(
+                            ie,
+                            async_imap::error::Error::Bad(_) | async_imap::error::Error::No(_)
+                        )
+                    }) =>
+            {
+                let fallback_items = if caps.gmail_ext {
+                    "(UID FLAGS X-GM-MSGID X-GM-LABELS)"
+                } else {
+                    "(UID FLAGS)"
+                };
+                timeout(
+                    OP_TIMEOUT,
+                    checked_command(s, &format!("UID FETCH {set} {fallback_items}")),
+                )
+                .await
+                .context("同步邮件状态超时")??
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        timeout(OP_TIMEOUT, checked_command(s, &base_cmd))
+            .await
+            .context("同步邮件状态超时")??
+    };
+
+    let mut by_uid: std::collections::BTreeMap<
+        u32,
+        (Option<(bool, bool)>, Option<u64>, Option<Vec<String>>),
+    > = std::collections::BTreeMap::new();
+    for resp in responses {
+        if let ArchiveData::Message {
+            uid: Some(uid),
+            flags,
+            gm_msgid,
+            gm_labels,
+            ..
+        } = resp
+        {
+            let entry = by_uid.entry(uid).or_default();
+            if let Some(f) = flags {
+                entry.0 = Some(f);
+            }
+            if let Some(id) = gm_msgid {
+                entry.1 = Some(id);
+            }
+            if let Some(labels) = gm_labels {
+                entry.2 = Some(labels);
+            }
+        }
+    }
+    Ok(by_uid
+        .into_iter()
+        .filter_map(|(uid, (flags, gm_msgid, gm_labels))| {
+            let (seen, flagged) = flags?;
             Some(FlagState {
                 uid,
-                seen: flags.iter().any(|f| matches!(f, Flag::Seen)),
-                flagged: flags.iter().any(|f| matches!(f, Flag::Flagged)),
+                seen,
+                flagged,
+                gm_msgid: gm_msgid.map(|v| v.to_string()),
+                gm_labels,
             })
         })
         .collect())
@@ -978,6 +1249,98 @@ where
         .collect())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailboxStatusInfo {
+    pub folder: String,
+    pub validity: u32,
+    pub messages: u32,
+    pub uid_next: Option<u32>,
+    pub highest_modseq: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelectedMailboxInfo {
+    pub exists: Option<u32>,
+    pub uid_validity: u32,
+    pub uid_next: Option<u32>,
+    pub highest_modseq: Option<u64>,
+}
+
+/// 通过 `SELECT` 打开文件夹并提取 `EXISTS`、`UIDVALIDITY`、`UIDNEXT` 与 `HIGHESTMODSEQ`。
+pub async fn select_mailbox_info<T>(s: &mut Session<T>, folder: &str) -> Result<SelectedMailboxInfo>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let cmd = format!("SELECT {}", quoted_mailbox(folder)?);
+    let responses = timeout(OP_TIMEOUT, checked_command(s, &cmd))
+        .await
+        .context("打开文件夹超时")?
+        .with_context(|| format!("打开文件夹 {} 失败", decode_mutf7(folder)))?;
+    let mut info = SelectedMailboxInfo::default();
+    for resp in responses {
+        match resp {
+            ArchiveData::Exists(n) => info.exists = Some(n),
+            ArchiveData::Validity(v) if v > 0 => info.uid_validity = v,
+            ArchiveData::Next(n) if n > 0 => info.uid_next = Some(n),
+            ArchiveData::HighestModSeq(ms) if ms > 0 => info.highest_modseq = Some(ms),
+            _ => {}
+        }
+    }
+    Ok(info)
+}
+
+/// 轻量查询单个文件夹的 `STATUS (MESSAGES UIDVALIDITY UIDNEXT [HIGHESTMODSEQ])`。
+#[allow(dead_code)]
+pub async fn mailbox_status_info<T>(
+    s: &mut Session<T>,
+    folder: &str,
+    caps: ServerCaps,
+) -> Result<MailboxStatusInfo>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let quoted = quoted_mailbox(folder)?;
+    let responses = if caps.condstore {
+        let cmd = format!("STATUS {quoted} (MESSAGES UIDVALIDITY UIDNEXT HIGHESTMODSEQ)");
+        match timeout(OP_TIMEOUT, checked_command(s, &cmd))
+            .await
+            .context("查询文件夹状态超时")?
+        {
+            Ok(res) => res,
+            Err(_) => {
+                let fallback = format!("STATUS {quoted} (MESSAGES UIDVALIDITY UIDNEXT)");
+                timeout(OP_TIMEOUT, checked_command(s, &fallback))
+                    .await
+                    .context("查询文件夹状态超时")??
+            }
+        }
+    } else {
+        let cmd = format!("STATUS {quoted} (MESSAGES UIDVALIDITY UIDNEXT)");
+        timeout(OP_TIMEOUT, checked_command(s, &cmd))
+            .await
+            .context("查询文件夹状态超时")??
+    };
+    responses
+        .into_iter()
+        .find_map(|resp| match resp {
+            ArchiveData::MailboxStatus {
+                folder: name,
+                messages: Some(messages),
+                validity: Some(validity),
+                uid_next,
+                highest_modseq,
+            } if mailbox_eq(&name, folder) && validity > 0 => Some(MailboxStatusInfo {
+                folder: name,
+                validity,
+                messages,
+                uid_next,
+                highest_modseq,
+            }),
+            _ => None,
+        })
+        .ok_or_else(|| anyhow!("服务器未返回完整的文件夹状态"))
+}
+
 fn folders_from_names(names: &[async_imap::imap_proto::MailboxListData<'static>]) -> Vec<Folder> {
     let mut out = Vec::new();
     for n in names {
@@ -1000,6 +1363,8 @@ fn folders_from_names(names: &[async_imap::imap_proto::MailboxListData<'static>]
             "junk" => "垃圾邮件",
             "archive" => "归档",
             "all" => "所有邮件",
+            "starred" => "已加星标",
+            "important" => "重要",
             _ => leaf.as_str(),
         }
         .to_string();
@@ -1010,10 +1375,20 @@ fn folders_from_names(names: &[async_imap::imap_proto::MailboxListData<'static>]
         });
     }
     let rank = |r: &str| {
-        ["inbox", "drafts", "sent", "archive", "all", "junk", "trash"]
-            .iter()
-            .position(|x| *x == r)
-            .unwrap_or(9)
+        [
+            "inbox",
+            "drafts",
+            "sent",
+            "archive",
+            "all",
+            "starred",
+            "important",
+            "junk",
+            "trash",
+        ]
+        .iter()
+        .position(|x| *x == r)
+        .unwrap_or(10)
     };
     out.sort_by(|a, b| {
         rank(&a.role)
@@ -1038,44 +1413,73 @@ where
     Ok(folders_from_names(&names))
 }
 
-/// 若服务器支持 `LIST-STATUS`（RFC 5819），1 次 RTT 同时拉回文件夹目录与各目录 `(validity, total)`；
-/// 否则回退到普通 `list_folders`。
+/// 若服务器支持 `LIST-STATUS`（RFC 5819），1 次 RTT 同时拉回文件夹目录与各目录状态
+/// `(validity, total, uid_next, highest_modseq)`；否则回退到普通 `list_folders`。
+pub async fn list_folders_with_status_info<T>(
+    s: &mut Session<T>,
+    caps_hint: Option<ServerCaps>,
+) -> Result<(Vec<Folder>, Vec<MailboxStatusInfo>)>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let caps = match caps_hint {
+        Some(c) => c,
+        None => server_caps(s).await.unwrap_or_default(),
+    };
+    if caps.list_status {
+        let mut candidates = Vec::with_capacity(3);
+        if caps.condstore {
+            candidates.push(
+                "LIST \"\" \"*\" RETURN (STATUS (MESSAGES UIDVALIDITY UIDNEXT HIGHESTMODSEQ))",
+            );
+        }
+        candidates.push("LIST \"\" \"*\" RETURN (STATUS (MESSAGES UIDVALIDITY UIDNEXT))");
+        candidates.push("LIST \"\" \"*\" RETURN (STATUS (MESSAGES UIDVALIDITY))");
+        for cmd in candidates {
+            if let Ok(Ok(responses)) = timeout(OP_TIMEOUT * 2, checked_command(s, cmd)).await {
+                let mut names = Vec::new();
+                let mut statuses = Vec::new();
+                for resp in responses {
+                    match resp {
+                        ArchiveData::ListedMailbox(data) => names.push(data),
+                        ArchiveData::MailboxStatus {
+                            folder,
+                            messages: Some(messages),
+                            validity: Some(validity),
+                            uid_next,
+                            highest_modseq,
+                        } if validity > 0 => {
+                            statuses.push(MailboxStatusInfo {
+                                folder,
+                                validity,
+                                messages,
+                                uid_next,
+                                highest_modseq,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                return Ok((folders_from_names(&names), statuses));
+            }
+        }
+    }
+    Ok((list_folders(s).await?, Vec::new()))
+}
+
+/// 兼容既有调用方的三元组接口 `(folder, validity, total)`。
 pub async fn list_folders_with_status<T>(
     s: &mut Session<T>,
 ) -> Result<(Vec<Folder>, Vec<(String, u32, u32)>)>
 where
     T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
 {
-    let has_list_status = timeout(OP_TIMEOUT, s.capabilities())
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .is_some_and(|caps| caps.has_str("LIST-STATUS"));
-    if has_list_status
-        && let Ok(Ok(responses)) = timeout(
-            OP_TIMEOUT * 2,
-            checked_command(s, "LIST \"\" \"*\" RETURN (STATUS (MESSAGES UIDVALIDITY))"),
-        )
-        .await
-    {
-        let mut names = Vec::new();
-        let mut statuses = Vec::new();
-        for resp in responses {
-            match resp {
-                ArchiveData::ListedMailbox(data) => names.push(data),
-                ArchiveData::MailboxStatus {
-                    folder,
-                    messages: Some(count),
-                    validity: Some(validity),
-                } if validity > 0 => {
-                    statuses.push((folder, validity, count));
-                }
-                _ => {}
-            }
-        }
-        return Ok((folders_from_names(&names), statuses));
-    }
-    Ok((list_folders(s).await?, Vec::new()))
+    let (folders, infos) = list_folders_with_status_info(s, None).await?;
+    let tuples = infos
+        .into_iter()
+        .map(|info| (info.folder, info.validity, info.messages))
+        .collect();
+    Ok((folders, tuples))
 }
 
 fn folder_role(path: &str, leaf: &str, attrs: &[NameAttribute]) -> &'static str {
@@ -1090,6 +1494,10 @@ fn folder_role(path: &str, leaf: &str, attrs: &[NameAttribute]) -> &'static str 
             NameAttribute::Junk => return "junk",
             NameAttribute::Archive => return "archive",
             NameAttribute::All => return "all",
+            NameAttribute::Flagged => return "starred",
+            NameAttribute::Extension(ext) if ext.eq_ignore_ascii_case("\\Important") => {
+                return "important";
+            }
             _ => {}
         }
     }
@@ -2176,5 +2584,228 @@ mod tests {
         let pop_view = crate::pop3::parse_message(raw.as_bytes(), 0).unwrap();
         assert_eq!(pop_view.html, view.html);
         assert_eq!(pop_view.has_remote, view.has_remote);
+    }
+
+    #[test]
+    fn gmail_label_normalization_and_wire_formatting_handle_double_backslash_mutf7_and_quotes() {
+        assert_eq!(normalize_gmail_label("\\\\Important"), "\\Important");
+        assert_eq!(normalize_gmail_label("\\important"), "\\Important");
+        assert_eq!(normalize_gmail_label("\\inbox"), "\\Inbox");
+        assert_eq!(normalize_gmail_label("\\\\Starred"), "\\Starred");
+        assert_eq!(normalize_gmail_label("\\\\Sent"), "\\Sent");
+        assert_eq!(normalize_gmail_label("\\\\Draft"), "\\Draft");
+        assert_eq!(normalize_gmail_label("\\Drafts"), "\\Draft");
+        assert_eq!(normalize_gmail_label("\\\\Spam"), "\\Spam");
+        assert_eq!(normalize_gmail_label("My \\\"Label\\\""), "My \"Label\"");
+        assert_eq!(normalize_gmail_label("&kc2JgQ-"), "&kc2JgQ-");
+
+        assert_eq!(format_gmail_label_wire("\\Inbox").unwrap(), "\\Inbox");
+        assert_eq!(
+            format_gmail_label_wire("\\Important").unwrap(),
+            "\"\\\\Important\""
+        );
+        assert_eq!(
+            format_gmail_label_wire("My \"Label\"").unwrap(),
+            "\"My \\\"Label\\\"\""
+        );
+        assert!(format_gmail_label_wire("bad\r\nlabel").is_err());
+
+        assert_eq!(
+            gmail_label_for_folder(&Folder {
+                path: "[Gmail]/Important".into(),
+                name: "重要".into(),
+                role: "important".into(),
+            }),
+            Some("\\Important".into())
+        );
+        assert_eq!(
+            gmail_label_for_folder(&Folder {
+                path: "[Gmail]/All Mail".into(),
+                name: "所有邮件".into(),
+                role: "all".into(),
+            }),
+            None
+        );
+        assert_eq!(
+            gmail_label_for_folder(&Folder {
+                path: "[Gmail]/Trash".into(),
+                name: "已删除".into(),
+                role: "trash".into(),
+            }),
+            None
+        );
+        assert_eq!(
+            gmail_label_for_folder(&Folder {
+                path: "&kc2JgQ-".into(),
+                name: "项目".into(),
+                role: "other".into(),
+            }),
+            Some("&kc2JgQ-".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn gmail_folder_roles_map_flagged_to_starred_and_important_attribute_only() {
+        let server = crate::test_imap::state(
+            "X-GM-EXT-1 CONDSTORE LIST-STATUS UIDPLUS MOVE",
+            &[
+                ("INBOX", 1),
+                ("[Gmail]/All Mail", 2),
+                ("[Gmail]/Starred", 3),
+                ("[Gmail]/Important", 4),
+                ("Important", 5),
+            ],
+        );
+        {
+            let mut st = server.lock().unwrap();
+            st.set_mailbox_attrs("[Gmail]/All Mail", &["\\HasNoChildren", "\\All"]);
+            st.set_mailbox_attrs("[Gmail]/Starred", &["\\HasNoChildren", "\\Flagged"]);
+            st.set_mailbox_attrs("[Gmail]/Important", &["\\HasNoChildren", "\\Important"]);
+            st.add_gmail(
+                "[Gmail]/All Mail",
+                "Subject: a\r\n\r\nbody",
+                &[],
+                1001,
+                2001,
+                &["\\Inbox", "\\Important"],
+            );
+        }
+        let mut s = crate::test_imap::session(server).await;
+        let caps = server_caps(&mut s).await.unwrap();
+        assert!(caps.gmail_ext && caps.condstore && caps.list_status);
+
+        let (folders, statuses) = list_folders_with_status_info(&mut s, Some(caps))
+            .await
+            .unwrap();
+        let role_of = |path: &str| {
+            folders
+                .iter()
+                .find(|f| f.path == path)
+                .map(|f| (f.role.as_str(), f.name.as_str()))
+        };
+        assert_eq!(role_of("[Gmail]/All Mail"), Some(("all", "所有邮件")));
+        assert_eq!(role_of("[Gmail]/Starred"), Some(("starred", "已加星标")));
+        assert_eq!(role_of("[Gmail]/Important"), Some(("important", "重要")));
+        assert_eq!(
+            role_of("Important"),
+            Some(("other", "Important")),
+            "custom folder without \\Important attribute must not be hijacked"
+        );
+        let all_status = statuses
+            .iter()
+            .find(|st| st.folder == "[Gmail]/All Mail")
+            .unwrap();
+        assert_eq!(all_status.messages, 1);
+        assert_eq!(all_status.uid_next, Some(2));
+        assert!(all_status.highest_modseq.unwrap_or(0) >= 2);
+    }
+
+    #[tokio::test]
+    async fn standard_imap_never_receives_x_gm_or_condstore_tokens_while_gmail_fetches_64bit_ids_and_changedsince()
+     {
+        // 1. Standard IMAP server without X-GM-EXT-1 or CONDSTORE (test_imap returns BAD if leaked!)
+        let std_server = crate::test_imap::state("UIDPLUS MOVE", &[("INBOX", 7)]);
+        std_server
+            .lock()
+            .unwrap()
+            .add("INBOX", "From: a@x\r\nSubject: std\r\n\r\nbody", &[]);
+        let mut std_s = crate::test_imap::session(std_server.clone()).await;
+        let std_caps = server_caps(&mut std_s).await.unwrap();
+        assert!(!std_caps.gmail_ext && !std_caps.condstore);
+        select_mailbox_info(&mut std_s, "INBOX").await.unwrap();
+        let std_items = fetch_summaries_with_caps(&mut std_s, "1", "acct", "INBOX", std_caps)
+            .await
+            .unwrap();
+        assert_eq!(std_items.len(), 1);
+        assert!(std_items[0].gm_msgid.is_none());
+        assert!(std_items[0].gm_labels.is_empty());
+        let std_flags = fetch_flags_with_caps(&mut std_s, "1", std_caps, Some(5))
+            .await
+            .unwrap();
+        assert_eq!(std_flags.len(), 1);
+        let sent_cmds = std_server.lock().unwrap().commands.clone();
+        assert!(
+            !sent_cmds
+                .iter()
+                .any(|c| c.contains("X-GM-") || c.contains("MODSEQ") || c.contains("CHANGEDSINCE")),
+            "standard IMAP must never see Gmail or CONDSTORE extensions: {sent_cmds:?}"
+        );
+
+        // 2. Gmail + CONDSTORE server: full 64-bit X-GM-MSGID string precision + CHANGEDSINCE delta
+        let gm_server = crate::test_imap::state(
+            "X-GM-EXT-1 CONDSTORE UIDPLUS MOVE",
+            &[("[Gmail]/All Mail", 9)],
+        );
+        let big_id: u64 = 18_174_920_384_719_283_74;
+        let big_thr: u64 = 18_174_920_384_719_000_01;
+        {
+            let mut st = gm_server.lock().unwrap();
+            st.add_gmail(
+                "[Gmail]/All Mail",
+                "From: a@x\r\nSubject: g1\r\nX-Internal-Date:  1-Dec-2026 17:38:00 +0800\r\n\r\nbody",
+                &[],
+                big_id,
+                big_thr,
+                &["\\Inbox", "\\Important", "Work"],
+            );
+            st.add_gmail(
+                "[Gmail]/All Mail",
+                "From: b@x\r\nSubject: g2\r\n\r\nbody",
+                &["\\Seen"],
+                big_id + 1,
+                big_thr + 1,
+                &["\\Sent"],
+            );
+        }
+        let mut gm_s = crate::test_imap::session(gm_server.clone()).await;
+        let gm_caps = server_caps(&mut gm_s).await.unwrap();
+        let sel = select_mailbox_info(&mut gm_s, "[Gmail]/All Mail")
+            .await
+            .unwrap();
+        let baseline_modseq = sel.highest_modseq.unwrap();
+        let summaries =
+            fetch_summaries_with_caps(&mut gm_s, "1:2", "acct", "[Gmail]/All Mail", gm_caps)
+                .await
+                .unwrap();
+        assert_eq!(summaries.len(), 2);
+        let m1 = summaries.iter().find(|m| m.uid == 1).unwrap();
+        let json = serde_json::to_value(m1).unwrap();
+        assert_eq!(json["gmMsgid"], serde_json::json!(big_id.to_string()));
+        assert_eq!(json["gmThrid"], serde_json::json!(big_thr.to_string()));
+        assert_eq!(
+            m1.gm_labels,
+            vec!["\\Inbox", "\\Important", "Work"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        );
+        assert!(m1.date > 0, "space-padded INTERNALDATE must parse");
+
+        // Archive uid 1 via -X-GM-LABELS.SILENT (\Inbox): bumps modseq for uid 1 only
+        let wire_inbox = format_gmail_label_wire("\\Inbox").unwrap();
+        checked_command(
+            &mut gm_s,
+            &format!("UID STORE 1 -X-GM-LABELS.SILENT ({wire_inbox})"),
+        )
+        .await
+        .unwrap();
+
+        let delta = fetch_flags_with_caps(&mut gm_s, "1:*", gm_caps, Some(baseline_modseq))
+            .await
+            .unwrap();
+        assert_eq!(
+            delta.iter().map(|f| f.uid).collect::<Vec<_>>(),
+            vec![1],
+            "CHANGEDSINCE must return only the modified message"
+        );
+        assert_eq!(
+            delta[0].gm_labels.as_deref(),
+            Some(["\\Important".to_string(), "Work".to_string()].as_slice())
+        );
+
+        let st_info = mailbox_status_info(&mut gm_s, "[Gmail]/All Mail", gm_caps)
+            .await
+            .unwrap();
+        assert!(st_info.highest_modseq.unwrap() > baseline_modseq);
     }
 }

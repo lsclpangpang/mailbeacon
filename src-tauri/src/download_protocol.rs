@@ -35,10 +35,14 @@ pub(crate) enum ArchiveData {
         folder: String,
         messages: Option<u32>,
         validity: Option<u32>,
+        uid_next: Option<u32>,
+        highest_modseq: Option<u64>,
     },
     Uids(Vec<u32>),
+    Exists(u32),
     Validity(u32),
     Next(u32),
+    HighestModSeq(u64),
     Message {
         uid: Option<u32>,
         raw: Option<Vec<u8>>,
@@ -48,6 +52,12 @@ pub(crate) enum ArchiveData {
         size: Option<u32>,
         /// (\Seen, \Flagged)
         flags: Option<(bool, bool)>,
+        deleted: bool,
+        gm_msgid: Option<u64>,
+        gm_thrid: Option<u64>,
+        gm_labels: Option<Vec<String>>,
+        #[allow(dead_code)]
+        modseq: Option<u64>,
     },
     /// A partial BODY[] response must never be mistaken for a complete message.
     Chunk {
@@ -57,6 +67,15 @@ pub(crate) enum ArchiveData {
         date: i64,
         size: Option<u32>,
     },
+}
+
+/// 解析 IMAP `INTERNALDATE`（兼顾前导空格补齐的单数字日期，如 `" 1-Dec-2026 09:41:00 +0800"`）。
+pub(crate) fn parse_internal_date(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    chrono::DateTime::parse_from_str(trimmed, "%d-%b-%Y %H:%M:%S %z")
+        .or_else(|_| chrono::DateTime::parse_from_str(raw, "%e-%b-%Y %H:%M:%S %z"))
+        .ok()
+        .map(|date| date.timestamp_millis())
 }
 
 fn archive_data(response: &Response<'_>) -> Option<ArchiveData> {
@@ -73,8 +92,17 @@ fn archive_data(response: &Response<'_>) -> Option<ArchiveData> {
                     StatusAttribute::UidValidity(n) => Some(*n),
                     _ => None,
                 }),
+                uid_next: status.iter().find_map(|a| match a {
+                    StatusAttribute::UidNext(n) => Some(*n),
+                    _ => None,
+                }),
+                highest_modseq: status.iter().find_map(|a| match a {
+                    StatusAttribute::HighestModSeq(n) => Some(*n),
+                    _ => None,
+                }),
             })
         }
+        Response::MailboxData(MailboxDatum::Exists(count)) => Some(ArchiveData::Exists(*count)),
         Response::MailboxData(MailboxDatum::List(data)) => {
             Some(ArchiveData::ListedMailbox(data.clone().into_owned()))
         }
@@ -85,6 +113,7 @@ fn archive_data(response: &Response<'_>) -> Option<ArchiveData> {
         } => match outcome.code {
             Some(ResponseCode::UidValidity(value)) => Some(ArchiveData::Validity(value)),
             Some(ResponseCode::UidNext(value)) => Some(ArchiveData::Next(value)),
+            Some(ResponseCode::HighestModSeq(value)) => Some(ArchiveData::HighestModSeq(value)),
             _ => None,
         },
         Response::Fetch(_, attributes) => {
@@ -113,20 +142,43 @@ fn archive_data(response: &Response<'_>) -> Option<ArchiveData> {
                 | AttributeValue::Rfc822Header(Some(data)) => Some(data.as_ref().to_vec()),
                 _ => None,
             });
+            let mut deleted = false;
             let flags = attributes.iter().find_map(|attribute| match attribute {
-                AttributeValue::Flags(list) => Some((
-                    list.iter().any(|f| f.eq_ignore_ascii_case("\\Seen")),
-                    list.iter().any(|f| f.eq_ignore_ascii_case("\\Flagged")),
-                )),
+                AttributeValue::Flags(list) => {
+                    deleted = list.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted"));
+                    Some((
+                        list.iter().any(|f| f.eq_ignore_ascii_case("\\Seen")),
+                        list.iter().any(|f| f.eq_ignore_ascii_case("\\Flagged")),
+                    ))
+                }
+                _ => None,
+            });
+            let gm_msgid = attributes.iter().find_map(|attribute| match attribute {
+                AttributeValue::GmailMsgId(id) => Some(*id),
+                _ => None,
+            });
+            let gm_thrid = attributes.iter().find_map(|attribute| match attribute {
+                AttributeValue::GmailThrId(id) => Some(*id),
+                _ => None,
+            });
+            let gm_labels = attributes.iter().find_map(|attribute| match attribute {
+                AttributeValue::GmailLabels(labels) => Some(
+                    labels
+                        .iter()
+                        .map(|l| imap::normalize_gmail_label(l))
+                        .collect(),
+                ),
+                _ => None,
+            });
+            let modseq = attributes.iter().find_map(|attribute| match attribute {
+                AttributeValue::ModSeq(ms) => Some(*ms),
                 _ => None,
             });
             let date = attributes
                 .iter()
                 .find_map(|attribute| {
                     if let AttributeValue::InternalDate(value) = attribute {
-                        chrono::DateTime::parse_from_str(value, "%d-%b-%Y %H:%M:%S %z")
-                            .ok()
-                            .map(|date| date.timestamp_millis())
+                        parse_internal_date(value)
                     } else {
                         None
                     }
@@ -159,6 +211,11 @@ fn archive_data(response: &Response<'_>) -> Option<ArchiveData> {
                 date,
                 size,
                 flags,
+                deleted,
+                gm_msgid,
+                gm_thrid,
+                gm_labels,
+                modseq,
             })
         }
         _ => None,
@@ -570,5 +627,76 @@ mod tests {
             }
             _ => panic!("expected message response"),
         }
+    }
+
+    #[test]
+    fn parse_internal_date_handles_space_padded_single_digit_day_and_zero_padded() {
+        let space_padded = parse_internal_date(" 1-Dec-2026 09:41:00 +0800").unwrap();
+        let zero_padded = parse_internal_date("01-Dec-2026 09:41:00 +0800").unwrap();
+        assert_eq!(space_padded, zero_padded);
+        assert!(space_padded > 0);
+        assert!(parse_internal_date("not-a-date").is_none());
+    }
+
+    #[test]
+    fn archive_data_parses_gmail_u64_ids_escaped_labels_modseq_and_status_cursors() {
+        let fetch_wire = b"* 3 FETCH (UID 77 FLAGS (\\Seen) MODSEQ (987654321) X-GM-MSGID 1817492038471928374 X-GM-THRID 1817492038471900001 X-GM-LABELS (\\Inbox \"\\\\Important\" \"My \\\"Label\\\"\" \"&kc2JgQ-\") INTERNALDATE \" 1-Dec-2026 17:38:00 +0800\" BODY[HEADER] {15}\r\nSubject: Hi\r\n\r\n)\r\n";
+        let (_, fetch_resp) = Response::parse(fetch_wire).unwrap();
+        match archive_data(&fetch_resp).unwrap() {
+            ArchiveData::Message {
+                uid,
+                flags,
+                deleted,
+                gm_msgid,
+                gm_thrid,
+                gm_labels,
+                modseq,
+                date,
+                ..
+            } => {
+                assert_eq!(uid, Some(77));
+                assert_eq!(flags, Some((true, false)));
+                assert!(!deleted);
+                assert_eq!(gm_msgid, Some(1_817_492_038_471_928_374));
+                assert_eq!(gm_thrid, Some(1_817_492_038_471_900_001));
+                assert_eq!(
+                    gm_labels,
+                    Some(vec![
+                        "\\Inbox".to_string(),
+                        "\\Important".to_string(),
+                        "My \"Label\"".to_string(),
+                        "&kc2JgQ-".to_string(),
+                    ])
+                );
+                assert_eq!(modseq, Some(987_654_321));
+                assert!(date > 0);
+            }
+            _ => panic!("expected message response"),
+        }
+
+        let status_wire = b"* STATUS \"[Gmail]/All Mail\" (MESSAGES 611 UIDVALIDITY 9 UIDNEXT 812 HIGHESTMODSEQ 4501)\r\n";
+        let (_, status_resp) = Response::parse(status_wire).unwrap();
+        match archive_data(&status_resp).unwrap() {
+            ArchiveData::MailboxStatus {
+                folder,
+                messages,
+                validity,
+                uid_next,
+                highest_modseq,
+            } => {
+                assert_eq!(folder, "[Gmail]/All Mail");
+                assert_eq!(messages, Some(611));
+                assert_eq!(validity, Some(9));
+                assert_eq!(uid_next, Some(812));
+                assert_eq!(highest_modseq, Some(4501));
+            }
+            _ => panic!("expected mailbox status"),
+        }
+
+        let (_, modseq_ok) = Response::parse(b"* OK [HIGHESTMODSEQ 4501] Predicted\r\n").unwrap();
+        assert!(matches!(
+            archive_data(&modseq_ok),
+            Some(ArchiveData::HighestModSeq(4501))
+        ));
     }
 }

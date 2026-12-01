@@ -9416,6 +9416,7 @@ mod local_preview_tests {
             message_id: format!("<m{uid}@example.com>"),
             in_reply_to: String::new(),
             references: Vec::new(),
+            ..Default::default()
         };
         index.record_snapshot(&storage, "INBOX", 9).unwrap();
         index

@@ -1600,6 +1600,8 @@ mod tests {
                 uid: 1,
                 seen: false,
                 flagged: true,
+                gm_msgid: None,
+                gm_labels: None,
             }],
         })
         .unwrap();

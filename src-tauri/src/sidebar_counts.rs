@@ -220,6 +220,7 @@ where
                 folder: name,
                 messages: Some(count),
                 validity: Some(validity),
+                ..
             } if imap::mailbox_eq(&name, folder) && validity > 0 => Some((validity, count)),
             _ => None,
         })

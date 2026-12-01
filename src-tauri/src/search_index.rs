@@ -29,14 +29,48 @@ use tokio::{
     time::timeout,
 };
 
-use crate::imap::{self, OP_TIMEOUT, Preview, Summary};
+use crate::imap::{self, Preview, Summary};
 #[path = "flag_query.rs"]
 mod flag_query;
 #[path = "search_query.rs"]
 mod query;
 #[path = "sidebar_query.rs"]
 mod sidebar_query;
-pub use query::{SearchPage, SearchRequest, SearchTarget, SnapshotPage};
+#[allow(unused_imports)]
+pub use flag_query::{PendingFlagRow, PropagatedFlagUpdate};
+#[allow(unused_imports)]
+pub use query::{Coverage, SearchPage, SearchRequest, SearchTarget, SnapshotPage};
+
+pub(crate) fn serialize_gm_labels(labels: &[String]) -> String {
+    if labels.is_empty() {
+        return String::new();
+    }
+    let mut normalized = Vec::with_capacity(labels.len());
+    for raw in labels {
+        let norm = imap::normalize_gmail_label(raw);
+        if !norm.is_empty() && !normalized.contains(&norm) {
+            normalized.push(norm);
+        }
+    }
+    if normalized.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(&normalized).unwrap_or_default()
+    }
+}
+
+pub(crate) fn sync_starred_label(labels: &mut Vec<String>, flagged: bool) {
+    for item in labels.iter_mut() {
+        *item = imap::normalize_gmail_label(item);
+    }
+    if flagged {
+        if !labels.iter().any(|l| l == "\\Starred") {
+            labels.push("\\Starred".into());
+        }
+    } else {
+        labels.retain(|l| l != "\\Starred");
+    }
+}
 
 /// 本地索引表。和通讯录共用 local.db，但用自己的表、不改 PRAGMA user_version。
 const SCHEMA: &str = r#"
@@ -137,6 +171,7 @@ impl FolderPass<'_> {
 
     // Apply a background server FLAGS snapshot only if no local flag confirmation happened
     // since this pass began; discard stale flag snapshots without aborting the index pass.
+    #[cfg(test)]
     fn write_flags(
         &self,
         account_id: &str,
@@ -144,21 +179,46 @@ impl FolderPass<'_> {
         uid_validity: u32,
         flags: &[(u32, bool, bool)],
     ) -> Result<bool> {
+        let states: Vec<imap::FlagState> = flags
+            .iter()
+            .map(|&(uid, seen, flagged)| imap::FlagState {
+                uid,
+                seen,
+                flagged,
+                gm_msgid: None,
+                gm_labels: None,
+            })
+            .collect();
+        self.write_flag_states(account_id, folder, uid_validity, &states)
+    }
+
+    fn write_flag_states(
+        &self,
+        account_id: &str,
+        folder: &str,
+        uid_validity: u32,
+        flags: &[imap::FlagState],
+    ) -> Result<bool> {
         self.ensure_current()?;
         if uid_validity > 0 {
-            self.index.update_flags_if_current(
-                account_id,
-                folder,
-                uid_validity,
-                self.flags_revision,
-                flags,
-            )
+            Ok(self
+                .index
+                .update_flag_states_if_current(
+                    account_id,
+                    folder,
+                    uid_validity,
+                    self.flags_revision,
+                    flags,
+                )?
+                .0)
         } else {
             let current_flag_rev = self.index.flags_revision(account_id, folder);
             if current_flag_rev != self.flags_revision {
                 return Ok(false);
             }
-            self.write(|index| index.update_flags(account_id, folder, flags))?;
+            let plain: Vec<(u32, bool, bool)> =
+                flags.iter().map(|f| (f.uid, f.seen, f.flagged)).collect();
+            self.write(|index| index.update_flags(account_id, folder, &plain))?;
             Ok(true)
         }
     }
@@ -325,17 +385,45 @@ impl SearchIndex {
         total: u32,
         body_indexed: u32,
     ) -> Result<()> {
+        self.save_meta_with_cursors(
+            account_id,
+            folder,
+            uid_validity,
+            complete,
+            indexed,
+            total,
+            body_indexed,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_meta_with_cursors(
+        &self,
+        account_id: &str,
+        folder: &str,
+        uid_validity: u32,
+        complete: bool,
+        indexed: u32,
+        total: u32,
+        body_indexed: u32,
+        uid_next: Option<u32>,
+        highest_modseq: Option<u64>,
+    ) -> Result<()> {
         self.lock().execute(
             "INSERT INTO mail_index_meta
-                 (account_id, folder, uid_validity, complete, indexed, total, body_indexed, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 (account_id, folder, uid_validity, complete, indexed, total, body_indexed, updated_at, uid_next, highest_modseq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(account_id, folder) DO UPDATE SET
                  uid_validity = excluded.uid_validity,
                  complete = excluded.complete,
                  indexed = excluded.indexed,
                  total = excluded.total,
                  body_indexed = excluded.body_indexed,
-                 updated_at = excluded.updated_at
+                 updated_at = excluded.updated_at,
+                 uid_next = CASE WHEN excluded.uid_next > 0 THEN excluded.uid_next ELSE mail_index_meta.uid_next END,
+                 highest_modseq = CASE WHEN excluded.highest_modseq > 0 THEN excluded.highest_modseq ELSE mail_index_meta.highest_modseq END
                  WHERE mail_index_meta.uid_validity = excluded.uid_validity",
             params![
                 account_id,
@@ -345,10 +433,70 @@ impl SearchIndex {
                 indexed,
                 total,
                 body_indexed,
-                chrono::Utc::now().timestamp_millis()
+                chrono::Utc::now().timestamp_millis(),
+                uid_next.unwrap_or(0),
+                highest_modseq.unwrap_or(0),
             ],
         )?;
         Ok(())
+    }
+
+    /// 返回文件夹 `mail_index_meta.updated_at` 距今的时长；从未记录或时间戳为 0 时返回 `None`（视为需校验）。
+    #[allow(dead_code)]
+    pub fn meta_age(&self, account_id: &str, folder: &str) -> Result<Option<Duration>> {
+        let updated_at: Option<i64> = self
+            .lock()
+            .query_row(
+                "SELECT updated_at FROM mail_index_meta WHERE account_id=?1 AND folder=?2 AND uid_validity > 0",
+                params![account_id, folder],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(updated_at) = updated_at.filter(|&ts| ts > 0) else {
+            return Ok(None);
+        };
+        let elapsed_ms = chrono::Utc::now()
+            .timestamp_millis()
+            .saturating_sub(updated_at)
+            .max(0) as u64;
+        Ok(Some(Duration::from_millis(elapsed_ms)))
+    }
+
+    /// 轻量刷新 `mail_index_meta.updated_at`（例如 `STATUS` 校验确认无新信/变更后重置新鲜度计时）。
+    #[allow(dead_code)]
+    pub fn touch_meta_updated_at(
+        &self,
+        account_id: &str,
+        folder: &str,
+        uid_validity: u32,
+    ) -> Result<()> {
+        if uid_validity == 0 {
+            return Ok(());
+        }
+        self.lock().execute(
+            "UPDATE mail_index_meta SET updated_at=?4
+             WHERE account_id=?1 AND folder=?2 AND uid_validity=?3",
+            params![
+                account_id,
+                folder,
+                uid_validity,
+                chrono::Utc::now().timestamp_millis(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn max_stored_uid(
+        &self,
+        account_id: &str,
+        folder: &str,
+        uid_validity: u32,
+    ) -> Result<Option<u32>> {
+        Ok(self.lock().query_row(
+            "SELECT MAX(uid) FROM mail_index WHERE account_id=?1 AND folder=?2 AND uid_validity=?3",
+            params![account_id, folder, uid_validity],
+            |r| r.get(0),
+        )?)
     }
 
     /// 开始处理一个文件夹：UIDVALIDITY 变了就清空旧索引，并返回已有进度。
@@ -411,12 +559,10 @@ impl SearchIndex {
     ) -> HashMap<(String, u32, u32), (bool, bool)> {
         let conn = self.lock();
         let Ok(mut stmt) = conn.prepare(
-            "SELECT folder, uid_validity, uid, \
-                    COALESCE(json_extract(summary, '$.seen'), 1), \
-                    COALESCE(json_extract(summary, '$.flagged'), 0) \
+            "SELECT folder, uid_validity, uid, seen, flagged \
              FROM mail_index \
              WHERE account_id = ?1 \
-               AND (json_extract(summary, '$.seen') = 0 OR json_extract(summary, '$.flagged') = 1)",
+               AND (seen = 0 OR flagged = 1)",
         ) else {
             return HashMap::new();
         };
@@ -520,6 +666,19 @@ impl SearchIndex {
         before: Option<u32>,
         force: bool,
     ) -> Result<Option<Vec<Summary>>> {
+        Ok(self
+            .list_request_snapshot_with_revision(account, folder, before, force)?
+            .map(|(items, _)| items))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn list_request_snapshot_with_revision(
+        &self,
+        account: &str,
+        folder: &str,
+        before: Option<u32>,
+        force: bool,
+    ) -> Result<Option<(Vec<Summary>, u64)>> {
         if before.is_some() {
             return Ok(None);
         }
@@ -527,19 +686,76 @@ impl SearchIndex {
             self.invalidate_folder(account, folder)?;
             return Ok(None);
         }
-        self.listed(account, folder)
+        self.listed_with_revision(account, folder)
     }
 
     /// 列表用：本地索引里这个文件夹的全部摘要，按收件时间从新到旧。
     ///
     /// 索引还没覆盖整个文件夹时返回 `None`，调用方继续用服务器分页；返回
     /// `Some` 时就是整个文件夹，界面不用再「加载更早」。
+    #[allow(dead_code)]
     pub fn listed(&self, account_id: &str, folder: &str) -> Result<Option<Vec<Summary>>> {
+        Ok(self
+            .listed_with_revision(account_id, folder)?
+            .map(|(items, _)| items))
+    }
+
+    /// 同 `listed`，同时在相同锁保护下返回底层源文件夹对应的 `flags_revision`。
+    /// 若该文件夹是 Gmail 标签目录且 `[Gmail]/All Mail` 已就绪，直接从 `All Mail` 按 `X-GM-LABELS` 投影
+    /// （保留真实的 `All Mail` `MessageRef`）。
+    pub fn listed_with_revision(
+        &self,
+        account_id: &str,
+        folder: &str,
+    ) -> Result<Option<(Vec<Summary>, u64)>> {
+        // Respect lock order: flags_revisions -> revisions -> conn
+        let flags_revs = self.flags_revisions.lock().unwrap();
         let _revision = self.revisions.lock().unwrap();
-        if !Self::headers_ready(self.folder_meta(account_id, folder)?.as_ref()) {
+        let meta = self.folder_meta(account_id, folder)?;
+        let conn = self.lock();
+
+        if let Some((all_mail, all_uv, label)) =
+            query::gmail_projection_for_folder_conn(&conn, account_id, folder)?
+        {
+            let rev = flags_revs
+                .get(&(account_id.to_owned(), all_mail.clone()))
+                .copied()
+                .unwrap_or(0);
+            let mut stmt = conn.prepare(
+                "SELECT summary, date, uid FROM mail_index
+                 WHERE account_id = ?1 AND folder = ?2 AND uid_validity = ?3
+                   AND gm_labels != ''
+                   AND EXISTS (SELECT 1 FROM json_each(gm_labels) WHERE value = ?4)
+                 ORDER BY date DESC, uid DESC",
+            )?;
+            let rows = stmt.query_map(params![account_id, all_mail, all_uv, label], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, u32>(2)?,
+                ))
+            })?;
+            let mut items = Vec::new();
+            for row in rows {
+                let (json, date, uid) = row?;
+                if let Ok(mut summary) = serde_json::from_str::<Summary>(&json) {
+                    query::stamp(&mut summary, account_id, all_uv);
+                    summary.folder = all_mail.clone();
+                    summary.uid = uid;
+                    summary.date = date;
+                    items.push(summary);
+                }
+            }
+            return Ok(Some((items, rev)));
+        }
+
+        if !Self::headers_ready(meta.as_ref()) {
             return Ok(None);
         }
-        let conn = self.lock();
+        let rev = flags_revs
+            .get(&(account_id.to_owned(), folder.to_owned()))
+            .copied()
+            .unwrap_or(0);
         let mut stmt = conn.prepare(
             "SELECT summary,uid_validity FROM mail_index
              WHERE account_id = ?1 AND folder = ?2
@@ -557,7 +773,7 @@ impl SearchIndex {
                 items.push(summary);
             }
         }
-        Ok(Some(items))
+        Ok(Some((items, rev)))
     }
 
     /// 用服务器最新的已读/星标刷新已索引的邮件。只改本地已经有的 UID。
@@ -574,31 +790,47 @@ impl SearchIndex {
         let tx = conn.transaction()?;
         {
             let mut read = tx.prepare(
-                "SELECT summary FROM mail_index
+                "SELECT summary, gm_msgid FROM mail_index
                  WHERE account_id = ?1 AND folder = ?2 AND uid = ?3",
             )?;
             let mut write = tx.prepare(
-                "UPDATE mail_index SET summary = ?4
+                "UPDATE mail_index SET summary = ?4, seen = ?5, flagged = ?6, gm_labels = ?7
                  WHERE account_id = ?1 AND folder = ?2 AND uid = ?3",
             )?;
             for &(uid, seen, flagged) in flags {
-                let stored: Option<String> = read
-                    .query_row(params![account_id, folder, uid], |row| row.get(0))
+                let stored: Option<(String, String)> = read
+                    .query_row(params![account_id, folder, uid], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
                     .optional()?;
-                let Some(json) = stored else { continue };
+                let Some((json, col_gm)) = stored else {
+                    continue;
+                };
                 let Ok(mut summary) = serde_json::from_str::<Summary>(&json) else {
                     continue;
                 };
-                if summary.seen == seen && summary.flagged == flagged {
+                let gm_msgid = summary.gm_msgid.as_deref().unwrap_or(&col_gm).to_string();
+                let before_labels = summary.gm_labels.clone();
+                if !gm_msgid.is_empty() {
+                    sync_starred_label(&mut summary.gm_labels, flagged);
+                }
+                if summary.seen == seen
+                    && summary.flagged == flagged
+                    && summary.gm_labels == before_labels
+                {
                     continue;
                 }
                 summary.seen = seen;
                 summary.flagged = flagged;
+                let labels_col = serialize_gm_labels(&summary.gm_labels);
                 write.execute(params![
                     account_id,
                     folder,
                     uid,
-                    serde_json::to_string(&summary)?
+                    serde_json::to_string(&summary)?,
+                    i64::from(seen),
+                    i64::from(flagged),
+                    labels_col,
                 ])?;
             }
         }
@@ -628,71 +860,11 @@ impl SearchIndex {
         flagged: Option<bool>,
         validity: Option<u32>,
     ) -> Result<u64> {
-        let mut revisions = self.flags_revisions.lock().unwrap();
-        let revision = revisions
-            .entry((account_id.into(), folder.into()))
-            .or_default();
-        if uids.is_empty() {
-            return Ok(*revision);
-        }
-        let mut missing = Vec::new();
-        let mut conn = self.lock();
-        let tx = conn.transaction()?;
-        {
-            let mut read = tx.prepare(
-                "SELECT summary FROM mail_index
-                 WHERE account_id = ?1 AND folder = ?2 AND uid = ?3
-                   AND (?4 IS NULL OR uid_validity = ?4)",
-            )?;
-            let mut write = tx.prepare(
-                "UPDATE mail_index SET summary = ?4
-                 WHERE account_id = ?1 AND folder = ?2 AND uid = ?3",
-            )?;
-            for &uid in uids {
-                let stored: Option<String> = read
-                    .query_row(params![account_id, folder, uid, validity], |row| row.get(0))
-                    .optional()?;
-                let Some(json) = stored else {
-                    missing.push(uid);
-                    continue;
-                };
-                let Ok(mut summary) = serde_json::from_str::<Summary>(&json) else {
-                    continue;
-                };
-                let next_seen = seen.unwrap_or(summary.seen);
-                let next_flagged = flagged.unwrap_or(summary.flagged);
-                if next_seen == summary.seen && next_flagged == summary.flagged {
-                    continue;
-                }
-                summary.seen = next_seen;
-                summary.flagged = next_flagged;
-                write.execute(params![
-                    account_id,
-                    folder,
-                    uid,
-                    serde_json::to_string(&summary)?
-                ])?;
-            }
-        }
-        tx.commit()?;
-        // Advance even for an idempotent confirmation: a previously started FETCH
-        // may still contain an older server flag. Do not invalidate list coverage.
-        *revision += 1;
-        if let Some(validity) = validity {
-            let mut pending = self.unindexed_flags.lock().unwrap();
-            for uid in missing {
-                let flags = pending
-                    .entry((account_id.into(), folder.into(), validity, uid))
-                    .or_default();
-                if let Some(seen) = seen {
-                    flags.seen = Some((*revision, seen));
-                }
-                if let Some(flagged) = flagged {
-                    flags.flagged = Some((*revision, flagged));
-                }
-            }
-        }
-        Ok(*revision)
+        Ok(self
+            .set_flags_at_validity_detailed(
+                account_id, folder, uids, seen, flagged, validity, false,
+            )?
+            .0)
     }
 
     /// 邮件在服务器上被删除或移走：从本地索引里去掉，列表立即不再显示。
@@ -755,10 +927,15 @@ impl SearchIndex {
             anyhow::bail!("旧文件夹索引任务已过期，请重新同步");
         }
         {
+            let mut read_existing = tx.prepare(
+                "SELECT gm_msgid, gm_thrid, gm_labels FROM mail_index
+                 WHERE account_id = ?1 AND folder = ?2 AND uid = ?3 AND uid_validity = ?4",
+            )?;
             let mut stmt = tx.prepare(
                 "INSERT INTO mail_index
-                     (account_id, folder, uid, uid_validity, date, summary, haystack, has_body, encoding_fixed)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 1)
+                     (account_id, folder, uid, uid_validity, date, summary, haystack, has_body, encoding_fixed,
+                      seen, flagged, message_id, gm_msgid, gm_thrid, gm_labels)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 1, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT(account_id, folder, uid) DO UPDATE SET
                      uid_validity = excluded.uid_validity,
                      date = excluded.date,
@@ -766,17 +943,71 @@ impl SearchIndex {
                      haystack = CASE WHEN mail_index.has_body = 1
                          THEN mail_index.haystack ELSE excluded.haystack END,
                      has_body = mail_index.has_body,
-                     encoding_fixed = 1",
+                     encoding_fixed = 1,
+                     seen = excluded.seen,
+                     flagged = excluded.flagged,
+                     message_id = excluded.message_id,
+                     gm_msgid = CASE WHEN excluded.gm_msgid != '' THEN excluded.gm_msgid
+                                     WHEN mail_index.uid_validity = excluded.uid_validity THEN mail_index.gm_msgid
+                                     ELSE '' END,
+                     gm_thrid = CASE WHEN excluded.gm_thrid != '' THEN excluded.gm_thrid
+                                     WHEN mail_index.uid_validity = excluded.uid_validity THEN mail_index.gm_thrid
+                                     ELSE '' END,
+                     gm_labels = CASE WHEN excluded.gm_labels != '' OR excluded.gm_msgid != '' THEN excluded.gm_labels
+                                      WHEN mail_index.uid_validity = excluded.uid_validity THEN mail_index.gm_labels
+                                      ELSE '' END",
             )?;
             for summary in summaries {
+                let mut merged = summary.clone();
+                if merged.gm_msgid.as_deref().is_none_or(str::is_empty)
+                    && let Some((old_gm, old_thr, old_labels)) = read_existing
+                        .query_row(
+                            params![account_id, folder, summary.uid, uid_validity],
+                            |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, String>(2)?,
+                                ))
+                            },
+                        )
+                        .optional()?
+                {
+                    if !old_gm.is_empty() {
+                        merged.gm_msgid = Some(old_gm);
+                    }
+                    if merged.gm_thrid.as_deref().is_none_or(str::is_empty) && !old_thr.is_empty() {
+                        merged.gm_thrid = Some(old_thr);
+                    }
+                    if merged.gm_labels.is_empty()
+                        && !old_labels.is_empty()
+                        && let Ok(parsed) = serde_json::from_str::<Vec<String>>(&old_labels)
+                    {
+                        merged.gm_labels = parsed;
+                    }
+                }
+                if merged.gm_msgid.as_deref().is_some_and(|s| !s.is_empty()) {
+                    for label in &mut merged.gm_labels {
+                        *label = imap::normalize_gmail_label(label);
+                    }
+                }
+                let gm_msgid_col = merged.gm_msgid.as_deref().unwrap_or("");
+                let gm_thrid_col = merged.gm_thrid.as_deref().unwrap_or("");
+                let gm_labels_col = serialize_gm_labels(&merged.gm_labels);
                 stmt.execute(params![
                     account_id,
                     folder,
-                    summary.uid,
+                    merged.uid,
                     uid_validity,
-                    summary.date,
-                    serde_json::to_string(summary)?,
-                    haystack(summary, ""),
+                    merged.date,
+                    serde_json::to_string(&merged)?,
+                    haystack(&merged, ""),
+                    i64::from(merged.seen),
+                    i64::from(merged.flagged),
+                    merged.message_id,
+                    gm_msgid_col,
+                    gm_thrid_col,
+                    gm_labels_col,
                 ])?;
             }
         }
@@ -846,16 +1077,24 @@ impl SearchIndex {
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO mail_index
-                     (account_id, folder, uid, uid_validity, date, summary, haystack, has_body)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     (account_id, folder, uid, uid_validity, date, summary, haystack, has_body,
+                      seen, flagged, message_id, gm_msgid, gm_thrid, gm_labels)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(account_id, folder, uid) DO UPDATE SET
                      uid_validity = excluded.uid_validity,
                      date = excluded.date,
                      summary = excluded.summary,
                      haystack = excluded.haystack,
-                     has_body = excluded.has_body",
+                     has_body = excluded.has_body,
+                     seen = excluded.seen,
+                     flagged = excluded.flagged,
+                     message_id = excluded.message_id,
+                     gm_msgid = excluded.gm_msgid,
+                     gm_thrid = excluded.gm_thrid,
+                     gm_labels = excluded.gm_labels",
             )?;
             for (summary, body) in rows {
+                let gm_labels_col = serialize_gm_labels(&summary.gm_labels);
                 stmt.execute(params![
                     account_id,
                     folder,
@@ -865,6 +1104,12 @@ impl SearchIndex {
                     serde_json::to_string(summary)?,
                     haystack(summary, body),
                     i64::from(!body.trim().is_empty()),
+                    i64::from(summary.seen),
+                    i64::from(summary.flagged),
+                    summary.message_id,
+                    summary.gm_msgid.as_deref().unwrap_or(""),
+                    summary.gm_thrid.as_deref().unwrap_or(""),
+                    gm_labels_col,
                 ])?;
             }
         }
@@ -914,6 +1159,7 @@ impl SearchIndex {
             "mail_folder_snapshot",
             "mail_sidebar_status",
             "mail_sidebar_revision",
+            "mail_pending_flags",
         ] {
             tx.execute(
                 &format!(
@@ -1005,6 +1251,7 @@ struct Run {
     revision: Option<u64>,
     /// 上次单独取正文超时的那一封
     slow_body: Option<u32>,
+    caps: Option<imap::ServerCaps>,
 }
 
 impl Run {
@@ -1057,6 +1304,7 @@ impl Default for Run {
             uids: None,
             revision: None,
             slow_body: None,
+            caps: None,
         }
     }
 }
@@ -1202,12 +1450,14 @@ where
 /// 完整索引（搜索用）和只建摘要的列表索引（`index_headers_pass`）共用这一段。
 /// 列表和搜索结果都直接读本地索引，旧邮件不能一直显示成未读；标记刷新只是
 /// 锦上添花：服务器慢、超时都不该让整个索引失败，下次索引或收信时会再补。
+#[allow(clippy::too_many_arguments)]
 async fn index_summaries<T, F>(
     session: &mut Session<T>,
     index: &SearchIndex,
     account_id: &str,
     folder: &str,
     uid_validity: u32,
+    caps: imap::ServerCaps,
     pass: &FolderPass<'_>,
     run: &mut Run,
     progress: &mut Progress,
@@ -1267,16 +1517,23 @@ where
     let mut rest = &missing[..];
     while !rest.is_empty() {
         let (chunk, after) = rest.split_at(run.headers.size.min(rest.len()));
-        let mut summaries =
-            match imap::fetch_summaries(session, &imap::uid_set(chunk), account_id, folder).await {
-                Ok(summaries) => summaries,
-                Err(e) => {
-                    if crate::download_protocol::connection_problem(&e) {
-                        run.headers.shrink();
-                    }
-                    return Err(e);
+        let mut summaries = match imap::fetch_summaries_with_caps(
+            session,
+            &imap::uid_set(chunk),
+            account_id,
+            folder,
+            caps,
+        )
+        .await
+        {
+            Ok(summaries) => summaries,
+            Err(e) => {
+                if crate::download_protocol::connection_problem(&e) {
+                    run.headers.shrink();
                 }
-            };
+                return Err(e);
+            }
+        };
         run.headers.grow();
         rest = after;
         if uid_validity > 0 {
@@ -1309,7 +1566,7 @@ where
         report(progress);
     }
 
-    refresh_flags(session, &pass, account_id, folder, uid_validity).await?;
+    refresh_flags(session, pass, account_id, folder, uid_validity, caps).await?;
     Ok(())
 }
 
@@ -1325,23 +1582,24 @@ fn parse_storage_namespace(storage: &str) -> (&str, u64) {
     (storage, crate::mail_ref::initial_epoch())
 }
 
-/// 用服务器上最新的已读/星标刷新本地索引（失败或期间发生过本地标记确认均不中断索引）。
+/// 用服务器上最新的已读/星标（及 Gmail `X-GM-LABELS`）刷新本地索引（失败或期间发生过本地标记确认均不中断索引）。
 async fn refresh_flags<T>(
     session: &mut Session<T>,
     pass: &FolderPass<'_>,
     account_id: &str,
     folder: &str,
     uid_validity: u32,
+    caps: imap::ServerCaps,
 ) -> Result<()>
 where
     T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
 {
-    if let Ok(flags) = imap::fetch_flags(session, "1:*").await {
-        let flags: Vec<(u32, bool, bool)> = flags
-            .into_iter()
-            .map(|f| (f.uid, f.seen, f.flagged))
-            .collect();
-        let _ = pass.write_flags(account_id, folder, uid_validity, &flags)?;
+    let flag_caps = imap::ServerCaps {
+        condstore: false,
+        ..caps
+    };
+    if let Ok(flags) = imap::fetch_flags_with_caps(session, "1:*", flag_caps, None).await {
+        let _ = pass.write_flag_states(account_id, folder, uid_validity, &flags)?;
     }
     Ok(())
 }
@@ -1362,11 +1620,16 @@ where
     F: FnMut(&Progress),
 {
     let pass = run.pass(index, account_id, folder)?;
-    let mailbox = timeout(OP_TIMEOUT, session.select(folder))
-        .await
-        .context("打开文件夹超时")?
-        .with_context(|| format!("打开文件夹 {} 失败", imap::decode_mutf7(folder)))?;
-    let uid_validity = mailbox.uid_validity.unwrap_or(0);
+    let caps = match run.caps {
+        Some(c) => c,
+        None => {
+            let detected = imap::server_caps(session).await.unwrap_or_default();
+            run.caps = Some(detected);
+            detected
+        }
+    };
+    let selected = imap::select_mailbox_info(session, folder).await?;
+    let uid_validity = selected.uid_validity;
 
     let mut progress = pass.write(|index| {
         index
@@ -1384,6 +1647,7 @@ where
         account_id,
         folder,
         uid_validity,
+        caps,
         &pass,
         run,
         &mut progress,
@@ -1429,7 +1693,7 @@ where
             if local_hits % BATCH_BODIES == 0 {
                 progress.body_indexed = index.stats(account_id, folder)?.1;
                 pass.write(|index| {
-                    index.save_meta(
+                    index.save_meta_with_cursors(
                         account_id,
                         folder,
                         uid_validity,
@@ -1437,6 +1701,8 @@ where
                         progress.indexed,
                         progress.total,
                         progress.body_indexed,
+                        selected.uid_next,
+                        selected.highest_modseq,
                     )
                 })?;
                 report(&progress);
@@ -1448,7 +1714,7 @@ where
     if local_hits % BATCH_BODIES != 0 {
         progress.body_indexed = index.stats(account_id, folder)?.1;
         pass.write(|index| {
-            index.save_meta(
+            index.save_meta_with_cursors(
                 account_id,
                 folder,
                 uid_validity,
@@ -1456,6 +1722,8 @@ where
                 progress.indexed,
                 progress.total,
                 progress.body_indexed,
+                selected.uid_next,
+                selected.highest_modseq,
             )
         })?;
         report(&progress);
@@ -1492,7 +1760,7 @@ where
         pass.write(|index| index.update_bodies(account_id, folder, uid_validity, &texts))?;
         progress.body_indexed = index.stats(account_id, folder)?.1;
         pass.write(|index| {
-            index.save_meta(
+            index.save_meta_with_cursors(
                 account_id,
                 folder,
                 uid_validity,
@@ -1500,6 +1768,8 @@ where
                 progress.indexed,
                 progress.total,
                 progress.body_indexed,
+                selected.uid_next,
+                selected.highest_modseq,
             )
         })?;
         report(&progress);
@@ -1511,7 +1781,7 @@ where
     progress.body_indexed = index.stats(account_id, folder)?.1;
     progress.body_total = progress.indexed;
     pass.write(|index| {
-        index.save_meta(
+        index.save_meta_with_cursors(
             account_id,
             folder,
             uid_validity,
@@ -1519,6 +1789,8 @@ where
             progress.indexed,
             progress.total,
             progress.body_indexed,
+            selected.uid_next,
+            selected.highest_modseq,
         )
     })?;
     report(&progress);
@@ -1586,11 +1858,16 @@ where
     T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
 {
     let pass = run.pass(index, account_id, folder)?;
-    let mailbox = timeout(OP_TIMEOUT, session.select(folder))
-        .await
-        .context("打开文件夹超时")?
-        .with_context(|| format!("打开文件夹 {} 失败", imap::decode_mutf7(folder)))?;
-    let uid_validity = mailbox.uid_validity.unwrap_or(0);
+    let caps = match run.caps {
+        Some(c) => c,
+        None => {
+            let detected = imap::server_caps(session).await.unwrap_or_default();
+            run.caps = Some(detected);
+            detected
+        }
+    };
+    let selected = imap::select_mailbox_info(session, folder).await?;
+    let uid_validity = selected.uid_validity;
 
     let mut progress = pass.write(|index| {
         index
@@ -1606,6 +1883,7 @@ where
         account_id,
         folder,
         uid_validity,
+        caps,
         &pass,
         run,
         &mut progress,
@@ -1622,7 +1900,7 @@ where
     let complete = progress.total == 0;
     progress.complete = complete;
     pass.write(|index| {
-        index.save_meta(
+        index.save_meta_with_cursors(
             account_id,
             folder,
             uid_validity,
@@ -1630,9 +1908,242 @@ where
             progress.indexed,
             progress.total,
             progress.body_indexed,
+            selected.uid_next,
+            selected.highest_modseq,
         )
     })?;
     pass.write(|_| Ok(progress))
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub struct DeltaOutcome {
+    pub validity: u32,
+    pub added: usize,
+    pub removed: usize,
+    pub flags_updated: Vec<imap::FlagState>,
+    pub propagated: Vec<PropagatedFlagUpdate>,
+    pub highest_modseq: Option<u64>,
+    pub uid_next: Option<u32>,
+    pub full_rebuild_needed: bool,
+}
+
+/// 增量同步已建好摘要索引的文件夹（如 Gmail `[Gmail]/All Mail` 或任意非 `INBOX` 文件夹）：
+/// 1. 若尚未就绪或 `UIDVALIDITY` 改变，返回 `full_rebuild_needed = true` 交由完整索引重建；
+/// 2. 通过 `UID SEARCH UID {max+1}:* UNDELETED` 拉取新到达邮件摘要；
+/// 3. 若远端 `EXISTS` 与本地条数不一致，对比 `all_uids` 清理已移走/删除的旧 UID；
+/// 4. 支持 `CONDSTORE` 时用 `CHANGEDSINCE` 仅拉取发生变动的标记与 `X-GM-LABELS`，否则对近期窗口同步标记。
+#[allow(dead_code)]
+pub async fn sync_folder_delta<T>(
+    session: &mut Session<T>,
+    index: &SearchIndex,
+    storage: &str,
+    folder: &str,
+    caps: imap::ServerCaps,
+) -> Result<DeltaOutcome>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let selected = imap::select_mailbox_info(session, folder).await?;
+    let validity = selected.uid_validity;
+    if validity == 0 {
+        return Ok(DeltaOutcome {
+            full_rebuild_needed: true,
+            ..Default::default()
+        });
+    }
+
+    let meta: Option<(u32, bool, u32, u32, u32, u64)> = index
+        .lock()
+        .query_row(
+            "SELECT uid_validity, complete!=0, total, indexed, uid_next, highest_modseq
+             FROM mail_index_meta WHERE account_id=?1 AND folder=?2",
+            params![storage, folder],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((old_validity, complete, total, recorded_indexed, old_uid_next, old_modseq)) = meta
+    else {
+        return Ok(DeltaOutcome {
+            validity,
+            highest_modseq: selected.highest_modseq,
+            uid_next: selected.uid_next,
+            full_rebuild_needed: true,
+            ..Default::default()
+        });
+    };
+    let actual_before = index.count(storage, folder)?;
+    let headers_ready =
+        complete || (total > 0 && recorded_indexed == total && actual_before == total);
+    if old_validity != validity || !headers_ready {
+        return Ok(DeltaOutcome {
+            validity,
+            highest_modseq: selected.highest_modseq,
+            uid_next: selected.uid_next,
+            full_rebuild_needed: true,
+            ..Default::default()
+        });
+    }
+
+    let mut added = 0usize;
+    let max_uid = index
+        .max_stored_uid(storage, folder, validity)?
+        .unwrap_or(0);
+    let may_have_new = selected
+        .uid_next
+        .is_none_or(|n| n > max_uid.saturating_add(1))
+        || old_uid_next == 0
+        || selected.exists.is_some_and(|ex| ex > actual_before);
+    if may_have_new {
+        let mut new_uids = imap::new_uids_after(session, max_uid).await?;
+        new_uids.sort_unstable_by(|a, b| b.cmp(a));
+        for chunk in new_uids.chunks(BATCH_HEADERS) {
+            let rev = index.flags_revision(storage, folder);
+            let mut summaries = imap::fetch_summaries_with_caps(
+                session,
+                &imap::uid_set(chunk),
+                storage,
+                folder,
+                caps,
+            )
+            .await?;
+            if !summaries.is_empty() {
+                let _ = index.upsert_snapshot_summaries(
+                    storage,
+                    folder,
+                    validity,
+                    Some(rev),
+                    &mut summaries,
+                )?;
+                added += summaries.len();
+            }
+        }
+    }
+
+    let mut removed = 0usize;
+    let after_add_count = index.count(storage, folder)?;
+    if selected.exists.is_some_and(|ex| ex != after_add_count) {
+        let remote_uids = imap::all_uids(session).await?;
+        let remote_set: HashSet<u32> = remote_uids.iter().copied().collect();
+        let stored_uids = index.stored_uids(storage, folder)?;
+        let stored_set: HashSet<u32> = stored_uids.iter().copied().collect();
+
+        let gone: Vec<u32> = stored_uids
+            .into_iter()
+            .filter(|u| !remote_set.contains(u))
+            .collect();
+        if !gone.is_empty() {
+            index.remove_uids(storage, folder, &gone)?;
+            removed += gone.len();
+        }
+
+        let mut backfilled_older: Vec<u32> = remote_uids
+            .into_iter()
+            .filter(|u| !stored_set.contains(u))
+            .collect();
+        if !backfilled_older.is_empty() {
+            backfilled_older.sort_unstable_by(|a, b| b.cmp(a));
+            for chunk in backfilled_older.chunks(BATCH_HEADERS) {
+                let rev = index.flags_revision(storage, folder);
+                let mut summaries = imap::fetch_summaries_with_caps(
+                    session,
+                    &imap::uid_set(chunk),
+                    storage,
+                    folder,
+                    caps,
+                )
+                .await?;
+                if !summaries.is_empty() {
+                    let _ = index.upsert_snapshot_summaries(
+                        storage,
+                        folder,
+                        validity,
+                        Some(rev),
+                        &mut summaries,
+                    )?;
+                    added += summaries.len();
+                }
+            }
+        }
+    }
+
+    let flag_rev = index.flags_revision(storage, folder);
+    let current_count = index.count(storage, folder)?;
+    let fetched_flags = if current_count == 0 {
+        Vec::new()
+    } else if caps.condstore && old_modseq > 0 {
+        if selected.highest_modseq.is_some_and(|ms| ms <= old_modseq) {
+            Vec::new()
+        } else {
+            imap::fetch_flags_with_caps(session, "1:*", caps, Some(old_modseq)).await?
+        }
+    } else if current_count <= 1000 {
+        let plain_caps = imap::ServerCaps {
+            condstore: false,
+            ..caps
+        };
+        imap::fetch_flags_with_caps(session, "1:*", plain_caps, None).await?
+    } else {
+        let mut recent = index.stored_uids(storage, folder)?;
+        let keep_from = recent.len().saturating_sub(200);
+        let tail = recent.split_off(keep_from);
+        let plain_caps = imap::ServerCaps {
+            condstore: false,
+            ..caps
+        };
+        imap::fetch_flags_with_caps(session, &imap::uid_set(&tail), plain_caps, None).await?
+    };
+
+    let mut flags_updated = Vec::new();
+    let mut propagated = Vec::new();
+    if !fetched_flags.is_empty() {
+        let (applied, updates) = index.update_flag_states_if_current(
+            storage,
+            folder,
+            validity,
+            flag_rev,
+            &fetched_flags,
+        )?;
+        if applied {
+            flags_updated = fetched_flags;
+            propagated = updates;
+        }
+    }
+
+    let final_indexed = index.count(storage, folder)?;
+    let (_, body_indexed) = index.stats(storage, folder)?;
+    let final_complete = (complete && added == 0) || final_indexed == 0;
+    index.save_meta_with_cursors(
+        storage,
+        folder,
+        validity,
+        final_complete,
+        final_indexed,
+        final_indexed,
+        body_indexed,
+        selected.uid_next,
+        selected.highest_modseq,
+    )?;
+
+    Ok(DeltaOutcome {
+        validity,
+        added,
+        removed,
+        flags_updated,
+        propagated,
+        highest_modseq: selected.highest_modseq,
+        uid_next: selected.uid_next,
+        full_rebuild_needed: false,
+    })
 }
 
 #[cfg(test)]
@@ -1658,6 +2169,7 @@ mod tests {
             message_id: format!("<{uid}@example.com>"),
             in_reply_to: String::new(),
             references: Vec::new(),
+            ..Default::default()
         }
     }
 

@@ -458,3 +458,442 @@ fn account_removal_clears_every_epoch_and_blocks_late_index_and_catalog_writes()
         1
     );
 }
+
+#[test]
+fn legacy_mail_index_backfills_unified_columns_idempotently_on_open() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("local.db");
+    {
+        let raw_db = Connection::open(&path).unwrap();
+        raw_db
+            .execute_batch(
+                "CREATE TABLE mail_index (
+                    account_id TEXT NOT NULL,
+                    folder TEXT NOT NULL,
+                    uid INTEGER NOT NULL,
+                    uid_validity INTEGER NOT NULL DEFAULT 0,
+                    date INTEGER NOT NULL DEFAULT 0,
+                    summary TEXT NOT NULL,
+                    haystack TEXT NOT NULL DEFAULT '',
+                    has_body INTEGER NOT NULL DEFAULT 0,
+                    encoding_fixed INTEGER NOT NULL DEFAULT 1,
+                    PRIMARY KEY (account_id, folder, uid)
+                );
+                CREATE TABLE mail_index_meta (
+                    account_id TEXT NOT NULL,
+                    folder TEXT NOT NULL,
+                    uid_validity INTEGER NOT NULL DEFAULT 0,
+                    complete INTEGER NOT NULL DEFAULT 0,
+                    indexed INTEGER NOT NULL DEFAULT 0,
+                    total INTEGER NOT NULL DEFAULT 0,
+                    body_indexed INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (account_id, folder)
+                );",
+            )
+            .unwrap();
+        let legacy_json = serde_json::json!({
+            "accountId": "a",
+            "receiveEpoch": 1,
+            "uidValidity": 7,
+            "folder": "INBOX",
+            "uid": 10,
+            "fromName": "Alice",
+            "fromAddr": "alice@example.test",
+            "to": "me@example.test",
+            "subject": "Legacy Row",
+            "date": 1000,
+            "seen": true,
+            "flagged": true,
+            "attachment": false,
+            "recipients": [],
+            "messageId": "legacy-mid@example.test",
+            "inReplyTo": "",
+            "references": [],
+            "gmMsgid": "1817492038471928374",
+            "gmThrid": "1817492038471900001",
+            "gmLabels": ["\\Inbox", "\\Starred"]
+        })
+        .to_string();
+        raw_db
+            .execute(
+                "INSERT INTO mail_index VALUES('a','INBOX',10,7,1000,?1,'legacy row',0,1)",
+                [legacy_json],
+            )
+            .unwrap();
+    }
+
+    let index = SearchIndex::open(&path).unwrap();
+    let row: (i64, i64, String, String, String, String) = index
+        .lock()
+        .query_row(
+            "SELECT seen, flagged, message_id, gm_msgid, gm_thrid, gm_labels
+             FROM mail_index WHERE account_id='a' AND folder='INBOX' AND uid=10",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(row.0, 1);
+    assert_eq!(row.1, 1);
+    assert_eq!(row.2, "legacy-mid@example.test");
+    assert_eq!(row.3, "1817492038471928374");
+    assert_eq!(row.4, "1817492038471900001");
+    assert_eq!(row.5, "[\"\\\\Inbox\",\"\\\\Starred\"]");
+    drop(index);
+
+    // Reopening must be idempotent
+    let reopened = SearchIndex::open(&path).unwrap();
+    assert_eq!(reopened.count("a", "INBOX").unwrap(), 1);
+}
+
+#[test]
+fn gmail_label_projection_serves_important_sent_custom_and_starred_with_true_all_mail_identity() {
+    let index = SearchIndex::in_memory().unwrap();
+    let folders = vec![
+        crate::imap::Folder {
+            path: "INBOX".into(),
+            name: "收件箱".into(),
+            role: "inbox".into(),
+        },
+        crate::imap::Folder {
+            path: "[Gmail]/All Mail".into(),
+            name: "所有邮件".into(),
+            role: "all".into(),
+        },
+        crate::imap::Folder {
+            path: "[Gmail]/Important".into(),
+            name: "重要".into(),
+            role: "important".into(),
+        },
+        crate::imap::Folder {
+            path: "[Gmail]/Sent Mail".into(),
+            name: "已发送".into(),
+            role: "sent".into(),
+        },
+        crate::imap::Folder {
+            path: "[Gmail]/Trash".into(),
+            name: "已删除".into(),
+            role: "trash".into(),
+        },
+        crate::imap::Folder {
+            path: "Work".into(),
+            name: "Work".into(),
+            role: "other".into(),
+        },
+    ];
+    index.save_folders("g", 1, &folders).unwrap();
+    let storage = crate::mail_ref::namespace("g", 1);
+    index
+        .record_snapshot(&storage, "[Gmail]/All Mail", 9)
+        .unwrap();
+    let mk =
+        |uid: u32, date: i64, subject: &str, flagged: bool, gm: &str, labels: &[&str]| Summary {
+            account_id: "g".into(),
+            receive_epoch: 1,
+            folder: "[Gmail]/All Mail".into(),
+            uid_validity: 9,
+            uid,
+            date,
+            subject: subject.into(),
+            flagged,
+            gm_msgid: Some(gm.into()),
+            gm_labels: labels.iter().map(|l| l.to_string()).collect(),
+            ..Default::default()
+        };
+    index
+        .upsert_summaries(
+            &storage,
+            "[Gmail]/All Mail",
+            9,
+            &[
+                mk(
+                    101,
+                    1000,
+                    "archived work",
+                    true,
+                    "10001",
+                    &["\\Important", "\\Starred", "Work"],
+                ),
+                mk(
+                    102,
+                    2000,
+                    "sent report",
+                    false,
+                    "10002",
+                    &["\\Sent", "Work"],
+                ),
+                mk(
+                    103,
+                    3000,
+                    "today inbox",
+                    false,
+                    "10003",
+                    &["\\Inbox", "\\Important"],
+                ),
+            ],
+        )
+        .unwrap();
+    index
+        .save_meta(&storage, "[Gmail]/All Mail", 9, false, 3, 3, 0)
+        .unwrap();
+
+    assert_eq!(
+        index.gmail_all_mail_source("g", 1).unwrap(),
+        Some(("[Gmail]/All Mail".into(), 9))
+    );
+
+    // Important projection via snapshot_page AND listed_with_revision keeps true All Mail MessageRef
+    let imp_page = index
+        .snapshot_page(&target("g", 1, "[Gmail]/Important"), None, 50)
+        .unwrap();
+    assert!(imp_page.headers_complete);
+    assert!(imp_page.flags_revision.is_some());
+    assert_eq!(
+        imp_page
+            .items
+            .iter()
+            .map(|m| (m.folder.as_str(), m.uid_validity, m.uid))
+            .collect::<Vec<_>>(),
+        vec![("[Gmail]/All Mail", 9, 103), ("[Gmail]/All Mail", 9, 101)]
+    );
+
+    let (work_listed, _) = index
+        .listed_with_revision(&storage, "Work")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        work_listed.iter().map(|m| m.uid).collect::<Vec<_>>(),
+        vec![102, 101]
+    );
+    assert_eq!(work_listed[0].folder, "[Gmail]/All Mail");
+
+    // Virtual __starred view finds starred archived mail from All Mail
+    let (starred, _) = index
+        .listed_virtual("g", 1, "__starred", &folders)
+        .unwrap()
+        .unwrap();
+    assert_eq!(starred.len(), 1);
+    assert_eq!(starred[0].uid, 101);
+
+    // Trash is NEVER projected from All Mail
+    assert!(index.listed(&storage, "[Gmail]/Trash").unwrap().is_none());
+}
+
+#[test]
+fn search_and_attachment_queries_deduplicate_gmail_gm_msgid_preferring_inbox_while_preserving_standard_imap()
+ {
+    let index = SearchIndex::in_memory().unwrap();
+    index
+        .save_folders(
+            "g",
+            1,
+            &[
+                crate::imap::Folder {
+                    path: "INBOX".into(),
+                    name: "收件箱".into(),
+                    role: "inbox".into(),
+                },
+                crate::imap::Folder {
+                    path: "[Gmail]/All Mail".into(),
+                    name: "所有邮件".into(),
+                    role: "all".into(),
+                },
+            ],
+        )
+        .unwrap();
+    let gm_storage = crate::mail_ref::namespace("g", 1);
+    let raw_att = b"From: s@example.test\r\nSubject: quarterly invoice\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nquarterly invoice body\r\n--b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=inv.pdf\r\n\r\n%PDF-1.4\r\n--b--\r\n";
+
+    let mut inbox_copy = seeded("g", 1, "INBOX", 12, 5000, "quarterly invoice");
+    inbox_copy.gm_msgid = Some("999000111".into());
+    inbox_copy.gm_labels = vec!["\\Inbox".into()];
+    insert(&index, &inbox_copy);
+    index
+        .index_full_body(&inbox_copy.message_ref().unwrap(), raw_att)
+        .unwrap();
+
+    let mut all_copy = seeded("g", 1, "[Gmail]/All Mail", 812, 5000, "quarterly invoice");
+    all_copy.uid_validity = 9;
+    all_copy.gm_msgid = Some("999000111".into());
+    all_copy.gm_labels = vec!["\\Inbox".into()];
+    index
+        .record_snapshot(&gm_storage, "[Gmail]/All Mail", 9)
+        .unwrap();
+    index
+        .upsert_summaries(&gm_storage, "[Gmail]/All Mail", 9, &[all_copy.clone()])
+        .unwrap();
+    index
+        .save_meta(&gm_storage, "[Gmail]/All Mail", 9, true, 1, 1, 1)
+        .unwrap();
+    index
+        .index_full_body(&all_copy.message_ref().unwrap(), raw_att)
+        .unwrap();
+
+    let gm_search = index
+        .search_page(&SearchRequest {
+            query: "quarterly".into(),
+            targets: vec![target("g", 1, "INBOX"), target("g", 1, "[Gmail]/All Mail")],
+            page_size: 20,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        gm_search.items.len(),
+        1,
+        "Gmail duplicate copies across INBOX and All Mail must deduplicate to 1"
+    );
+    assert_eq!(gm_search.items[0].folder, "INBOX");
+    assert!(
+        gm_search
+            .coverage
+            .iter()
+            .all(|c| c.flags_revision.is_some())
+    );
+
+    let gm_att = index
+        .attachment_page(&crate::attachment_index::Query {
+            targets: vec![target("g", 1, "INBOX"), target("g", 1, "[Gmail]/All Mail")],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        gm_att.items.len(),
+        1,
+        "Gmail duplicate attachments across INBOX and All Mail must deduplicate to 1"
+    );
+    assert_eq!(gm_att.items[0].reference.source.folder, "INBOX");
+
+    // Standard IMAP (gm_msgid = None) with identical RFC Message-ID in two folders keeps BOTH
+    let mut std_inbox = seeded("std", 1, "INBOX", 1, 5000, "quarterly invoice");
+    std_inbox.message_id = "same@std.test".into();
+    let mut std_archive = seeded("std", 1, "Archive", 2, 5000, "quarterly invoice");
+    std_archive.message_id = "same@std.test".into();
+    insert(&index, &std_inbox);
+    insert(&index, &std_archive);
+    let std_search = index
+        .search_page(&SearchRequest {
+            query: "quarterly".into(),
+            targets: vec![target("std", 1, "INBOX"), target("std", 1, "Archive")],
+            page_size: 20,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(std_search.items.len(), 2);
+}
+
+#[tokio::test]
+async fn sync_folder_delta_fetches_todays_new_arrivals_and_condstore_flag_label_changes() {
+    let server = crate::test_imap::state(
+        "X-GM-EXT-1 CONDSTORE LIST-STATUS UIDPLUS MOVE",
+        &[("INBOX", 7), ("[Gmail]/All Mail", 9)],
+    );
+    {
+        let mut st = server.lock().unwrap();
+        st.add_gmail(
+            "INBOX",
+            "From: a@x\r\nSubject: yesterday\r\nX-Internal-Date: 30-Nov-2026 18:00:00 +0800\r\n\r\nbody",
+            &[],
+            50001,
+            60001,
+            &["\\Inbox"],
+        );
+        st.add_gmail(
+            "[Gmail]/All Mail",
+            "From: a@x\r\nSubject: yesterday\r\nX-Internal-Date: 30-Nov-2026 18:00:00 +0800\r\n\r\nbody",
+            &[],
+            50001,
+            60001,
+            &["\\Inbox"],
+        );
+    }
+
+    let index = SearchIndex::in_memory().unwrap();
+    let storage = crate::mail_ref::namespace("g", 1);
+    index_headers_resilient(
+        || async { Ok(crate::test_imap::session(server.clone()).await) },
+        &index,
+        &storage,
+        "INBOX",
+    )
+    .await
+    .unwrap();
+    index_headers_resilient(
+        || async { Ok(crate::test_imap::session(server.clone()).await) },
+        &index,
+        &storage,
+        "[Gmail]/All Mail",
+    )
+    .await
+    .unwrap();
+    assert!(
+        index
+            .meta_age(&storage, "[Gmail]/All Mail")
+            .unwrap()
+            .is_some()
+    );
+
+    // Simulate today's arrival + remote read/label mutation on yesterday's mail
+    {
+        let mut s = crate::test_imap::session(server.clone()).await;
+        crate::imap::select_mailbox_info(&mut s, "[Gmail]/All Mail")
+            .await
+            .unwrap();
+        crate::download_protocol::checked_command(&mut s, "UID STORE 1 +FLAGS.SILENT (\\Seen)")
+            .await
+            .unwrap();
+        crate::download_protocol::checked_command(
+            &mut s,
+            "UID STORE 1 +X-GM-LABELS.SILENT (\"\\\\Important\")",
+        )
+        .await
+        .unwrap();
+    }
+    server.lock().unwrap().add_gmail(
+        "[Gmail]/All Mail",
+        "From: b@x\r\nSubject: today 17:38\r\nX-Internal-Date:  1-Dec-2026 17:38:00 +0800\r\n\r\nbody",
+        &[],
+        50002,
+        60002,
+        &["\\Inbox", "\\Important"],
+    );
+
+    let mut s = crate::test_imap::session(server.clone()).await;
+    let caps = crate::imap::server_caps(&mut s).await.unwrap();
+    let delta = sync_folder_delta(&mut s, &index, &storage, "[Gmail]/All Mail", caps)
+        .await
+        .unwrap();
+    assert!(!delta.full_rebuild_needed);
+    assert_eq!(delta.added, 1);
+    assert_eq!(delta.removed, 0);
+    assert!(
+        delta.flags_updated.iter().any(|f| f.uid == 1 && f.seen),
+        "CHANGEDSINCE must capture uid 1 read + label update"
+    );
+
+    let all_items = index.listed(&storage, "[Gmail]/All Mail").unwrap().unwrap();
+    assert_eq!(
+        all_items
+            .iter()
+            .map(|m| m.subject.as_str())
+            .collect::<Vec<_>>(),
+        vec!["today 17:38", "yesterday"]
+    );
+    assert!(all_items[1].seen);
+    assert!(all_items[1].gm_labels.contains(&"\\Important".to_string()));
+
+    // Sibling in INBOX must ALSO have been propagated to seen=true!
+    let inbox_items = index.listed(&storage, "INBOX").unwrap().unwrap();
+    assert!(
+        inbox_items[0].seen,
+        "All Mail delta flag update must propagate to INBOX sibling via gm_msgid"
+    );
+}
