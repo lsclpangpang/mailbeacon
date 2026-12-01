@@ -125,6 +125,7 @@ const S = {
   folderSeq: new Map(),
   messages: new Map(), // sourceKey → 归一化后的唯一 Summary 实体
   byLogicalId: new Map(), // "acct|epoch|gm:<gmMsgid>" → Set<sourceKey>（仅 Gmail 64 位字符串 ID）
+  logicalFlags: new Map(), // "acct|epoch|gm:<gmMsgid>" → { seen, flagged } 跨目录确认版本栅栏
   lists: new Map(),    // "acct|folder" → [summary]（folder 也可能是 "__starred"）
   results: new Map(),  // "acct|folder" → { query, items }：服务器搜索结果，不覆盖 lists
   loading: new Set(),  // 正在加载的 "acct|folder"
@@ -527,13 +528,65 @@ function syncGmailStarredLabel(m, flagged) {
   else if (!flagged && has) m.gmLabels = m.gmLabels.filter((l) => l !== "\\Starred");
 }
 function removeGmailLabel(m, label) {
-  if (!Array.isArray(m?.gmLabels)) return;
+  if (!label || !Array.isArray(m?.gmLabels)) return;
   if (m.gmLabels.includes(label)) m.gmLabels = m.gmLabels.filter((l) => l !== label);
+}
+function addGmailLabel(m, label) {
+  if (!label || !Array.isArray(m?.gmLabels)) return;
+  if (!m.gmLabels.includes(label)) m.gmLabels = [...m.gmLabels, label];
+}
+function gmailLabelForFolder(accountId, folderPath) {
+  if (!folderPath || folderPath.startsWith("__")) return null;
+  if (folderPath === "INBOX") return "\\Inbox";
+  const role = folderInfo(accountId, folderPath)?.role;
+  if (role === "all") return null;
+  const roleMap = {
+    inbox: "\\Inbox",
+    starred: "\\Starred",
+    important: "\\Important",
+    sent: "\\Sent",
+    drafts: "\\Draft",
+    junk: "\\Spam",
+    trash: "\\Trash",
+  };
+  return roleMap[role] || folderPath;
 }
 function isInboxMember(m) {
   if (!m) return false;
   if (m.folder === "INBOX") return true;
   return Array.isArray(m.gmLabels) && m.gmLabels.includes("\\Inbox");
+}
+function isEntityInboxUnread(target) {
+  if (!target) return null;
+  const { accountId, folder, uid } = target;
+  const epoch = target.receiveEpoch ?? account(accountId)?.receiveEpoch ?? 1;
+  const matches = [];
+  for (const list of allLists()) {
+    for (const m of list) if (sameMsg(m, accountId, folder, uid)) matches.push(m);
+  }
+  for (const m of S.messages.values()) {
+    if (sameMsg(m, accountId, folder, uid) && !matches.includes(m)) matches.push(m);
+  }
+  const gmId = [target.gmMsgid, ...matches.map((m) => m.gmMsgid)]
+    .find((v) => typeof v === "string" && v.length > 0) || null;
+  if (gmId) {
+    const lk = `${accountId}|${epoch}|gm:${gmId}`;
+    for (const sk of S.byLogicalId.get(lk) || []) {
+      const m = S.messages.get(sk);
+      if (m && !matches.includes(m)) matches.push(m);
+    }
+    for (const list of allLists()) {
+      for (const m of list) {
+        if (m.accountId === accountId && (m.receiveEpoch ?? 1) === epoch && m.gmMsgid === gmId && !matches.includes(m)) {
+          matches.push(m);
+        }
+      }
+    }
+  }
+  const inboxRows = matches.filter(isInboxMember);
+  if (!inboxRows.length) return isInboxMember(target) ? !target.seen : null;
+  const realInbox = inboxRows.find((m) => m.folder === "INBOX");
+  return realInbox ? !realInbox.seen : !inboxRows[0].seen;
 }
 function registerLogicalIndex(m, sk = entitySourceKey(m)) {
   const lk = logicalKey(m);
@@ -545,24 +598,120 @@ function registerLogicalIndex(m, sk = entitySourceKey(m)) {
   }
   set.add(sk);
 }
+function deleteCanonicalEntity(m, sk = entitySourceKey(m)) {
+  if (!sk) return;
+  const existing = S.messages.get(sk) || m;
+  S.messages.delete(sk);
+  const lk = existing && logicalKey(existing);
+  const set = lk && S.byLogicalId.get(lk);
+  if (set) {
+    set.delete(sk);
+    if (!set.size) S.byLogicalId.delete(lk);
+  }
+}
+function recordLogicalFlagMutation(lk, flag, value, { primaryFolder = null, primaryRev = undefined, folderRevisions = null, siblings = [] } = {}) {
+  if (!lk) return;
+  const entryMap = S.logicalFlags.get(lk) || {};
+  const prev = entryMap[flag];
+  const exactRevs = {};
+  const minRevs = { ...(prev?.minFolderRevisions || {}) };
+  if (primaryFolder && Number.isSafeInteger(primaryRev)) {
+    exactRevs[primaryFolder] = primaryRev;
+    minRevs[primaryFolder] = primaryRev;
+  }
+  if (folderRevisions && typeof folderRevisions === "object") {
+    for (const [fld, rev] of Object.entries(folderRevisions)) {
+      if (Number.isSafeInteger(rev)) {
+        exactRevs[fld] = rev;
+        minRevs[fld] = rev;
+      }
+    }
+  }
+  for (const sib of siblings) {
+    if (!sib?.folder || Number.isSafeInteger(exactRevs[sib.folder])) continue;
+    const sibConfirmedRev = S.confirmedFlags.get(entitySourceKey(sib))?.[flag]?.revision;
+    if (Number.isSafeInteger(sibConfirmedRev)) {
+      minRevs[sib.folder] = Math.max(minRevs[sib.folder] || 0, sibConfirmedRev + 1);
+    }
+  }
+  entryMap[flag] = {
+    value,
+    origin: "mutation",
+    folderRevisions: exactRevs,
+    minFolderRevisions: minRevs,
+  };
+  S.logicalFlags.set(lk, entryMap);
+}
+function reconcileLogicalFlags(source, merged, revision, { fromLocal = false, serverPush = false, acknowledgement = false } = {}) {
+  if (acknowledgement || !merged) return merged;
+  const lk = logicalKey(merged) || logicalKey(source);
+  if (!lk) return merged;
+  const entryMap = S.logicalFlags.get(lk);
+  if (!entryMap) return merged;
+  const folder = merged.folder || source?.folder || "INBOX";
+  const sk = entitySourceKey(source);
+  for (const flag of ["seen", "flagged"]) {
+    if (typeof merged[flag] !== "boolean") continue;
+    const logical = entryMap[flag];
+    if (!logical || logical.origin !== "mutation") continue;
+    const minRev = logical.minFolderRevisions?.[folder];
+    if (Number.isSafeInteger(minRev)) {
+      if (!Number.isSafeInteger(revision) || revision < minRev) {
+        merged[flag] = logical.value;
+        if (sk) {
+          const saved = S.confirmedFlags.get(sk) || {};
+          saved[flag] = { revision: minRev, value: logical.value, origin: "mutation" };
+          S.confirmedFlags.set(sk, saved);
+        }
+      } else if (!fromLocal) {
+        logical.value = merged[flag];
+        logical.origin = "observed";
+        logical.folderRevisions[folder] = revision;
+        logical.minFolderRevisions[folder] = revision;
+      }
+    } else if (merged[flag] !== logical.value) {
+      merged[flag] = logical.value;
+      const calibrated = Number.isSafeInteger(revision) ? revision + 1 : null;
+      if (calibrated !== null) logical.minFolderRevisions[folder] = calibrated;
+      if (sk) {
+        const saved = S.confirmedFlags.get(sk) || {};
+        saved[flag] = { revision: calibrated, value: logical.value, origin: "mutation" };
+        S.confirmedFlags.set(sk, saved);
+      }
+    } else if (Number.isSafeInteger(revision)) {
+      logical.minFolderRevisions[folder] = revision;
+    }
+  }
+  return merged;
+}
 function purgeAccountEntities(accountId, predicate = null) {
   for (const [sk, m] of S.messages) {
     if (m.accountId !== accountId || (predicate && !predicate(m))) continue;
-    S.messages.delete(sk);
-    const lk = logicalKey(m);
-    const set = lk && S.byLogicalId.get(lk);
-    if (set) {
-      set.delete(sk);
-      if (!set.size) S.byLogicalId.delete(lk);
+    deleteCanonicalEntity(m, sk);
+  }
+  const prefix = `["${accountId}",`;
+  for (const map of [S.confirmedFlags, S.seenIntents, S.flagOperations]) {
+    for (const k of [...map.keys()]) {
+      if (!k.startsWith(prefix)) continue;
+      if (!predicate) { map.delete(k); continue; }
+      try {
+        const parsed = JSON.parse(k);
+        if (Array.isArray(parsed) && predicate({
+          accountId: parsed[0],
+          receiveEpoch: parsed[1],
+          folder: parsed[2],
+          uidValidity: parsed[3],
+          uid: parsed[4],
+        })) map.delete(k);
+      } catch { /* ignore malformed custom key */ }
     }
   }
   if (!predicate) {
-    const prefix = `["${accountId}",`;
-    for (const map of [S.confirmedFlags, S.seenIntents, S.flagOperations]) {
-      for (const k of [...map.keys()]) if (k.startsWith(prefix)) map.delete(k);
-    }
-    for (const k of [...S.byLogicalId.keys()]) {
-      if (k.startsWith(accountId + "|")) S.byLogicalId.delete(k);
+    for (const k of [...S.byLogicalId.keys()]) if (k.startsWith(accountId + "|")) S.byLogicalId.delete(k);
+    for (const k of [...S.logicalFlags.keys()]) if (k.startsWith(accountId + "|")) S.logicalFlags.delete(k);
+  } else {
+    for (const k of [...S.logicalFlags.keys()]) {
+      if (k.startsWith(accountId + "|") && !S.byLogicalId.has(k)) S.logicalFlags.delete(k);
     }
   }
 }
@@ -574,25 +723,10 @@ function internMessage(raw, revision = undefined, options = {}) {
   const sk = entitySourceKey(raw);
   if (!sk) return raw;
   const existing = S.messages.get(sk);
-  const hadConfirmed = S.confirmedFlags.get(sk);
   const merged = mergeConfirmedFlags(raw, raw, revision, acknowledgement, { serverPush });
   const lk = logicalKey(merged) || (existing && logicalKey(existing));
-  if (lk && (!Number.isSafeInteger(revision) || fromLocal)) {
-    const siblingKeys = S.byLogicalId.get(lk);
-    if (siblingKeys) {
-      for (const flag of ["seen", "flagged"]) {
-        if (hadConfirmed?.[flag]?.origin === "mutation") continue;
-        for (const sibKey of siblingKeys) {
-          if (sibKey === sk) continue;
-          const sibConfirmed = S.confirmedFlags.get(sibKey)?.[flag];
-          if (sibConfirmed?.origin === "mutation") {
-            merged[flag] = sibConfirmed.value;
-            break;
-          }
-        }
-      }
-    }
-  }
+  if (lk && !merged.gmMsgid && existing?.gmMsgid) merged.gmMsgid = existing.gmMsgid;
+  reconcileLogicalFlags(raw, merged, revision, { fromLocal, serverPush, acknowledgement });
   if (typeof merged.flagged === "boolean") syncGmailStarredLabel(merged, merged.flagged);
   if (existing) {
     const keepOnline = fromLocal && existing.localOnly === false;
@@ -663,7 +797,7 @@ function findMsg(sel) {
   return null;
 }
 
-function applyEntityPatch(target, patch, { source = null, flagsRevision = undefined, folderRevisions = null, acknowledgement = false, updateUnreadCount = false } = {}) {
+function applyEntityPatch(target, patch, { source = null, flagsRevision = undefined, folderRevisions = null, acknowledgement = false, updateUnreadCount = false, prevInboxUnread = undefined } = {}) {
   if (!target || !patch) return [];
   const { accountId, folder, uid } = target;
   const epoch = target.receiveEpoch ?? source?.receiveEpoch ?? account(accountId)?.receiveEpoch ?? 1;
@@ -680,11 +814,11 @@ function applyEntityPatch(target, patch, { source = null, flagsRevision = undefi
   const primaryList = [...primarySet];
   const gmId = [patch.gmMsgid, target.gmMsgid, ...primaryList.map((m) => m.gmMsgid)]
     .find((v) => typeof v === "string" && v.length > 0) || null;
+  const lk = gmId ? `${accountId}|${epoch}|gm:${gmId}` : null;
 
   const hasCrossFolderField = "seen" in patch || "flagged" in patch || "gmLabels" in patch;
   const siblingSet = new Set();
   if (gmId && hasCrossFolderField) {
-    const lk = `${accountId}|${epoch}|gm:${gmId}`;
     for (const sk of S.byLogicalId.get(lk) || []) {
       const m = S.messages.get(sk);
       if (m && !primarySet.has(m)) siblingSet.add(m);
@@ -700,7 +834,42 @@ function applyEntityPatch(target, patch, { source = null, flagsRevision = undefi
 
   const allMatched = [...primaryList, ...siblingSet];
   const inboxEntities = allMatched.filter(isInboxMember);
-  const wasInboxUnread = inboxEntities.some((m) => !m.seen);
+  const realInboxBefore = inboxEntities.find((m) => m.folder === "INBOX");
+  const computedWasInboxUnread = inboxEntities.length
+    ? (realInboxBefore ? !realInboxBefore.seen : !inboxEntities[0].seen)
+    : null;
+  const wasInboxUnread = typeof prevInboxUnread === "boolean" || prevInboxUnread === null
+    ? prevInboxUnread
+    : computedWasInboxUnread;
+
+  if (acknowledgement) {
+    const flagKeys = ["seen", "flagged"].filter((f) => typeof patch[f] === "boolean");
+    if (flagKeys.length) {
+      const primarySource = source || primaryList[0] || target;
+      const primaryRev = Number.isSafeInteger(flagsRevision)
+        ? flagsRevision
+        : (Number.isSafeInteger(folderRevisions?.[folder]) ? folderRevisions[folder] : undefined);
+      if (lk) {
+        for (const f of flagKeys) {
+          recordLogicalFlagMutation(lk, f, patch[f], {
+            primaryFolder: folder,
+            primaryRev,
+            folderRevisions,
+            siblings: [...siblingSet],
+          });
+        }
+      }
+      if (entitySourceKey(primarySource)) {
+        const flagPatch = Object.fromEntries(flagKeys.map((f) => [f, patch[f]]));
+        mergeConfirmedFlags(primarySource, flagPatch, primaryRev, true);
+      }
+      for (const sib of siblingSet) {
+        const sibRev = Number.isSafeInteger(folderRevisions?.[sib.folder]) ? folderRevisions[sib.folder] : undefined;
+        const flagPatch = Object.fromEntries(flagKeys.map((f) => [f, patch[f]]));
+        mergeConfirmedFlags(sib, flagPatch, sibRev, true);
+      }
+    }
+  }
 
   for (const m of primaryList) {
     Object.assign(m, patch);
@@ -721,37 +890,24 @@ function applyEntityPatch(target, patch, { source = null, flagsRevision = undefi
     }
   }
 
-  if (acknowledgement) {
-    const flagKeys = ["seen", "flagged"].filter((f) => typeof patch[f] === "boolean");
-    if (flagKeys.length) {
-      const primarySource = source || primaryList[0] || target;
-      const primaryRev = Number.isSafeInteger(flagsRevision)
-        ? flagsRevision
-        : (Number.isSafeInteger(folderRevisions?.[folder]) ? folderRevisions[folder] : undefined);
-      if (entitySourceKey(primarySource)) {
-        const flagPatch = Object.fromEntries(flagKeys.map((f) => [f, patch[f]]));
-        mergeConfirmedFlags(primarySource, flagPatch, primaryRev, true);
-      }
-      for (const sib of siblingSet) {
-        const sibRev = Number.isSafeInteger(folderRevisions?.[sib.folder]) ? folderRevisions[sib.folder] : undefined;
-        const flagPatch = Object.fromEntries(flagKeys.map((f) => [f, patch[f]]));
-        mergeConfirmedFlags(sib, flagPatch, sibRev, true);
-      }
-    }
-  }
-
   if (updateUnreadCount && typeof patch.seen === "boolean") {
     const live = S.live[accountId];
     const inboxRev = folder === "INBOX" && Number.isSafeInteger(flagsRevision)
       ? flagsRevision
       : (Number.isSafeInteger(folderRevisions?.INBOX) ? folderRevisions.INBOX : undefined);
+    const alreadyCountedByUnreadEvent = Number.isSafeInteger(inboxRev)
+      && Number.isSafeInteger(live?.unreadCountRevision)
+      && live.unreadCountRevision >= inboxRev;
     if (live && Number.isSafeInteger(inboxRev)) {
       live.unreadRevision = Math.max(live.unreadRevision || 0, inboxRev);
     }
-    if (inboxEntities.length && live && typeof live.unread === "number") {
-      const nowInboxUnread = inboxEntities.some((m) => !m.seen);
+    if (typeof wasInboxUnread === "boolean" && live && typeof live.unread === "number" && !alreadyCountedByUnreadEvent) {
+      const nowInboxUnread = !patch.seen;
       if (wasInboxUnread !== nowInboxUnread) {
         live.unread = Math.max(0, live.unread + (nowInboxUnread ? 1 : -1));
+      }
+      if (Number.isSafeInteger(inboxRev)) {
+        live.unreadCountRevision = Math.max(live.unreadCountRevision || 0, inboxRev);
       }
     }
   }
@@ -762,7 +918,7 @@ function applyEntityPatch(target, patch, { source = null, flagsRevision = undefi
   return allMatched;
 }
 
-function dropEntity(target, { action = null, viewFolder = null } = {}) {
+function dropEntity(target, { action = null, targetFolder = null, viewFolder = null, prevInboxUnread = undefined, inboxRevision = undefined } = {}) {
   if (!target) return [];
   const { accountId, folder, uid } = target;
   const epoch = target.receiveEpoch ?? account(accountId)?.receiveEpoch ?? 1;
@@ -774,13 +930,34 @@ function dropEntity(target, { action = null, viewFolder = null } = {}) {
   const gmId = [target.gmMsgid, ...primaryMatches.map((m) => m.gmMsgid), ...fromStore.map((m) => m.gmMsgid)]
     .find((v) => typeof v === "string" && v.length > 0) || null;
 
-  const dropAllSiblings = !!gmId && (action === "trash" || action === "junk");
+  const allMailPath = folderByRole(accountId, "all")?.path || "[Gmail]/All Mail";
+  const isAllMailSource = folder === allMailPath || folderInfo(accountId, folder)?.role === "all";
+  const targetRole = targetFolder ? folderInfo(accountId, targetFolder)?.role : null;
+  const dropAllSiblings = !!gmId && (action === "trash" || action === "junk" || targetRole === "trash" || targetRole === "junk");
+
   const toDrop = new Map();
   const addDrop = (acct, fld, u, ep = epoch, uv = undefined) => {
     const id = `${acct}|${fld}|${u}`;
     if (!toDrop.has(id)) toDrop.set(id, { accountId: acct, folder: fld, uid: u, receiveEpoch: ep, uidValidity: uv });
   };
   addDrop(accountId, folder, uid, epoch, target.uidValidity);
+
+  const adjustUnreadForRemoval = (wasUnread) => {
+    const live = S.live[accountId];
+    if (!wasUnread || !live || typeof live.unread !== "number") return;
+    const alreadyCounted = Number.isSafeInteger(inboxRevision)
+      && Number.isSafeInteger(live.unreadCountRevision)
+      && live.unreadCountRevision >= inboxRevision;
+    if (Number.isSafeInteger(inboxRevision)) {
+      live.unreadRevision = Math.max(live.unreadRevision || 0, inboxRevision);
+    }
+    if (!alreadyCounted) {
+      live.unread = Math.max(0, live.unread - 1);
+      if (Number.isSafeInteger(inboxRevision)) {
+        live.unreadCountRevision = Math.max(live.unreadCountRevision || 0, inboxRevision);
+      }
+    }
+  };
 
   if (gmId) {
     const lk = `${accountId}|${epoch}|gm:${gmId}`;
@@ -796,35 +973,63 @@ function dropEntity(target, { action = null, viewFolder = null } = {}) {
         }
       }
     }
+    const computedInboxUnread = (() => {
+      const inboxRows = siblings.filter(isInboxMember);
+      if (!inboxRows.length) return false;
+      const realInbox = inboxRows.find((m) => m.folder === "INBOX");
+      return realInbox ? !realInbox.seen : !inboxRows[0].seen;
+    })();
+    const wasInboxUnread = typeof prevInboxUnread === "boolean" ? prevInboxUnread : computedInboxUnread;
+
     if (dropAllSiblings) {
-      const wasInboxUnread = siblings.some((m) => isInboxMember(m) && !m.seen);
       for (const sib of siblings) {
         addDrop(sib.accountId, sib.folder, sib.uid, sib.receiveEpoch ?? epoch, sib.uidValidity);
       }
-      if (wasInboxUnread && S.live[accountId] && typeof S.live[accountId].unread === "number") {
-        S.live[accountId].unread = Math.max(0, S.live[accountId].unread - 1);
-      }
-    } else if (action === "archive" && (folder === "INBOX" || viewFolder === "INBOX")) {
-      const wasInboxUnread = siblings.some((m) => isInboxMember(m) && !m.seen);
+      adjustUnreadForRemoval(wasInboxUnread);
+    } else if (action === "archive") {
+      // Gmail archive ALWAYS removes \Inbox and retains the [Gmail]/All Mail entity!
       for (const sib of siblings) {
         removeGmailLabel(sib, "\\Inbox");
         if (sib.folder === "INBOX") {
           addDrop(sib.accountId, "INBOX", sib.uid, sib.receiveEpoch ?? epoch, sib.uidValidity);
         }
       }
-      if (folder !== "INBOX" && viewFolder === "INBOX") {
+      if (isAllMailSource) {
         toDrop.delete(`${accountId}|${folder}|${uid}`);
-        for (const listKey of [key(accountId, "INBOX"), key(accountId, "__unread")]) {
-          if (S.lists.has(listKey)) {
-            S.lists.set(listKey, (S.lists.get(listKey) || []).filter((m) => m.gmMsgid !== gmId));
-          }
+      }
+      for (const listKey of [key(accountId, "INBOX"), key(accountId, "__unread")]) {
+        if (S.lists.has(listKey)) {
+          S.lists.set(listKey, (S.lists.get(listKey) || []).filter((m) => m.gmMsgid !== gmId));
         }
       }
-      if (wasInboxUnread && S.live[accountId] && typeof S.live[accountId].unread === "number") {
-        S.live[accountId].unread = Math.max(0, S.live[accountId].unread - 1);
+      adjustUnreadForRemoval(wasInboxUnread);
+    } else if (action === "move" || action === "inbox") {
+      const effectiveTarget = action === "inbox" ? "INBOX" : targetFolder;
+      const dstLabel = gmailLabelForFolder(accountId, effectiveTarget);
+      const srcFolderForLabel = isAllMailSource ? viewFolder : folder;
+      const srcLabel = srcFolderForLabel && srcFolderForLabel !== allMailPath
+        ? gmailLabelForFolder(accountId, srcFolderForLabel)
+        : null;
+      for (const sib of siblings) {
+        if (srcLabel) removeGmailLabel(sib, srcLabel);
+        if (dstLabel) addGmailLabel(sib, dstLabel);
+        if (srcLabel === "\\Inbox" && sib.folder === "INBOX") {
+          addDrop(sib.accountId, "INBOX", sib.uid, sib.receiveEpoch ?? epoch, sib.uidValidity);
+        }
       }
-    } else if ((action === "move" || action === "archive") && viewFolder && viewFolder !== "INBOX") {
-      for (const sib of siblings) removeGmailLabel(sib, viewFolder);
+      if (isAllMailSource) {
+        // Projected row in viewFolder (e.g. "Work" -> "Projects"): keep All Mail entity, remove only from viewFolder!
+        toDrop.delete(`${accountId}|${folder}|${uid}`);
+        if (viewFolder && viewFolder !== folder && S.lists.has(key(accountId, viewFolder))) {
+          S.lists.set(key(accountId, viewFolder), (S.lists.get(accountId + "|" + viewFolder) || []).filter((m) => m.gmMsgid !== gmId));
+        }
+        if (srcLabel === "\\Inbox" && S.lists.has(key(accountId, "__unread"))) {
+          S.lists.set(key(accountId, "__unread"), (S.lists.get(key(accountId, "__unread")) || []).filter((m) => m.gmMsgid !== gmId));
+        }
+      }
+      if (srcLabel === "\\Inbox" && dstLabel !== "\\Inbox") {
+        adjustUnreadForRemoval(wasInboxUnread);
+      }
     }
   }
 
@@ -836,13 +1041,7 @@ function dropEntity(target, { action = null, viewFolder = null } = {}) {
   }
   for (const [sk, m] of S.messages) {
     if (!isDropped(m)) continue;
-    S.messages.delete(sk);
-    const lk = logicalKey(m);
-    const set = lk && S.byLogicalId.get(lk);
-    if (set) {
-      set.delete(sk);
-      if (!set.size) S.byLogicalId.delete(lk);
-    }
+    deleteCanonicalEntity(m, sk);
   }
   if (S.thread) {
     S.thread.items = S.thread.items.filter((m) => !isDropped(m));
@@ -1040,7 +1239,9 @@ async function loadList(accountId, folder, { more = false, force = false, forceR
       S.morePages.delete(k);
     }
     for (const [real, msgs] of byFolder) {
-      if (isFolderVisibleInView(accountId, real)) loadPreviews(accountId, real, msgs);
+      if ((S.acct === "all" || S.acct === accountId) && (S.folder === folder || isFolderVisibleInView(accountId, real))) {
+        loadPreviews(accountId, real, msgs);
+      }
     }
   } catch (e) {
     if (S.listSeq.get(k) !== seq || (account(accountId)?.receiveEpoch ?? 1) !== epoch) return;
@@ -1659,7 +1860,7 @@ function mergeConfirmedFlags(source, incoming, revision, acknowledgement = false
       }
     } else if (acknowledgement) {
       saved[flag] = {
-        revision: Number.isSafeInteger(confirmed?.revision) ? confirmed.revision : null,
+        revision: Number.isSafeInteger(confirmed?.revision) ? confirmed.revision + 1 : null,
         value: incoming[flag],
         origin: "mutation",
       };
@@ -1936,13 +2137,23 @@ function onMailEvent(ev) {
       const byUid = new Map((ev.items || []).map((f) => [f.uid, f]));
       const folderKey = key(a, targetFolder);
       const siblingUpdates = [];
+      const resolveFlagEventItem = (m, raw) => {
+        if (!raw) return null;
+        const base = mergeConfirmedFlags(m, raw, ev.flagsRevision, false, { serverPush: true });
+        if (typeof raw.gmMsgid === "string" && raw.gmMsgid && !base.gmMsgid) base.gmMsgid = raw.gmMsgid;
+        else if (!base.gmMsgid && m?.gmMsgid) base.gmMsgid = m.gmMsgid;
+        base.accountId = m.accountId;
+        base.receiveEpoch = m.receiveEpoch ?? ev.receiveEpoch ?? configured?.receiveEpoch ?? 1;
+        base.folder = m.folder || targetFolder;
+        return reconcileLogicalFlags(m, base, ev.flagsRevision, { serverPush: true });
+      };
       if (S.lists.has(folderKey)) {
         const list = S.lists.get(folderKey) || [];
         const kept = [];
         for (const m of list) {
           if (!flagsEventMatches(ev, m)) { kept.push(m); continue; }
           const raw = byUid.get(m.uid);
-          const f = raw && mergeConfirmedFlags(m, raw, ev.flagsRevision, false, { serverPush: true });
+          const f = resolveFlagEventItem(m, raw);
           if (f) {
             m.seen = f.seen;
             m.flagged = f.flagged;
@@ -1955,16 +2166,15 @@ function onMailEvent(ev) {
           } else if (partial || m.uid < ev.minUid || isSel(m) || olderFlagsSnapshot(m, ev.flagsRevision, { serverPush: true })) {
             kept.push(m);
           } else {
-            const sk = entitySourceKey(m);
-            if (sk) S.messages.delete(sk);
+            deleteCanonicalEntity(m);
           }
         }
         S.lists.set(folderKey, kept);
       } else if (partial) {
         for (const raw of ev.items || []) {
           if (typeof raw.gmMsgid === "string" && raw.gmMsgid) {
-            const temp = { accountId: a, receiveEpoch: ev.receiveEpoch ?? configured?.receiveEpoch ?? 1, folder: targetFolder, uidValidity: ev.uidValidity ?? 0, uid: raw.uid };
-            const f = mergeConfirmedFlags(temp, raw, ev.flagsRevision, false, { serverPush: true });
+            const temp = { accountId: a, receiveEpoch: ev.receiveEpoch ?? configured?.receiveEpoch ?? 1, folder: targetFolder, uidValidity: ev.uidValidity ?? 0, uid: raw.uid, gmMsgid: raw.gmMsgid };
+            const f = resolveFlagEventItem(temp, raw);
             siblingUpdates.push({ ...temp, seen: f.seen, flagged: f.flagged, gmMsgid: raw.gmMsgid, gmLabels: raw.gmLabels });
           }
         }
@@ -1976,7 +2186,7 @@ function onMailEvent(ev) {
         res.items = res.items.filter((m) => {
           if (m.accountId !== a || m.folder !== targetFolder || !flagsEventMatches(ev, m)) return true;
           const raw = byUid.get(m.uid);
-          const f = raw && mergeConfirmedFlags(m, raw, ev.flagsRevision, false, { serverPush: true });
+          const f = resolveFlagEventItem(m, raw);
           if (f) {
             Object.assign(m, { seen: f.seen, flagged: f.flagged });
             if (typeof raw.gmMsgid === "string" && raw.gmMsgid) m.gmMsgid = raw.gmMsgid;
@@ -1991,6 +2201,7 @@ function onMailEvent(ev) {
       for (const u of siblingUpdates) {
         if (typeof u.gmMsgid !== "string" || !u.gmMsgid) continue;
         const lk = `${a}|${u.receiveEpoch ?? configured?.receiveEpoch ?? 1}|gm:${u.gmMsgid}`;
+        const logicalMap = S.logicalFlags.get(lk);
         const sibSet = new Set();
         for (const sk of S.byLogicalId.get(lk) || []) {
           const sib = S.messages.get(sk);
@@ -2004,12 +2215,25 @@ function onMailEvent(ev) {
           }
         }
         for (const sib of sibSet) {
-          if (typeof u.seen === "boolean") sib.seen = u.seen;
+          const sibSk = entitySourceKey(sib);
+          const sibSaved = sibSk ? S.confirmedFlags.get(sibSk) : null;
+          if (typeof u.seen === "boolean") {
+            sib.seen = u.seen;
+            if (sibSaved?.seen && logicalMap?.seen?.origin === "observed") {
+              sibSaved.seen = { ...sibSaved.seen, value: u.seen, origin: "observed" };
+            }
+          }
           if (typeof u.flagged === "boolean") {
             sib.flagged = u.flagged;
             syncGmailStarredLabel(sib, u.flagged);
+            if (sibSaved?.flagged && logicalMap?.flagged?.origin === "observed") {
+              sibSaved.flagged = { ...sibSaved.flagged, value: u.flagged, origin: "observed" };
+            }
           }
-          if (Array.isArray(u.gmLabels)) sib.gmLabels = [...u.gmLabels];
+          if (Array.isArray(u.gmLabels)) {
+            sib.gmLabels = [...u.gmLabels];
+            syncGmailStarredLabel(sib, sib.flagged);
+          }
         }
       }
       // 聚合视图同步；不再符合视图条件或在别处删除的移出（正在阅读的除外）
@@ -2020,7 +2244,7 @@ function onMailEvent(ev) {
         S.lists.set(k, virtual.filter((m) => {
           if (m.folder === targetFolder && flagsEventMatches(ev, m)) {
             const raw = byUid.get(m.uid);
-            const f = raw && mergeConfirmedFlags(m, raw, ev.flagsRevision, false, { serverPush: true });
+            const f = resolveFlagEventItem(m, raw);
             if (f) {
               Object.assign(m, { seen: f.seen, flagged: f.flagged });
               if (typeof raw.gmMsgid === "string" && raw.gmMsgid) m.gmMsgid = raw.gmMsgid;
@@ -2043,6 +2267,7 @@ function onMailEvent(ev) {
       if (Number.isSafeInteger(unreadRev)) {
         if (Number.isSafeInteger(live.unreadRevision) && unreadRev < live.unreadRevision) break;
         live.unreadRevision = unreadRev;
+        live.unreadCountRevision = Math.max(live.unreadCountRevision || 0, unreadRev);
       }
       live.unread = ev.count;
       updateBadge();
@@ -3931,6 +4156,8 @@ async function fetchMessage(sel, seq, { downloadFull = false, prewarmedView = nu
   try {
     const localFolder = ["__local_drafts", "__outbox"].includes(sel.folder);
     const pop3 = account(sel.accountId)?.receiveProtocol === "pop3";
+    const preReadEntity = findMsg(sel);
+    const prevInboxUnread = preReadEntity ? isEntityInboxUnread(preReadEntity) : (sel.folder === "INBOX" ? !sel.seen : null);
     let v, readMarked = false, readFlagsRevision = undefined, readGmMsgid = undefined;
     if (localFolder || pop3) {
       v = await invoke("get_message", { accountId: sel.accountId, folder: sel.folder, uid: sel.uid });
@@ -3988,6 +4215,7 @@ async function fetchMessage(sel, seq, { downloadFull = false, prewarmedView = nu
           flagsRevision: readFlagsRevision,
           acknowledgement: true,
           updateUnreadCount: true,
+          prevInboxUnread,
         },
       );
       updateBadge();
@@ -4325,7 +4553,7 @@ function operationDestination(source, target, action, result) {
   // success. Only a subsequent server list may add a destination row.
   return target || (action === "inbox" ? "INBOX" : (folderByRole(source.accountId,action) || (action === "archive" && folderByRole(source.accountId,"all")))?.path);
 }
-function refreshOperationSources(items, target, { action = null, results = [], forceRefresh = false } = {}) {
+function refreshOperationSources(items, target, { action = null, results = [], forceRefresh = false, viewFolder = null } = {}) {
   const folders = new Map();
   const outcomes = new Map(results.filter(item=>item.source).map(item=>[MS().key(item.source),item]));
   const add = (id,folder,verify) => {
@@ -4344,6 +4572,10 @@ function refreshOperationSources(items, target, { action = null, results = [], f
     const destination = operationDestination(m,target,action,result);
     const verifyDestination=forceRefresh || uncertain || (result.status === "succeeded" && !["seen","flagged"].includes(action));
     if (destination && destination !== m.folder) add(m.accountId,destination,verifyDestination);
+    if (viewFolder && viewFolder !== m.folder && viewFolder !== destination
+        && (!!m.gmMsgid || folderInfo(m.accountId, m.folder)?.role === "all")) {
+      add(m.accountId, viewFolder, verifySource);
+    }
     if (Array.isArray(result?.affectedFolders)) {
       for (const af of result.affectedFolders) {
         if (!af || af === m.folder || af === destination) continue;
@@ -4448,6 +4680,8 @@ async function runMailOperation(action, messages, {value=null,target=null,quiet=
   }
   const refs = items.map(m=>MS().source(m));
   const activeViewFolder = typeof S.folder === "string" && S.folder && !S.folder.startsWith("__") && !S.activeSavedView ? S.folder : undefined;
+  const prevInboxUnreadByKey = new Map();
+  for (const m of items) prevInboxUnreadByKey.set(MS().key(m), isEntityInboxUnread(m));
   const request = {operationId:globalThis.crypto?.randomUUID?.() || `mail-${Date.now()}-${++operationSequence}`,action,value,target,permanentConfirmed:confirmed,items:refs,...(activeViewFolder ? {viewFolder:activeViewFolder} : {})};
   for (const m of items) {
     S.moving.add(messageKey(m));
@@ -4465,6 +4699,7 @@ async function runMailOperation(action, messages, {value=null,target=null,quiet=
     if (!Array.isArray(reply?.items)) throw new Error("未收到操作完成记录，请刷新核对，勿重复操作");
     const result = { ...MO().completeResult(reply,refs), action, value };
     const successful = [];
+    const countedLogicalKeys = new Set();
     for (const item of result.items) {
       if (item.status !== "succeeded") continue;
       const source = refs.find(m=>MS().key(m)===MS().key(item.source));
@@ -4478,6 +4713,10 @@ async function runMailOperation(action, messages, {value=null,target=null,quiet=
       if (flagOperation && appliedValue !== value) item.superseded = true;
       if (!current) continue;
       successful.push(source);
+      const lk = logicalKey(current);
+      const shouldCountUnread = !lk || !countedLogicalKeys.has(lk);
+      if (lk) countedLogicalKeys.add(lk);
+      const capturedPrevInboxUnread = prevInboxUnreadByKey.get(MS().key(source));
       if (action === "seen" || action === "flagged") {
         applyEntityPatch(
           { ...current, ...source },
@@ -4487,37 +4726,49 @@ async function runMailOperation(action, messages, {value=null,target=null,quiet=
             flagsRevision: primaryRev,
             folderRevisions: item.folderRevisions || null,
             acknowledgement: !item.superseded,
-            updateUnreadCount: action === "seen",
+            updateUnreadCount: action === "seen" && shouldCountUnread,
+            prevInboxUnread: capturedPrevInboxUnread,
           },
         );
       } else {
         const gmId = current.gmMsgid;
-        const dropped = dropEntity({ ...current, ...source }, { action, viewFolder: activeViewFolder });
-        if (!dropped.length) {
-          S.removed.add(messageKey(source));
-          dropMsg(source.accountId,source.folder,source.uid);
-        }
+        const targetRole = target ? folderInfo(source.accountId, target)?.role : null;
+        const isDestructiveMove = action === "trash" || action === "junk" || targetRole === "trash" || targetRole === "junk";
+        const inboxRev = source.folder === "INBOX" && Number.isSafeInteger(primaryRev)
+          ? primaryRev
+          : (Number.isSafeInteger(item.folderRevisions?.INBOX) ? item.folderRevisions.INBOX : undefined);
+        dropEntity(
+          { ...current, ...source },
+          {
+            action,
+            targetFolder: target,
+            viewFolder: activeViewFolder,
+            prevInboxUnread: shouldCountUnread ? capturedPrevInboxUnread : false,
+            inboxRevision: inboxRev,
+          },
+        );
         const destination = operationDestination(source,target,action,item);
         const allMailPath = folderByRole(source.accountId, "all")?.path;
         for (const folder of [destination,...window.MailBeaconViews.VIEWS.map(v=>v.key)].filter(Boolean)) {
           if (folder===source.folder || (folder===S.folder && window.MailBeaconViews.isVirtual(folder))) continue;
-          if (gmId && action === "archive" && (folder === allMailPath || folder === "[Gmail]/All Mail" || folder === "__starred")) continue;
+          if (gmId && !isDestructiveMove && (folder === allMailPath || folder === "[Gmail]/All Mail" || folder === "__starred")) continue;
           const k=key(source.accountId,folder); S.lists.delete(k); S.loading.delete(k); S.exhausted.delete(k); S.listSeq.set(k,(S.listSeq.get(k)||0)+1);
         }
       }
       S.batch.delete(MS().key(source));
     }
-    if (!["seen","flagged"].includes(action) && selected && isSel(selected) && successful.some(m=>messageKey(m)===messageKey(selected))) {
+    if (!["seen","flagged"].includes(action) && selected && isSel(selected) && successful.some(m=>messageKey(m)===messageKey(selected))
+        && !currentListRaw().some(m=>messageKey(m)===messageKey(selected))) {
       const removed = new Set(successful.map(messageKey));
       const next = [...before.slice(selectedIndex+1),...before.slice(0,selectedIndex).reverse()].find(m=>!removed.has(messageKey(m)));
       if (next && !batchOperation && !S.batchMode) openMessage(selectionOf(next)); else { ++openSeq; S.sel=null; S.msg=null; }
     }
-    refreshOperationSources(refs,target,{action,results:result.items});
+    refreshOperationSources(items,target,{action,results:result.items,viewFolder:activeViewFolder});
     if (!quiet || !MO().summary(result).ok) { S.lastRequest=request; showOperationOutcome(result); }
     return MO().summary(result).ok;
   } catch(e) {
     fail(`操作结果未确认：${String(e)}。请刷新核对，勿重复操作`);
-    refreshOperationSources(refs,target,{action});
+    refreshOperationSources(items,target,{action,viewFolder:activeViewFolder});
     return false;
   } finally {
     for (const m of items) {
@@ -5213,7 +5464,13 @@ function showMoveMenu(anchor, source, point = null) {
   if (!source || !findMsg(source)) return;
   const sel = { ...MS().source({ ...findMsg(source), ...source }), localOnly: localReadOnly(source) };
   const moving = S.moving.has(messageKey(sel));
-  const folders = (S.folders[sel.accountId] || []).filter((f) => f.path !== sel.folder && f.role !== "starred");
+  const activeRealFolder = typeof S.folder === "string" && S.folder && !S.folder.startsWith("__") && !S.activeSavedView ? S.folder : null;
+  const isProjected = activeRealFolder && activeRealFolder !== sel.folder && folderInfo(sel.accountId, sel.folder)?.role === "all";
+  const folders = (S.folders[sel.accountId] || []).filter((f) =>
+    f.path !== sel.folder
+    && f.role !== "starred"
+    && (!isProjected || (f.path !== activeRealFolder && f.role !== "all"))
+  );
   showMenu(anchor, [
     ...folders.map((f) => ({ label: f.name, icon: ROLE_ICON[f.role] || "folder", disabled: moving, run: () => moveCurrent("other", f.path, sel) })),
     ...(folders.length ? ["-"] : []),

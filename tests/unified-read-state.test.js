@@ -134,6 +134,8 @@ function createHarness(invokeHandler = async () => ({ items: [], complete: true 
       applyEntityPatch,
       dropEntity,
       mergeConfirmedFlags,
+      invalidateInboxGeneration,
+      moveCurrent,
       adoptRepairedAccount,
       purgeAccountEntities,
       setAttachmentCenter(inst) { attachmentCenter = inst; },
@@ -306,6 +308,7 @@ test('Scenario 1: Bug #1 regression — reading emails in Inbox then switching I
           complete: true,
           more: false,
           uidValidity: 700,
+          flagsRevision: rev,
         };
       }
       return null;
@@ -762,4 +765,394 @@ test('Scenario 8: live Event::ListIndex merges today\'s new emails into open All
   h.adoptRepairedAccount({ ...h.S.accounts[0], receiveEpoch: 2 });
   assert.equal(h.S.messages.size, 0, 'S.messages purged on receiveEpoch bump');
   assert.equal(h.S.byLogicalId.size, 0, 'S.byLogicalId purged on receiveEpoch bump');
+  assert.equal(h.S.logicalFlags.size, 0, 'S.logicalFlags purged on receiveEpoch bump');
+});
+
+test('Scenario 9: cross-folder Gmail S.logicalFlags revision fences protect against pre-mutation sibling snapshots and delayed unloaded-folder pushes', async (t) => {
+  const GM_FENCE = '1817492038471928777';
+
+  await t.test('9a: pre-mutation observed sibling revision (19) cannot clobber auto-read when get_message_ref only returns INBOX flagsRevision', async () => {
+    const h = createHarness(async (cmd, args) => {
+      if (cmd === 'get_message_ref') {
+        return {
+          source: args.source,
+          localOnly: !!args.localOnly,
+          readMarked: !args.localOnly,
+          flagsRevision: 5,
+          gmMsgid: GM_FENCE,
+          message: { subject: 'Sibling Fence', text: 'Body', attachments: [], uidValidity: 700 },
+        };
+      }
+      return null;
+    });
+    h.S.accounts = [{ id: 'a1', kind: 'gmail', email: 'jarvis@gmail.com', receiveEpoch: 1, receiveProtocol: 'imap' }];
+    h.S.acct = 'a1';
+    h.S.folders.a1 = GMAIL_FOLDERS;
+    h.S.live.a1 = { state: 'online', detail: '', unread: 3, receiveEpoch: 1 };
+
+    const inboxRow = h.internMessage(makeMail({ folder: 'INBOX', uid: 101, seen: false, gmMsgid: GM_FENCE, gmLabels: ['\\Inbox'] }), 4);
+    const allMailRow = h.internMessage(makeMail({ folder: '[Gmail]/All Mail', uid: 901, seen: false, gmMsgid: GM_FENCE, gmLabels: ['\\Inbox'] }), 19);
+    h.S.lists.set('a1|INBOX', [inboxRow]);
+    h.S.lists.set('a1|[Gmail]/All Mail', [allMailRow]);
+
+    // Auto-read on INBOX (returns flagsRevision: 5 for INBOX, no folderRevisions for All Mail)
+    await h.openMessage({ accountId: 'a1', folder: 'INBOX', uid: 101 });
+    assert.equal(inboxRow.seen, true);
+    assert.equal(allMailRow.seen, true);
+
+    // Delayed pre-mutation All Mail Event::Flags at revision 19 (seen: false) MUST be fenced!
+    h.onMailEvent({
+      type: 'flags',
+      accountId: 'a1',
+      receiveEpoch: 1,
+      folder: '[Gmail]/All Mail',
+      uidValidity: 700,
+      flagsRevision: 19,
+      minUid: 1,
+      partial: true,
+      items: [{ uid: 901, seen: false, flagged: false, gmMsgid: GM_FENCE }],
+    });
+    assert.equal(allMailRow.seen, true, 'pre-mutation All Mail revision 19 must NOT clobber sibling');
+    assert.equal(inboxRow.seen, true, 'pre-mutation All Mail revision 19 must NOT clobber INBOX');
+
+    // Post-mutation All Mail Event::Flags at revision 20 (another client marked unread) applies!
+    h.onMailEvent({
+      type: 'flags',
+      accountId: 'a1',
+      receiveEpoch: 1,
+      folder: '[Gmail]/All Mail',
+      uidValidity: 700,
+      flagsRevision: 20,
+      minUid: 1,
+      partial: true,
+      items: [{ uid: 901, seen: false, flagged: false, gmMsgid: GM_FENCE }],
+    });
+    assert.equal(allMailRow.seen, false, 'post-mutation revision 20 applies');
+    assert.equal(inboxRow.seen, false, 'post-mutation revision 20 propagates to INBOX');
+  });
+
+  await t.test('9b: unloaded All Mail with integer flagsRevision inherits prior INBOX mutation, then accepts newer revision', async () => {
+    let allMailRev = 2;
+    let allMailSeen = false;
+    const h = createHarness(async (cmd, args) => {
+      if (cmd === 'get_message_ref') {
+        return {
+          source: args.source,
+          localOnly: !!args.localOnly,
+          readMarked: !args.localOnly,
+          flagsRevision: 5,
+          gmMsgid: GM_FENCE,
+          message: { subject: 'Unloaded All Mail', text: 'Body', attachments: [], uidValidity: 700 },
+        };
+      }
+      if (cmd === 'list_saved_messages') return { items: [] };
+      if (cmd === 'list_messages' && args.folder === '[Gmail]/All Mail') {
+        return {
+          items: [makeMail({ folder: '[Gmail]/All Mail', uid: 901, seen: allMailSeen, gmMsgid: GM_FENCE, gmLabels: ['\\Inbox'] })],
+          complete: true,
+          more: false,
+          uidValidity: 700,
+          flagsRevision: allMailRev,
+        };
+      }
+      return { items: [], complete: true };
+    });
+    h.S.accounts = [{ id: 'a1', kind: 'gmail', email: 'jarvis@gmail.com', receiveEpoch: 1, receiveProtocol: 'imap' }];
+    h.S.acct = 'a1';
+    h.S.folders.a1 = GMAIL_FOLDERS;
+    h.S.live.a1 = { state: 'online', detail: '', unread: 1, receiveEpoch: 1 };
+
+    const inboxRow = h.internMessage(makeMail({ folder: 'INBOX', uid: 101, seen: false, gmMsgid: GM_FENCE, gmLabels: ['\\Inbox'] }), 4);
+    h.S.lists.set('a1|INBOX', [inboxRow]);
+    await h.openMessage({ accountId: 'a1', folder: 'INBOX', uid: 101 });
+
+    // First load of [Gmail]/All Mail returns pre-flush seen: false at flagsRevision: 2
+    await h.loadList('a1', '[Gmail]/All Mail', { force: true });
+    assert.equal(h.S.lists.get('a1|[Gmail]/All Mail')[0].seen, true, 'All Mail inherits INBOX read mutation despite integer flagsRevision: 2');
+
+    // Subsequent server change on [Gmail]/All Mail at flagsRevision: 3 (seen: false) applies
+    allMailRev = 3;
+    allMailSeen = false;
+    await h.loadList('a1', '[Gmail]/All Mail', { force: true });
+    assert.equal(h.S.lists.get('a1|[Gmail]/All Mail')[0].seen, false, 'calibrated flagsRevision: 3 (>= 3) applies');
+  });
+
+  await t.test('9c: delayed partial Event::Flags from unloaded All Mail cannot undo explicit unread mutation on INBOX', async () => {
+    const h = createHarness(async (cmd, args) => {
+      if (cmd === 'execute_mail_operation') {
+        return {
+          operationId: args.request.operationId,
+          items: args.request.items.map((source) => ({ source, status: 'succeeded', flagsRevision: 10 })),
+        };
+      }
+      if (cmd === 'list_saved_messages') return { items: [] };
+      if (cmd === 'list_messages') return { items: [], complete: true };
+      return null;
+    });
+    h.S.accounts = [{ id: 'a1', kind: 'gmail', email: 'jarvis@gmail.com', receiveEpoch: 1, receiveProtocol: 'imap' }];
+    h.S.acct = 'a1';
+    h.S.folders.a1 = GMAIL_FOLDERS;
+    h.S.live.a1 = { state: 'online', detail: '', unread: 0, receiveEpoch: 1 };
+
+    const inboxRow = h.internMessage(makeMail({ folder: 'INBOX', uid: 101, seen: true, gmMsgid: GM_FENCE, gmLabels: ['\\Inbox'] }), 9);
+    h.S.lists.set('a1|INBOX', [inboxRow]);
+
+    // Explicitly mark unread on INBOX (All Mail is NOT loaded in S.lists)
+    await h.setFlag(inboxRow, 'seen', false);
+    assert.equal(inboxRow.seen, false);
+    assert.equal(h.S.live.a1.unread, 1);
+
+    // Delayed partial Event::Flags from [Gmail]/All Mail with stale seen: true at uncalibrated rev 20
+    h.onMailEvent({
+      type: 'flags',
+      accountId: 'a1',
+      receiveEpoch: 1,
+      folder: '[Gmail]/All Mail',
+      uidValidity: 700,
+      flagsRevision: 20,
+      minUid: 1,
+      partial: true,
+      items: [{ uid: 901, seen: true, flagged: false, gmMsgid: GM_FENCE }],
+    });
+    assert.equal(inboxRow.seen, false, 'uncalibrated delayed All Mail push must NOT overwrite explicit INBOX unread');
+
+    // Newer push on [Gmail]/All Mail at rev 21 (>= calibrated 21) applies cleanly
+    h.onMailEvent({
+      type: 'flags',
+      accountId: 'a1',
+      receiveEpoch: 1,
+      folder: '[Gmail]/All Mail',
+      uidValidity: 700,
+      flagsRevision: 21,
+      minUid: 1,
+      partial: true,
+      items: [{ uid: 901, seen: true, flagged: false, gmMsgid: GM_FENCE }],
+    });
+    assert.equal(inboxRow.seen, true, 'subsequent calibrated push (rev 21) applies');
+  });
+});
+
+test('Scenario 10: Tauri event-before-invoke-reply race keeps S.live[acct].unread exact without missed or double deltas', async () => {
+  const GM_RACE1 = '1817492038471928801';
+  const GM_RACE2 = '1817492038471928802';
+  const GM_RACE3 = '1817492038471928803';
+  let harnessRef = null;
+
+  const h = createHarness(async (cmd, args) => {
+    if (cmd === 'execute_mail_operation') {
+      // Simulate backend emitting Event::Flags BEFORE invoke("execute_mail_operation") resolves!
+      harnessRef.onMailEvent({
+        type: 'flags',
+        accountId: 'a1',
+        receiveEpoch: 1,
+        folder: 'INBOX',
+        uidValidity: 700,
+        flagsRevision: 8,
+        minUid: 1,
+        partial: true,
+        items: [{ uid: args.request.items[0].uid, seen: args.request.value, flagged: false, gmMsgid: args.request.items[0].uid === 101 ? GM_RACE1 : GM_RACE3 }],
+      });
+      return {
+        operationId: args.request.operationId,
+        items: args.request.items.map((source) => ({
+          source,
+          status: 'succeeded',
+          flagsRevision: 8,
+          folderRevisions: { INBOX: 8, '[Gmail]/All Mail': 12 },
+        })),
+      };
+    }
+    if (cmd === 'get_message_ref' && !args.localOnly) {
+      // Simulate backend emitting Event::Flags AND Event::Unread(15, count=9) BEFORE get_message_ref resolves!
+      harnessRef.onMailEvent({
+        type: 'flags',
+        accountId: 'a1',
+        receiveEpoch: 1,
+        folder: 'INBOX',
+        uidValidity: 700,
+        flagsRevision: 15,
+        minUid: 1,
+        partial: true,
+        items: [{ uid: 102, seen: true, flagged: false, gmMsgid: GM_RACE2 }],
+      });
+      harnessRef.onMailEvent({
+        type: 'unread',
+        accountId: 'a1',
+        receiveEpoch: 1,
+        flagsRevision: 15,
+        count: 8,
+      });
+      return {
+        source: args.source,
+        localOnly: false,
+        readMarked: true,
+        flagsRevision: 15,
+        gmMsgid: GM_RACE2,
+        message: { subject: 'Race #2', text: 'Body', attachments: [], uidValidity: 700 },
+      };
+    }
+    if (cmd === 'list_saved_messages') return { items: [] };
+    if (cmd === 'list_messages') return { items: [], complete: true };
+    return null;
+  });
+  harnessRef = h;
+
+  h.S.accounts = [{ id: 'a1', kind: 'gmail', email: 'jarvis@gmail.com', receiveEpoch: 1, receiveProtocol: 'imap' }];
+  h.S.acct = 'a1';
+  h.S.folders.a1 = GMAIL_FOLDERS;
+  h.S.live.a1 = { state: 'online', detail: '', unread: 10, receiveEpoch: 1 };
+
+  const m1 = h.internMessage(makeMail({ folder: 'INBOX', uid: 101, seen: false, gmMsgid: GM_RACE1, gmLabels: ['\\Inbox'] }), 7);
+  const m2 = h.internMessage(makeMail({ folder: 'INBOX', uid: 102, seen: false, gmMsgid: GM_RACE2, gmLabels: ['\\Inbox'] }), 7);
+  const m3Inbox = h.internMessage(makeMail({ folder: 'INBOX', uid: 103, seen: true, gmMsgid: GM_RACE3, gmLabels: ['\\Inbox', 'Work'] }), 7);
+  const m3StaleWork = { ...makeMail({ folder: 'Work', uid: 403, seen: false, gmMsgid: GM_RACE3, gmLabels: ['\\Inbox', 'Work'] }) };
+  h.S.lists.set('a1|INBOX', [m1, m2, m3Inbox]);
+  h.S.lists.set('a1|Work', [m3StaleWork]);
+
+  // 10a: Event::Flags mutates m1.seen = true BEFORE execute_mail_operation resolves -> live.unread still decrements 10 -> 9!
+  await h.setFlag(m1, 'seen', true);
+  assert.equal(m1.seen, true);
+  assert.equal(h.S.live.a1.unread, 9, 'live.unread decrements even when Event::Flags arrived before invoke reply');
+
+  // 10b: Event::Unread(15, count=8) arrives BEFORE get_message_ref(flagsRevision=15) resolves -> NO double-decrement to 7!
+  await h.openMessage({ accountId: 'a1', folder: 'INBOX', uid: 102 });
+  assert.equal(m2.seen, true);
+  assert.equal(h.S.live.a1.unread, 8, 'live.unread is NOT double-decremented when Event::Unread already applied rev 15');
+
+  // 10c: m3Inbox is ALREADY seen: true while stale Work sibling had seen: false -> marking seen: true must NOT decrement live.unread!
+  await h.setFlag(m3Inbox, 'seen', true);
+  assert.equal(h.S.live.a1.unread, 8, 'INBOX entity .seen takes precedence over stale sibling when computing unread delta');
+});
+
+test('Scenario 11: Gmail Phase 2 projected All Mail rows in Work / Important handle move, archive, trash-move, showMoveMenu, and refreshOperationSources', async () => {
+  const GM_PROJ1 = '1817492038471928901';
+  const GM_PROJ2 = '1817492038471928902';
+  const GM_PROJ3 = '1817492038471928903';
+  const foldersWithProjects = [...GMAIL_FOLDERS, { path: 'Projects', name: '重点归档', role: 'other' }];
+
+  let allMailBackendRows = [];
+  const h = createHarness(async (cmd, args) => {
+    if (cmd === 'execute_mail_operation') {
+      return {
+        operationId: args.request.operationId,
+        items: args.request.items.map((source) => ({ source, status: 'succeeded' })),
+      };
+    }
+    if (cmd === 'list_saved_messages') return { items: [] };
+    if (cmd === 'list_messages') {
+      return { items: args.folder === '[Gmail]/All Mail' ? allMailBackendRows : [], complete: true };
+    }
+    return null;
+  });
+
+  h.S.accounts = [{ id: 'a1', kind: 'gmail', email: 'jarvis@gmail.com', receiveEpoch: 1, receiveProtocol: 'imap' }];
+  h.S.acct = 'a1';
+  h.S.folders.a1 = foldersWithProjects;
+  h.S.live.a1 = { state: 'online', detail: '', unread: 2, receiveEpoch: 1 };
+
+  // Projected rows from [Gmail]/All Mail shown inside Work & [Gmail]/Important
+  const projWork = h.internMessage(makeMail({ folder: '[Gmail]/All Mail', uid: 951, seen: true, flagged: true, gmMsgid: GM_PROJ1, gmLabels: ['Work', '\\Starred'] }), 1);
+  const projImp = h.internMessage(makeMail({ folder: '[Gmail]/All Mail', uid: 952, seen: false, flagged: false, gmMsgid: GM_PROJ2, gmLabels: ['\\Inbox', '\\Important'] }), 1);
+  const realInbox2 = h.internMessage(makeMail({ folder: 'INBOX', uid: 152, seen: false, flagged: false, gmMsgid: GM_PROJ2, gmLabels: ['\\Inbox', '\\Important'] }), 1);
+  const projTrashViaMove = h.internMessage(makeMail({ folder: '[Gmail]/All Mail', uid: 953, seen: false, flagged: false, gmMsgid: GM_PROJ3, gmLabels: ['\\Inbox', 'Work'] }), 1);
+  const realInbox3 = h.internMessage(makeMail({ folder: 'INBOX', uid: 153, seen: false, flagged: false, gmMsgid: GM_PROJ3, gmLabels: ['\\Inbox', 'Work'] }), 1);
+
+  allMailBackendRows = [projWork, projImp, projTrashViaMove];
+  h.S.lists.set('a1|[Gmail]/All Mail', [projWork, projImp, projTrashViaMove]);
+  h.S.lists.set('a1|__starred', [projWork]);
+  h.S.lists.set('a1|Work', [projWork, projTrashViaMove]);
+  h.S.lists.set('a1|[Gmail]/Important', [projImp]);
+  h.S.lists.set('a1|INBOX', [realInbox2, realInbox3]);
+
+  // 11a: showMoveMenu on projected row in "Work" excludes "Work", "[Gmail]/All Mail", and "[Gmail]/Starred"
+  h.S.folder = 'Work';
+  h.showMoveMenu(null, projWork);
+  const moveLabels = h.getMenus().at(-1).filter((x) => typeof x === 'object').map((x) => x.label);
+  assert.equal(moveLabels.includes('工作项目'), false, 'active projected viewFolder Work excluded from Move menu');
+  assert.equal(moveLabels.includes('所有邮件'), false, 'All Mail excluded for projected All Mail row');
+  assert.equal(moveLabels.includes('已加星标'), false, 'Starred excluded from Move menu');
+  assert.equal(moveLabels.includes('重点归档'), true, 'Projects offered in Move menu');
+
+  // Move projected row from "Work" -> "Projects": keeps All Mail & __starred & S.messages intact!
+  h.calls.length = 0;
+  await h.runMailOperation('move', [projWork], { target: 'Projects' });
+  await tick(5);
+  assert.equal(h.S.messages.has(selectionModule.key(projWork)), true, 'projected entity kept in S.messages');
+  assert.equal(h.S.removed.has('a1|[Gmail]/All Mail|951'), false, 'All Mail source NOT added to S.removed');
+  assert.equal(h.S.lists.get('a1|[Gmail]/All Mail').some((m) => m.uid === 951), true, 'kept in [Gmail]/All Mail');
+  assert.equal(h.S.lists.get('a1|__starred').some((m) => m.uid === 951), true, 'kept in __starred');
+  assert.equal(projWork.gmLabels.includes('Work'), false, 'Work label removed');
+  assert.equal(projWork.gmLabels.includes('Projects'), true, 'Projects label added');
+  const refreshedFolders = h.calls.filter((c) => c.cmd === 'list_messages').map((c) => c.args.folder);
+  assert.equal(refreshedFolders.includes('Work'), true, 'viewFolder Work refreshed by refreshOperationSources');
+
+  // 11b: Archive projected row while viewing "[Gmail]/Important": strips \Inbox (NOT \Important!), keeps in Important & All Mail!
+  h.S.lists.set('a1|[Gmail]/Important', [projImp]);
+  allMailBackendRows = [projWork, projImp, projTrashViaMove];
+  h.S.lists.set('a1|[Gmail]/All Mail', [projWork, projImp, projTrashViaMove]);
+  h.S.folder = '[Gmail]/Important';
+  h.S.sel = selectionModule.source(projImp);
+  await h.runMailOperation('archive', [projImp]);
+  assert.equal(projImp.gmLabels.includes('\\Inbox'), false, 'archive strips \\Inbox');
+  assert.equal(projImp.gmLabels.includes('\\Important'), true, 'archive preserves \\Important');
+  assert.equal(h.S.lists.get('a1|INBOX').some((m) => m.gmMsgid === GM_PROJ2), false, 'real INBOX sibling dropped');
+  assert.equal(h.S.lists.get('a1|[Gmail]/Important').some((m) => m.gmMsgid === GM_PROJ2), true, 'kept in [Gmail]/Important');
+  assert.equal(h.S.sel?.uid, 952, 'selection preserved when archived row stays visible in Important');
+  assert.equal(h.S.live.a1.unread, 1);
+
+  // 11c: Moving to [Gmail]/Trash via action="move" drops ALL gmMsgid siblings!
+  allMailBackendRows = [projWork, projImp];
+  h.S.lists.set('a1|Work', [projTrashViaMove]);
+  h.S.folder = 'Work';
+  await h.runMailOperation('move', [projTrashViaMove], { target: '[Gmail]/Trash' });
+  assert.equal(h.S.lists.get('a1|INBOX').some((m) => m.gmMsgid === GM_PROJ3), false, 'INBOX sibling dropped on move to Trash');
+  assert.equal(h.S.lists.get('a1|[Gmail]/All Mail').some((m) => m.gmMsgid === GM_PROJ3), false, 'All Mail copy dropped on move to Trash');
+  assert.equal(h.S.live.a1.unread, 0);
+});
+
+test('Scenario 12: invalidateInboxGeneration predicate purges confirmedFlags/seenIntents/flagOperations and non-partial flags prune cleans byLogicalId', () => {
+  const GM_CLEAN = '1817492038471928999';
+  const h = createHarness();
+  h.S.accounts = [{ id: 'a1', kind: 'gmail', email: 'jarvis@gmail.com', receiveEpoch: 1, receiveProtocol: 'imap' }];
+  h.S.acct = 'a1';
+
+  const inboxOld = h.internMessage(makeMail({ folder: 'INBOX', uid: 10, uidValidity: 700, seen: true, gmMsgid: GM_CLEAN }), 3, { acknowledgement: true });
+  const keepOtherFolder = h.internMessage(makeMail({ folder: 'Work', uid: 20, uidValidity: 800, seen: true }), 2, { acknowledgement: true });
+  const oldSk = selectionModule.key(inboxOld);
+  const keepSk = selectionModule.key(keepOtherFolder);
+  h.S.seenIntents.set(oldSk, 'op-old');
+  h.S.flagOperations.set(oldSk, { action: 'seen', value: true, operationId: 'op-old' });
+  h.S.seenIntents.set(keepSk, 'op-keep');
+  h.S.lists.set('a1|INBOX', [inboxOld]);
+  h.S.lists.set('a1|Work', [keepOtherFolder]);
+
+  // 1) UIDVALIDITY change on INBOX (700 -> 701) purges INBOX's confirmedFlags, seenIntents, flagOperations, messages, and byLogicalId
+  const inboxNew = makeMail({ folder: 'INBOX', uid: 1, uidValidity: 701, seen: false });
+  h.invalidateInboxGeneration('a1', [inboxNew], 'INBOX', null, 701);
+  assert.equal(h.S.confirmedFlags.has(oldSk), false, 'obsolete confirmedFlags purged on UIDVALIDITY change');
+  assert.equal(h.S.seenIntents.has(oldSk), false, 'obsolete seenIntents purged on UIDVALIDITY change');
+  assert.equal(h.S.flagOperations.has(oldSk), false, 'obsolete flagOperations purged on UIDVALIDITY change');
+  assert.equal(h.S.messages.has(oldSk), false, 'obsolete S.messages entry purged');
+  assert.equal(h.S.byLogicalId.has(`a1|1|gm:${GM_CLEAN}`), false, 'empty S.byLogicalId set purged');
+  assert.equal(h.S.confirmedFlags.has(keepSk), true, 'unrelated folder confirmedFlags preserved');
+  assert.equal(h.S.seenIntents.has(keepSk), true, 'unrelated folder seenIntents preserved');
+
+  // 2) Full (non-partial) Event::Flags pruning a deleted UID cleans BOTH S.messages AND S.byLogicalId
+  const prunedMsg = h.internMessage(makeMail({ folder: 'INBOX', uid: 55, uidValidity: 701, seen: true, gmMsgid: GM_CLEAN }), 1);
+  const prunedSk = selectionModule.key(prunedMsg);
+  h.S.lists.set('a1|INBOX', [prunedMsg]);
+  assert.equal(h.S.byLogicalId.get(`a1|1|gm:${GM_CLEAN}`)?.has(prunedSk), true);
+
+  h.onMailEvent({
+    type: 'flags',
+    accountId: 'a1',
+    receiveEpoch: 1,
+    folder: 'INBOX',
+    uidValidity: 701,
+    flagsRevision: 5,
+    minUid: 1,
+    items: [],
+  });
+  assert.equal(h.S.messages.has(prunedSk), false, 'pruned message removed from S.messages');
+  assert.equal(h.S.byLogicalId.has(`a1|1|gm:${GM_CLEAN}`), false, 'pruned message removed from S.byLogicalId');
 });
