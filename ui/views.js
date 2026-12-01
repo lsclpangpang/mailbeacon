@@ -30,7 +30,13 @@
     const byRole = (role) => (folders || []).filter((f) => f.role === role).map((f) => ({ folder: f.path }));
     switch (view) {
       case "__unread": return [{ folder: "INBOX", unreadOnly: true }];
-      case "__starred": return [{ folder: "INBOX", flaggedOnly: true }];
+      case "__starred": {
+        const allMail = (folders || []).find((f) => f.role === "all");
+        if (allMail) return [{ folder: allMail.path, flaggedOnly: true }];
+        const starred = (folders || []).find((f) => f.role === "starred");
+        if (starred) return [{ folder: starred.path, flaggedOnly: true }];
+        return [{ folder: "INBOX", flaggedOnly: true }];
+      }
       case "__drafts": return byRole("drafts").concat(byRole("local-drafts"));
       case "__sent": return byRole("sent");
       default: return [];
