@@ -607,7 +607,7 @@ async fn mutate_indexed<T: Stream>(
 
 /// Execute a homogeneous group `(account_id, receive_epoch, folder, uid_validity)` in `O(1)`
 /// IMAP round-trips (`<= MAX_BATCH_UIDS` per command) while preserving exact per-UID safety.
-/// Returns `(results, Option<(selected_folder, selected_validity)>, connection_healthy)`.
+/// Returns `(results, preflight_seen_by_uid, Option<(selected_folder, selected_validity)>, connection_healthy)`.
 async fn mutate_batch<T: Stream>(
     s: &mut Session<T>,
     sources: &[MessageRef],
@@ -618,9 +618,15 @@ async fn mutate_batch<T: Stream>(
     confirmed: bool,
     expected_target_validity: Option<u32>,
     cached_selected_validity: Option<u32>,
-) -> (Vec<ItemResult>, Option<(String, u32)>, bool) {
+) -> (
+    Vec<ItemResult>,
+    HashMap<u32, bool>,
+    Option<(String, u32)>,
+    bool,
+) {
+    let mut preflight_seen = HashMap::new();
     if sources.is_empty() {
-        return (Vec::new(), None, true);
+        return (Vec::new(), preflight_seen, None, true);
     }
     for src in sources {
         if let Err(e) = src.validate() {
@@ -629,6 +635,7 @@ async fn mutate_batch<T: Stream>(
                     .iter()
                     .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
                     .collect(),
+                preflight_seen,
                 None,
                 true,
             );
@@ -639,6 +646,7 @@ async fn mutate_batch<T: Stream>(
                     .iter()
                     .map(|m| ItemResult::new(m, "failed", "账户收信服务器已变化，请刷新后重新选择"))
                     .collect(),
+                preflight_seen,
                 None,
                 true,
             );
@@ -656,6 +664,7 @@ async fn mutate_batch<T: Stream>(
                     .iter()
                     .map(|m| ItemResult::new(m, "failed", "缺少撤销目标"))
                     .collect(),
+                preflight_seen,
                 None,
                 true,
             );
@@ -669,6 +678,7 @@ async fn mutate_batch<T: Stream>(
                             .iter()
                             .map(|m| ItemResult::new(m, "failed", "原文件夹已被替换，无法安全撤销"))
                             .collect(),
+                        preflight_seen,
                         Some((target_folder.to_string(), actual)),
                         true,
                     );
@@ -681,6 +691,7 @@ async fn mutate_batch<T: Stream>(
                         .iter()
                         .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
                         .collect(),
+                    preflight_seen,
                     None,
                     healthy,
                 );
@@ -700,6 +711,7 @@ async fn mutate_batch<T: Stream>(
                         .iter()
                         .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
                         .collect(),
+                    preflight_seen,
                     None,
                     healthy,
                 );
@@ -712,6 +724,7 @@ async fn mutate_batch<T: Stream>(
                 .iter()
                 .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
                 .collect(),
+            preflight_seen,
             selected_after,
             true,
         );
@@ -725,6 +738,7 @@ async fn mutate_batch<T: Stream>(
                     .iter()
                     .map(|m| ItemResult::new(m, "failed", "缺少标记值"))
                     .collect(),
+                preflight_seen,
                 selected_after,
                 true,
             );
@@ -736,6 +750,7 @@ async fn mutate_batch<T: Stream>(
                     .iter()
                     .map(|m| ItemResult::new(m, "failed", "彻底删除前需要确认；尚未删除邮件"))
                     .collect(),
+                preflight_seen,
                 selected_after,
                 true,
             );
@@ -747,6 +762,7 @@ async fn mutate_batch<T: Stream>(
                         .iter()
                         .map(|m| ItemResult::new(m, "failed", "邮件已在目标文件夹"))
                         .collect(),
+                    preflight_seen,
                     selected_after,
                     true,
                 );
@@ -757,6 +773,7 @@ async fn mutate_batch<T: Stream>(
                         .iter()
                         .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
                         .collect(),
+                    preflight_seen,
                     selected_after,
                     true,
                 );
@@ -780,6 +797,7 @@ async fn mutate_batch<T: Stream>(
                                 ItemResult::new(m, "failed", "服务器无法按单封安全删除，已停止操作")
                             })
                             .collect(),
+                        preflight_seen,
                         selected_after,
                         true,
                     );
@@ -792,6 +810,7 @@ async fn mutate_batch<T: Stream>(
                         .iter()
                         .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
                         .collect(),
+                    preflight_seen,
                     None,
                     false,
                 );
@@ -802,6 +821,7 @@ async fn mutate_batch<T: Stream>(
                         .iter()
                         .map(|m| ItemResult::new(m, "failed", "读取服务器能力超时"))
                         .collect(),
+                    preflight_seen,
                     None,
                     false,
                 );
@@ -823,15 +843,16 @@ async fn mutate_batch<T: Stream>(
             let _ = chunk_idx;
             continue;
         }
-        let (chunk_results, chunk_healthy) =
+        let (chunk_results, chunk_seen, chunk_healthy) =
             mutate_chunk(s, chunk, action, value, target, can_move).await;
+        preflight_seen.extend(chunk_seen);
         if !chunk_healthy {
             healthy = false;
             selected_after = None;
         }
         all_results.extend(chunk_results);
     }
-    (all_results, selected_after, healthy)
+    (all_results, preflight_seen, selected_after, healthy)
 }
 
 async fn mutate_chunk<T: Stream>(
@@ -841,7 +862,7 @@ async fn mutate_chunk<T: Stream>(
     value: Option<bool>,
     target: Option<&str>,
     can_move: bool,
-) -> (Vec<ItemResult>, bool) {
+) -> (Vec<ItemResult>, HashMap<u32, bool>, bool) {
     let uids: Vec<u32> = chunk.iter().map(|m| m.uid).collect();
     let set = imap::uid_set(&uids);
     let preflight = match batch_command(s, &format!("UID FETCH {set} (UID FLAGS)"), &uids).await {
@@ -853,10 +874,16 @@ async fn mutate_chunk<T: Stream>(
                     .iter()
                     .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
                     .collect(),
+                HashMap::new(),
                 healthy,
             );
         }
     };
+    let seen_by_uid: HashMap<u32, bool> = preflight
+        .flags_by_uid
+        .iter()
+        .map(|(&u, fl)| (u, fl.iter().any(|f| f.eq_ignore_ascii_case("\\Seen"))))
+        .collect();
 
     let mut results: Vec<Option<ItemResult>> = vec![None; chunk.len()];
     let mut active_indices = Vec::with_capacity(chunk.len());
@@ -868,7 +895,11 @@ async fn mutate_chunk<T: Stream>(
         }
     }
     if active_indices.is_empty() {
-        return (results.into_iter().map(|r| r.unwrap()).collect(), true);
+        return (
+            results.into_iter().map(|r| r.unwrap()).collect(),
+            seen_by_uid,
+            true,
+        );
     }
 
     if action == "seen" || action == "flagged" {
@@ -892,7 +923,11 @@ async fn mutate_chunk<T: Stream>(
             }
         }
         if need_store.is_empty() {
-            return (results.into_iter().map(|r| r.unwrap()).collect(), true);
+            return (
+                results.into_iter().map(|r| r.unwrap()).collect(),
+                seen_by_uid,
+                true,
+            );
         }
         let store_uids: Vec<u32> = need_store.iter().map(|&i| chunk[i].uid).collect();
         let store_set = imap::uid_set(&store_uids);
@@ -910,6 +945,7 @@ async fn mutate_chunk<T: Stream>(
             }
             return (
                 results.into_iter().map(|r| r.unwrap()).collect(),
+                seen_by_uid,
                 !download_protocol::connection_problem(&e),
             );
         }
@@ -928,6 +964,7 @@ async fn mutate_chunk<T: Stream>(
                 }
                 return (
                     results.into_iter().map(|r| r.unwrap()).collect(),
+                    seen_by_uid,
                     !download_protocol::connection_problem(&e),
                 );
             }
@@ -950,7 +987,11 @@ async fn mutate_chunk<T: Stream>(
                 }
             }
         }
-        return (results.into_iter().map(|r| r.unwrap()).collect(), true);
+        return (
+            results.into_iter().map(|r| r.unwrap()).collect(),
+            seen_by_uid,
+            true,
+        );
     }
 
     // Move / Copy+Delete / Permanent Delete path
@@ -977,6 +1018,7 @@ async fn mutate_chunk<T: Stream>(
                 }
                 return (
                     results.into_iter().map(|r| r.unwrap()).collect(),
+                    seen_by_uid,
                     !download_protocol::connection_problem(&e),
                 );
             }
@@ -990,7 +1032,11 @@ async fn mutate_chunk<T: Stream>(
             for idx in active_indices {
                 results[idx] = Some(ItemResult::new(&chunk[idx], "unknown", msg));
             }
-            return (results.into_iter().map(|r| r.unwrap()).collect(), true);
+            return (
+                results.into_iter().map(|r| r.unwrap()).collect(),
+                seen_by_uid,
+                true,
+            );
         };
         // Only UIDs with verified COPYUID receipts proceed to source deletion/verification.
         let mut verified = Vec::with_capacity(active_indices.len());
@@ -1011,7 +1057,11 @@ async fn mutate_chunk<T: Stream>(
     }
 
     if delete_indices.is_empty() {
-        return (results.into_iter().map(|r| r.unwrap()).collect(), true);
+        return (
+            results.into_iter().map(|r| r.unwrap()).collect(),
+            seen_by_uid,
+            true,
+        );
     }
     let delete_uids: Vec<u32> = delete_indices.iter().map(|&i| chunk[i].uid).collect();
     let delete_set = imap::uid_set(&delete_uids);
@@ -1030,6 +1080,7 @@ async fn mutate_chunk<T: Stream>(
             }
             return (
                 results.into_iter().map(|r| r.unwrap()).collect(),
+                seen_by_uid,
                 !download_protocol::connection_problem(&e),
             );
         }
@@ -1040,6 +1091,7 @@ async fn mutate_chunk<T: Stream>(
             }
             return (
                 results.into_iter().map(|r| r.unwrap()).collect(),
+                seen_by_uid,
                 !download_protocol::connection_problem(&e),
             );
         }
@@ -1060,6 +1112,7 @@ async fn mutate_chunk<T: Stream>(
             }
             return (
                 results.into_iter().map(|r| r.unwrap()).collect(),
+                seen_by_uid,
                 !download_protocol::connection_problem(&e),
             );
         }
@@ -1094,7 +1147,11 @@ async fn mutate_chunk<T: Stream>(
             });
         }
     }
-    (results.into_iter().map(|r| r.unwrap()).collect(), true)
+    (
+        results.into_iter().map(|r| r.unwrap()).collect(),
+        seen_by_uid,
+        true,
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1188,7 +1245,9 @@ fn attach_propagated_metadata(
 pub(crate) struct IndexedBatchSideEffects {
     pub propagated_flags: Vec<crate::search_index::PropagatedFlagUpdate>,
     pub removed_inbox_gm_msgids: Vec<String>,
-    pub affected_sibling_folders: Vec<String>,
+    pub invalidated_folders: Vec<String>,
+    pub local_updated_folders: Vec<String>,
+    pub inbox_unread_delta: isize,
     pub trigger_all_mail_delta: bool,
 }
 
@@ -1305,6 +1364,7 @@ pub(crate) async fn mutate_gmail_labels_indexed<T: Stream>(
     };
 
     let mut all_results = Vec::with_capacity(sources.len());
+    let mut preflight_meta: HashMap<u32, (bool, Option<Vec<String>>)> = HashMap::new();
     let mut healthy = true;
 
     for chunk in sources.chunks(MAX_BATCH_UIDS) {
@@ -1341,6 +1401,11 @@ pub(crate) async fn mutate_gmail_labels_indexed<T: Stream>(
                 continue;
             }
         };
+        for (&u, fl) in &preflight.flags_by_uid {
+            let srv_seen = fl.iter().any(|f| f.eq_ignore_ascii_case("\\Seen"));
+            let srv_labels = preflight.gm_labels_by_uid.get(&u).cloned();
+            preflight_meta.insert(u, (srv_seen, srv_labels));
+        }
 
         let mut results: Vec<Option<ItemResult>> = vec![None; chunk.len()];
         let mut active_indices = Vec::with_capacity(chunk.len());
@@ -1467,11 +1532,38 @@ pub(crate) async fn mutate_gmail_labels_indexed<T: Stream>(
         all_results.extend(results.into_iter().map(|r| r.unwrap()));
     }
 
+    let removing_inbox = op.remove.iter().any(|l| l == "\\Inbox");
+    let adding_inbox = op.add.iter().any(|l| l == "\\Inbox");
+
+    for item in &all_results {
+        if item.status != "succeeded" {
+            continue;
+        }
+        let pre_summary = index.and_then(|idx| idx.snapshot_summary(&item.source).ok());
+        let (srv_seen, srv_labels) = preflight_meta
+            .get(&item.source.uid)
+            .cloned()
+            .unwrap_or((true, None));
+        let was_unread = pre_summary.as_ref().map(|s| !s.seen).unwrap_or(!srv_seen);
+        let had_inbox = srv_labels
+            .as_ref()
+            .map(|ls| ls.iter().any(|l| l == "\\Inbox"))
+            .or_else(|| {
+                pre_summary
+                    .as_ref()
+                    .map(|s| s.gm_labels.iter().any(|l| l == "\\Inbox"))
+            })
+            .unwrap_or(false);
+        if removing_inbox && had_inbox && was_unread {
+            effects.inbox_unread_delta -= 1;
+        } else if adding_inbox && !had_inbox && was_unread {
+            effects.inbox_unread_delta += 1;
+        }
+    }
+
     if let Some(index) = index {
         let first = &sources[0];
         let namespace = crate::mail_ref::namespace(&first.account_id, first.receive_epoch);
-        let removing_inbox = op.remove.iter().any(|l| l == "\\Inbox");
-        let adding_inbox = op.add.iter().any(|l| l == "\\Inbox");
 
         for item in &mut all_results {
             if item.status != "succeeded" {
@@ -1496,20 +1588,20 @@ pub(crate) async fn mutate_gmail_labels_indexed<T: Stream>(
         if adding_inbox {
             let _ = index.invalidate_folder(&namespace, "INBOX");
             if !effects
-                .affected_sibling_folders
+                .invalidated_folders
                 .iter()
                 .any(|f| f.eq_ignore_ascii_case("INBOX"))
             {
-                effects.affected_sibling_folders.push("INBOX".into());
+                effects.invalidated_folders.push("INBOX".into());
             }
         }
         if removing_inbox
             && !effects
-                .affected_sibling_folders
+                .local_updated_folders
                 .iter()
                 .any(|f| f.eq_ignore_ascii_case("INBOX"))
         {
-            effects.affected_sibling_folders.push("INBOX".into());
+            effects.local_updated_folders.push("INBOX".into());
         }
     }
 
@@ -1568,7 +1660,7 @@ pub(crate) async fn mutate_batch_indexed_detailed<T: Stream>(
     bool,
 ) {
     let mut effects = IndexedBatchSideEffects::default();
-    let (mut outcomes, selected_after, healthy) = mutate_batch(
+    let (mut outcomes, preflight_seen, selected_after, healthy) = mutate_batch(
         session,
         sources,
         epoch,
@@ -1634,6 +1726,20 @@ pub(crate) async fn mutate_batch_indexed_detailed<T: Stream>(
             .filter(|o| o.status == "succeeded")
             .map(|o| o.source.uid)
             .collect();
+        if !any_unknown && first.folder.eq_ignore_ascii_case("INBOX") {
+            for item in &outcomes {
+                if item.status != "succeeded" {
+                    continue;
+                }
+                let was_unread = index
+                    .and_then(|idx| idx.snapshot_summary(&item.source).ok().map(|s| !s.seen))
+                    .or_else(|| preflight_seen.get(&item.source.uid).map(|&seen| !seen))
+                    .unwrap_or(false);
+                if was_unread {
+                    effects.inbox_unread_delta -= 1;
+                }
+            }
+        }
         if (any_unknown || !succeeded_uids.is_empty())
             && let Some(index) = index
         {
@@ -1668,8 +1774,28 @@ pub(crate) async fn mutate_batch_indexed_detailed<T: Stream>(
                         continue;
                     }
                     if target_is_trash_or_junk {
-                        if let Ok(summary) = index.snapshot_summary(&item.source)
-                            && let Some(gm_msgid) = summary.gm_msgid.filter(|s| !s.is_empty())
+                        let pre_summary = index.snapshot_summary(&item.source).ok();
+                        if !first.folder.eq_ignore_ascii_case("INBOX") {
+                            let inbox_sib_unread = index
+                                .sibling_sources_by_gm_msgid(&item.source)
+                                .ok()
+                                .and_then(|sibs| {
+                                    sibs.into_iter()
+                                        .find(|s| s.folder.eq_ignore_ascii_case("INBOX"))
+                                })
+                                .and_then(|sib| index.snapshot_summary(&sib).ok().map(|s| !s.seen));
+                            let was_inbox_unread = inbox_sib_unread.unwrap_or_else(|| {
+                                pre_summary.as_ref().is_some_and(|s| {
+                                    !s.seen && s.gm_labels.iter().any(|l| l == "\\Inbox")
+                                })
+                            });
+                            if was_inbox_unread {
+                                effects.inbox_unread_delta -= 1;
+                            }
+                        }
+                        if let Some(gm_msgid) = pre_summary
+                            .and_then(|s| s.gm_msgid)
+                            .filter(|s| !s.is_empty())
                             && !effects.removed_inbox_gm_msgids.contains(&gm_msgid)
                         {
                             effects.removed_inbox_gm_msgids.push(gm_msgid);
@@ -1678,8 +1804,8 @@ pub(crate) async fn mutate_batch_indexed_detailed<T: Stream>(
                         {
                             if !affected.is_empty() {
                                 for f in &affected {
-                                    if !effects.affected_sibling_folders.contains(f) {
-                                        effects.affected_sibling_folders.push(f.clone());
+                                    if !effects.local_updated_folders.contains(f) {
+                                        effects.local_updated_folders.push(f.clone());
                                     }
                                 }
                                 item.affected_folders = Some(affected);
@@ -1804,15 +1930,23 @@ fn emit_operation_side_effects(
             .collect();
         let mut live_map = state.live.lock().unwrap();
         if let Some(live) = live_map.get_mut(&account.id) {
-            let removed_unread = live
-                .inbox
-                .iter()
-                .filter(|m| !m.seen && m.gm_msgid.as_deref().is_some_and(|gm| gm_set.contains(gm)))
-                .count();
             live.inbox
                 .retain(|m| !m.gm_msgid.as_deref().is_some_and(|gm| gm_set.contains(gm)));
-            live.unread = live.unread.saturating_sub(removed_unread);
-            inbox_seen_changed = Some(inbox_seen_changed.unwrap_or(0));
+        }
+    }
+
+    if effects.inbox_unread_delta != 0 {
+        let mut live_map = state.live.lock().unwrap();
+        if let Some(live) = live_map.get_mut(&account.id) {
+            if effects.inbox_unread_delta > 0 {
+                live.unread = live
+                    .unread
+                    .saturating_add(effects.inbox_unread_delta as usize);
+            } else {
+                live.unread = live
+                    .unread
+                    .saturating_sub((-effects.inbox_unread_delta) as usize);
+            }
         }
     }
 
@@ -1835,7 +1969,18 @@ fn emit_operation_side_effects(
         );
     }
 
-    for sib_folder in &effects.affected_sibling_folders {
+    for sib_folder in &effects.local_updated_folders {
+        crate::sync::emit(
+            app,
+            crate::sync::Event::ListIndex {
+                account_id: &account.id,
+                folder: sib_folder,
+                error: None,
+            },
+        );
+    }
+
+    for sib_folder in &effects.invalidated_folders {
         crate::sync::emit(
             app,
             crate::sync::Event::FolderChanged {
@@ -1845,7 +1990,7 @@ fn emit_operation_side_effects(
         );
     }
 
-    if let Some(rev) = inbox_seen_changed {
+    if effects.inbox_unread_delta != 0 || inbox_seen_changed.is_some() {
         let count_opt = state
             .live
             .lock()
@@ -1853,12 +1998,15 @@ fn emit_operation_side_effects(
             .get(&account.id)
             .map(|l| l.unread);
         if let Some(count) = count_opt {
+            let inbox_rev = inbox_seen_changed
+                .filter(|&r| r > 0)
+                .or_else(|| state.flags_revision(account, "INBOX").filter(|&r| r > 0));
             crate::sync::emit(
                 app,
                 crate::sync::Event::Unread {
                     account_id: &account.id,
                     count,
-                    flags_revision: (rev > 0).then_some(rev),
+                    flags_revision: inbox_rev,
                 },
             );
         }
@@ -2116,24 +2264,9 @@ async fn run_group(
                     disk.remove(&namespace, &first.folder, Some(&moved_uids));
                 }
                 if first.folder.eq_ignore_ascii_case("INBOX") {
-                    let new_unread = {
-                        let mut live_map = state.live.lock().unwrap();
-                        if let Some(live) = live_map.get_mut(&first.account_id) {
-                            crate::remove_moved_inbox(live, &moved_uids);
-                            Some(live.unread)
-                        } else {
-                            None
-                        }
-                    };
-                    if let (Some(app), Some(count)) = (app, new_unread) {
-                        crate::sync::emit(
-                            app,
-                            crate::sync::Event::Unread {
-                                account_id: &first.account_id,
-                                count,
-                                flags_revision: None,
-                            },
-                        );
+                    let mut live_map = state.live.lock().unwrap();
+                    if let Some(live) = live_map.get_mut(&first.account_id) {
+                        live.inbox.retain(|m| !moved_set.contains(&m.uid));
                     }
                 }
             }

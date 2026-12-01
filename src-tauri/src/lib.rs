@@ -531,6 +531,7 @@ impl AppState {
         self.server_caps.lock().unwrap().remove(account_id);
         let old_key = mail_ref::namespace(account_id, old_epoch);
         let prefix = format!("{old_key}|");
+        self.sidebar_count_jobs.lock().unwrap().remove(&old_key);
         self.gmail_delta_jobs.lock().unwrap().remove(&old_key);
         self.freshness_jobs
             .lock()
@@ -2449,7 +2450,7 @@ fn emit_delta_outcome(
                         .filter(|f| {
                             !imap::mailbox_eq(&f.path, folder)
                                 && !f.path.eq_ignore_ascii_case("INBOX")
-                                && !matches!(f.role.as_str(), "trash" | "junk")
+                                && !matches!(f.role.as_str(), "trash" | "junk" | "starred")
                         })
                         .map(|f| f.path.clone())
                         .collect()
@@ -2458,9 +2459,10 @@ fn emit_delta_outcome(
             for pf in projected_folders {
                 sync::emit(
                     app,
-                    Event::FolderChanged {
+                    Event::ListIndex {
                         account_id,
                         folder: &pf,
+                        error: None,
                     },
                 );
             }
@@ -2882,6 +2884,7 @@ async fn remove_account(state: State<'_, AppState>, account_id: String) -> CmdRe
     state.server_caps.lock().unwrap().remove(&account_id);
     let old_key = mail_ref::namespace(&account_id, receive_epoch);
     let prefix = format!("{old_key}|");
+    state.sidebar_count_jobs.lock().unwrap().remove(&old_key);
     state.gmail_delta_jobs.lock().unwrap().remove(&old_key);
     state
         .freshness_jobs

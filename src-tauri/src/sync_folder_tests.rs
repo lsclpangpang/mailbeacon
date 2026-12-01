@@ -843,7 +843,7 @@ async fn gmail_projected_row_archive_move_trash_and_undo_use_x_gm_labels_and_cle
     )
     .unwrap()
     .unwrap();
-    let (arch_res, _, _, healthy) = crate::operations::mutate_gmail_labels_indexed(
+    let (arch_res, arch_effects, _, healthy) = crate::operations::mutate_gmail_labels_indexed(
         &mut session,
         Some(&index),
         std::slice::from_ref(&all_mail_ref),
@@ -854,6 +854,18 @@ async fn gmail_projected_row_archive_move_trash_and_undo_use_x_gm_labels_and_cle
     .await;
     assert!(healthy);
     assert_eq!(arch_res[0].status, "succeeded");
+    assert_eq!(
+        arch_effects.inbox_unread_delta, -1,
+        "archiving an unread Gmail message must decrement INBOX unread count even outside top-100 live.inbox"
+    );
+    assert_eq!(
+        arch_effects.local_updated_folders,
+        vec!["INBOX".to_string()]
+    );
+    assert!(
+        arch_effects.invalidated_folders.is_empty(),
+        "in-place SQLite INBOX removal must emit ListIndex, not FolderChanged"
+    );
     let undo_delta = arch_res[0]
         .undo
         .as_ref()
@@ -882,13 +894,13 @@ async fn gmail_projected_row_archive_move_trash_and_undo_use_x_gm_labels_and_cle
         "All Mail copy must remain intact and headers_ready"
     );
 
-    // 2. Undo Archive -> restores \Inbox via +X-GM-LABELS.SILENT (\Inbox)
+    // 2. Undo Archive -> restores \Inbox via +X-GM-LABELS.SILENT (\Inbox) and increments INBOX unread (+1)!
     let undo_op = crate::operations::GmailLabelOp {
         add: undo_delta.add,
         remove: undo_delta.remove,
         record_undo: false,
     };
-    let (undo_res, _, _, _) = crate::operations::mutate_gmail_labels_indexed(
+    let (undo_res, undo_effects, _, _) = crate::operations::mutate_gmail_labels_indexed(
         &mut session,
         Some(&index),
         std::slice::from_ref(&all_mail_ref),
@@ -898,6 +910,12 @@ async fn gmail_projected_row_archive_move_trash_and_undo_use_x_gm_labels_and_cle
     )
     .await;
     assert_eq!(undo_res[0].status, "succeeded");
+    assert_eq!(
+        undo_effects.inbox_unread_delta, 1,
+        "undoing archive on unread Gmail mail must restore INBOX unread count (+1)"
+    );
+    assert_eq!(undo_effects.invalidated_folders, vec!["INBOX".to_string()]);
+    assert!(undo_effects.local_updated_folders.is_empty());
     assert!(
         index
             .snapshot_summary(&all_mail_ref)
@@ -1000,6 +1018,12 @@ async fn gmail_projected_row_archive_move_trash_and_undo_use_x_gm_labels_and_cle
     assert!(healthy);
     assert_eq!(trash_res[0].status, "succeeded");
     assert_eq!(effects.removed_inbox_gm_msgids, vec!["777001".to_string()]);
+    assert_eq!(
+        effects.inbox_unread_delta, -1,
+        "trashing unread Gmail message from All Mail must decrement INBOX unread count (-1)"
+    );
+    assert_eq!(effects.local_updated_folders, vec!["INBOX".to_string()]);
+    assert!(effects.invalidated_folders.is_empty());
     assert!(
         index
             .list_request_snapshot_with_revision(&storage, "INBOX", None, false)
@@ -1032,6 +1056,7 @@ async fn standard_imap_never_receives_gmail_or_condstore_tokens_across_sync_read
         s.set_mailbox_attrs("Archive", &["\\Archive"]);
         s.set_mailbox_attrs("Trash", &["\\Trash"]);
         s.add("INBOX", &raw("std-1", 1), &[]);
+        s.add("INBOX", &raw("std-2-unread", 2), &[]);
         s.add("Archive", &raw("std-arch", 2), &[]);
     }
 
@@ -1093,7 +1118,7 @@ async fn standard_imap_never_receives_gmail_or_condstore_tokens_across_sync_read
     .await
     .unwrap();
 
-    let (arch_res, _, _, healthy) = crate::operations::mutate_batch_indexed_detailed(
+    let (arch_res, arch_seen_fx, _, healthy) = crate::operations::mutate_batch_indexed_detailed(
         &mut session,
         Some(&index),
         std::slice::from_ref(&inbox_msg),
@@ -1109,6 +1134,33 @@ async fn standard_imap_never_receives_gmail_or_condstore_tokens_across_sync_read
     )
     .await;
     assert!(healthy && arch_res[0].status == "succeeded");
+    assert_eq!(arch_seen_fx.inbox_unread_delta, 0);
+
+    let inbox_unread_msg = crate::mail_ref::MessageRef {
+        uid: 2,
+        ..inbox_msg
+    };
+    let (arch_unread_res, arch_unread_fx, _, healthy) =
+        crate::operations::mutate_batch_indexed_detailed(
+            &mut session,
+            Some(&index),
+            std::slice::from_ref(&inbox_unread_msg),
+            1,
+            "archive",
+            None,
+            Some("Archive"),
+            false,
+            None,
+            Some(3),
+            caps,
+            &folders,
+        )
+        .await;
+    assert!(healthy && arch_unread_res[0].status == "succeeded");
+    assert_eq!(
+        arch_unread_fx.inbox_unread_delta, -1,
+        "archiving unread INBOX item must compute -1 delta from index/preflight without relying on live.inbox"
+    );
 
     let cmds = server.lock().unwrap().commands.clone();
     assert!(

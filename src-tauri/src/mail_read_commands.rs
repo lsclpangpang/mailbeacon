@@ -536,7 +536,16 @@ fn commit_post_read(
                 .iter()
                 .find_map(|u| u.gm_msgid.clone())
                 .or(known_gm_msgid);
-            emit_propagated_auto_read(state, app, &source.account_id, &source.folder, &updates);
+            emit_propagated_auto_read(
+                state,
+                app,
+                &source.account_id,
+                &source.folder,
+                source.uid,
+                rev,
+                gm_msgid.as_deref(),
+                &updates,
+            );
             state.pending_flag_flusher.wake(app, &source.account_id);
             (true, Some(rev), gm_msgid)
         }
@@ -548,11 +557,15 @@ fn commit_post_read(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_propagated_auto_read(
     state: &AppState,
     app: &AppHandle,
     account_id: &str,
     primary_folder: &str,
+    primary_uid: u32,
+    primary_rev: u64,
+    primary_gm_msgid: Option<&str>,
     updates: &[search_index::PropagatedFlagUpdate],
 ) {
     let mut by_sibling_folder: std::collections::HashMap<
@@ -579,6 +592,13 @@ fn emit_propagated_auto_read(
                 gm_labels: u.gm_labels.clone(),
             });
         }
+    }
+    if inbox_update.is_none() && primary_folder.eq_ignore_ascii_case("INBOX") {
+        inbox_update = Some((
+            primary_uid,
+            primary_gm_msgid.map(str::to_string),
+            primary_rev,
+        ));
     }
 
     for ((sib_folder, sib_validity), (sib_rev, min_uid, items)) in by_sibling_folder {
