@@ -858,6 +858,18 @@ async fn gmail_projected_row_archive_move_trash_and_undo_use_x_gm_labels_and_cle
         arch_effects.inbox_unread_delta, -1,
         "archiving an unread Gmail message must decrement INBOX unread count even outside top-100 live.inbox"
     );
+    let arch_inbox_rev = arch_effects
+        .inbox_flags_revision
+        .expect("must bump INBOX rev");
+    assert_eq!(
+        arch_res[0]
+            .folder_revisions
+            .as_ref()
+            .and_then(|m| m.get("INBOX"))
+            .copied(),
+        Some(arch_inbox_rev),
+        "ItemResult.folderRevisions.INBOX must match Event::Unread.flags_revision to prevent double decrement"
+    );
     assert_eq!(
         arch_effects.local_updated_folders,
         vec!["INBOX".to_string()]
@@ -913,6 +925,18 @@ async fn gmail_projected_row_archive_move_trash_and_undo_use_x_gm_labels_and_cle
     assert_eq!(
         undo_effects.inbox_unread_delta, 1,
         "undoing archive on unread Gmail mail must restore INBOX unread count (+1)"
+    );
+    let undo_inbox_rev = undo_effects
+        .inbox_flags_revision
+        .expect("must bump INBOX rev on undo");
+    assert!(undo_inbox_rev > arch_inbox_rev);
+    assert_eq!(
+        undo_res[0]
+            .folder_revisions
+            .as_ref()
+            .and_then(|m| m.get("INBOX"))
+            .copied(),
+        Some(undo_inbox_rev)
     );
     assert_eq!(undo_effects.invalidated_folders, vec!["INBOX".to_string()]);
     assert!(undo_effects.local_updated_folders.is_empty());
@@ -1022,6 +1046,15 @@ async fn gmail_projected_row_archive_move_trash_and_undo_use_x_gm_labels_and_cle
         effects.inbox_unread_delta, -1,
         "trashing unread Gmail message from All Mail must decrement INBOX unread count (-1)"
     );
+    assert_eq!(
+        trash_res[0]
+            .folder_revisions
+            .as_ref()
+            .and_then(|m| m.get("INBOX"))
+            .copied(),
+        effects.inbox_flags_revision
+    );
+    assert!(effects.inbox_flags_revision.is_some());
     assert_eq!(effects.local_updated_folders, vec!["INBOX".to_string()]);
     assert!(effects.invalidated_folders.is_empty());
     assert!(
@@ -1160,6 +1193,11 @@ async fn standard_imap_never_receives_gmail_or_condstore_tokens_across_sync_read
     assert_eq!(
         arch_unread_fx.inbox_unread_delta, -1,
         "archiving unread INBOX item must compute -1 delta from index/preflight without relying on live.inbox"
+    );
+    assert!(arch_unread_fx.inbox_flags_revision.is_some());
+    assert_eq!(
+        arch_unread_res[0].flags_revision,
+        arch_unread_fx.inbox_flags_revision
     );
 
     let cmds = server.lock().unwrap().commands.clone();

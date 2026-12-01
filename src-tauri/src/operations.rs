@@ -1248,7 +1248,22 @@ pub(crate) struct IndexedBatchSideEffects {
     pub invalidated_folders: Vec<String>,
     pub local_updated_folders: Vec<String>,
     pub inbox_unread_delta: isize,
+    pub inbox_flags_revision: Option<u64>,
     pub trigger_all_mail_delta: bool,
+}
+
+fn attach_inbox_revision_to_outcomes(outcomes: &mut [ItemResult], inbox_rev: u64) {
+    for item in outcomes {
+        if item.status != "succeeded" {
+            continue;
+        }
+        item.folder_revisions
+            .get_or_insert_with(HashMap::new)
+            .insert("INBOX".into(), inbox_rev);
+        if item.source.folder.eq_ignore_ascii_case("INBOX") && item.flags_revision.is_none() {
+            item.flags_revision = Some(inbox_rev);
+        }
+    }
 }
 
 pub(crate) async fn mutate_gmail_labels_indexed<T: Stream>(
@@ -1603,6 +1618,11 @@ pub(crate) async fn mutate_gmail_labels_indexed<T: Stream>(
         {
             effects.local_updated_folders.push("INBOX".into());
         }
+        if effects.inbox_unread_delta != 0 {
+            let inbox_rev = index.bump_flags_revision(&namespace, "INBOX");
+            effects.inbox_flags_revision = Some(inbox_rev);
+            attach_inbox_revision_to_outcomes(&mut all_results, inbox_rev);
+        }
     }
 
     (all_results, effects, selected_after, healthy)
@@ -1739,6 +1759,22 @@ pub(crate) async fn mutate_batch_indexed_detailed<T: Stream>(
                     effects.inbox_unread_delta -= 1;
                 }
             }
+        } else if !any_unknown
+            && !first.folder.eq_ignore_ascii_case("INBOX")
+            && target.is_some_and(|t| t.eq_ignore_ascii_case("INBOX"))
+        {
+            for item in &outcomes {
+                if item.status != "succeeded" {
+                    continue;
+                }
+                let was_unread = index
+                    .and_then(|idx| idx.snapshot_summary(&item.source).ok().map(|s| !s.seen))
+                    .or_else(|| preflight_seen.get(&item.source.uid).map(|&seen| !seen))
+                    .unwrap_or(false);
+                if was_unread {
+                    effects.inbox_unread_delta += 1;
+                }
+            }
         }
         if (any_unknown || !succeeded_uids.is_empty())
             && let Some(index) = index
@@ -1860,6 +1896,11 @@ pub(crate) async fn mutate_batch_indexed_detailed<T: Stream>(
                 } else if let Err(error) = index.invalidate_folder(&namespace, folder) {
                     eprintln!("失效移动后的目标索引失败：{error:#}");
                 }
+            }
+            if effects.inbox_unread_delta != 0 {
+                let inbox_rev = index.bump_flags_revision(&namespace, "INBOX");
+                effects.inbox_flags_revision = Some(inbox_rev);
+                attach_inbox_revision_to_outcomes(&mut outcomes, inbox_rev);
             }
         }
     }
@@ -1998,8 +2039,10 @@ fn emit_operation_side_effects(
             .get(&account.id)
             .map(|l| l.unread);
         if let Some(count) = count_opt {
-            let inbox_rev = inbox_seen_changed
+            let inbox_rev = effects
+                .inbox_flags_revision
                 .filter(|&r| r > 0)
+                .or_else(|| inbox_seen_changed.filter(|&r| r > 0))
                 .or_else(|| state.flags_revision(account, "INBOX").filter(|&r| r > 0));
             crate::sync::emit(
                 app,

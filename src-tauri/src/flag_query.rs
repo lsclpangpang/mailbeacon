@@ -160,6 +160,17 @@ impl SearchIndex {
             .unwrap_or(0)
     }
 
+    /// Advance a folder's `flags_revision` monotonically (e.g. when a move/archive/trash
+    /// changes `INBOX` unread count so `Event::Unread` and `ItemResult` share one fence).
+    pub(crate) fn bump_flags_revision(&self, account: &str, folder: &str) -> u64 {
+        let mut revisions = self.flags_revisions.lock().unwrap();
+        let entry = revisions
+            .entry((account.to_owned(), folder.to_owned()))
+            .or_default();
+        *entry += 1;
+        *entry
+    }
+
     /// Apply a successful user mutation to its exact identity and return its generation.
     pub(crate) fn confirm_source_flags(
         &self,
