@@ -1166,7 +1166,7 @@ pub struct Folder {
     pub path: String,
     /// 解码后的显示名
     pub name: String,
-    /// inbox | sent | drafts | trash | junk | archive | all | other
+    /// inbox | sent | drafts | trash | junk | archive | all | starred | important | other
     pub role: String,
 }
 
@@ -1428,13 +1428,19 @@ where
         None => server_caps(s).await.unwrap_or_default(),
     };
     if caps.list_status {
-        let mut candidates = Vec::with_capacity(3);
+        let mut candidates = Vec::with_capacity(6);
         if caps.condstore {
+            candidates.push(
+                "LIST \"\" \"*\" RETURN (SPECIAL-USE STATUS (MESSAGES UIDVALIDITY UIDNEXT HIGHESTMODSEQ))",
+            );
             candidates.push(
                 "LIST \"\" \"*\" RETURN (STATUS (MESSAGES UIDVALIDITY UIDNEXT HIGHESTMODSEQ))",
             );
         }
+        candidates
+            .push("LIST \"\" \"*\" RETURN (SPECIAL-USE STATUS (MESSAGES UIDVALIDITY UIDNEXT))");
         candidates.push("LIST \"\" \"*\" RETURN (STATUS (MESSAGES UIDVALIDITY UIDNEXT))");
+        candidates.push("LIST \"\" \"*\" RETURN (SPECIAL-USE STATUS (MESSAGES UIDVALIDITY))");
         candidates.push("LIST \"\" \"*\" RETURN (STATUS (MESSAGES UIDVALIDITY))");
         for cmd in candidates {
             if let Ok(Ok(responses)) = timeout(OP_TIMEOUT * 2, checked_command(s, cmd)).await {
@@ -1504,10 +1510,27 @@ fn folder_role(path: &str, leaf: &str, attrs: &[NameAttribute]) -> &'static str 
         }
     }
     let l = leaf.to_lowercase();
-    match l.as_str() {
-        "sent" | "sent messages" | "sent items" | "sent mail" | "已发送" | "已发送邮件" => {
-            "sent"
+    let is_gmail_ns = path
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("[gmail]/"))
+        || path
+            .get(..14)
+            .is_some_and(|p| p.eq_ignore_ascii_case("[google mail]/"));
+    if is_gmail_ns {
+        match l.as_str() {
+            "starred" | "已加星标" => return "starred",
+            "important" | "重要" => return "important",
+            "sent mail" | "已发邮件" | "已发送" => return "sent",
+            "all mail" | "所有邮件" => return "all",
+            "drafts" | "草稿" => return "drafts",
+            "spam" | "垃圾邮件" => return "junk",
+            "trash" | "bin" | "已删除邮件" | "已删除" => return "trash",
+            _ => {}
         }
+    }
+    match l.as_str() {
+        "sent" | "sent messages" | "sent items" | "sent mail" | "已发邮件" | "已发送"
+        | "已发送邮件" => "sent",
         "drafts" | "draft" | "草稿箱" | "草稿" => "drafts",
         "trash" | "deleted" | "deleted messages" | "deleted items" | "已删除" | "已删除邮件" => {
             "trash"
@@ -2700,6 +2723,128 @@ mod tests {
         assert_eq!(all_status.messages, 1);
         assert_eq!(all_status.uid_next, Some(2));
         assert!(all_status.highest_modseq.unwrap_or(0) >= 2);
+    }
+
+    #[tokio::test]
+    async fn list_status_requests_special_use_and_localized_gmail_folders_map_cleanly_with_fallback()
+     {
+        // 1. RFC 6154 server: extended LIST must request `SPECIAL-USE` so non-Gmail-named
+        // mailboxes with `\Flagged` / `\Important` attributes still receive special-use roles.
+        let rfc6154_server = crate::test_imap::state(
+            "CONDSTORE LIST-STATUS",
+            &[("INBOX", 1), ("CustomFlagged", 2), ("CustomImportant", 3)],
+        );
+        {
+            let mut st = rfc6154_server.lock().unwrap();
+            st.set_mailbox_attrs("CustomFlagged", &["\\HasNoChildren", "\\Flagged"]);
+            st.set_mailbox_attrs("CustomImportant", &["\\HasNoChildren", "\\Important"]);
+        }
+        let mut s1 = crate::test_imap::session(rfc6154_server.clone()).await;
+        let caps1 = server_caps(&mut s1).await.unwrap();
+        let (folders1, _) = list_folders_with_status_info(&mut s1, Some(caps1))
+            .await
+            .unwrap();
+        let cmds1 = rfc6154_server.lock().unwrap().commands.clone();
+        assert!(
+            cmds1.iter().any(|c| {
+                c == "LIST \"\" \"*\" RETURN (SPECIAL-USE STATUS (MESSAGES UIDVALIDITY UIDNEXT HIGHESTMODSEQ))"
+            }),
+            "expected SPECIAL-USE in first LIST-STATUS command: {cmds1:?}"
+        );
+        assert_eq!(
+            folders1
+                .iter()
+                .find(|f| f.path == "CustomFlagged")
+                .map(|f| (f.role.as_str(), f.name.as_str())),
+            Some(("starred", "已加星标"))
+        );
+        assert_eq!(
+            folders1
+                .iter()
+                .find(|f| f.path == "CustomImportant")
+                .map(|f| (f.role.as_str(), f.name.as_str())),
+            Some(("important", "重要"))
+        );
+
+        // 2. Non-RFC-6154 server rejecting `SPECIAL-USE` falls back to `RETURN (STATUS (...))`,
+        // and `[Gmail]/` localized mUTF-7 leaves map cleanly without hijacking top-level folders.
+        let fallback_server = crate::test_imap::state(
+            "CONDSTORE LIST-STATUS",
+            &[
+                ("INBOX", 1),
+                ("[Gmail]/&YkBnCZCuTvY-", 12),
+                ("[Gmail]/&XfJSoGYfaAc-", 13),
+                ("[Gmail]/&kc2JgQ-", 14),
+                ("[Gmail]/&XfJT0ZCuTvY-", 15),
+                ("[Gmail]/&g0l6Pw-", 16),
+                ("[Gmail]/&V4NXPpCuTvY-", 17),
+                ("[Gmail]/&XfJSIJZkkK5O9g-", 18),
+                ("&kc2JgQ-", 19),
+                ("&XfJSoGYfaAc-", 20),
+            ],
+        );
+        {
+            let mut st = fallback_server.lock().unwrap();
+            st.reject_special_use_return = true;
+            st.add("[Gmail]/&YkBnCZCuTvY-", "Subject: a\r\n\r\nbody", &[]);
+        }
+        let mut s2 = crate::test_imap::session(fallback_server.clone()).await;
+        let caps2 = server_caps(&mut s2).await.unwrap();
+        let (folders2, statuses2) = list_folders_with_status_info(&mut s2, Some(caps2))
+            .await
+            .unwrap();
+        let cmds2 = fallback_server.lock().unwrap().commands.clone();
+        assert!(
+            cmds2.iter().any(|c| {
+                c == "LIST \"\" \"*\" RETURN (STATUS (MESSAGES UIDVALIDITY UIDNEXT HIGHESTMODSEQ))"
+            }),
+            "expected graceful fallback to RETURN (STATUS (...)): {cmds2:?}"
+        );
+        let role_of = |path: &str| {
+            folders2
+                .iter()
+                .find(|f| f.path == path)
+                .map(|f| (f.role.as_str(), f.name.as_str()))
+        };
+        assert_eq!(role_of("[Gmail]/&YkBnCZCuTvY-"), Some(("all", "所有邮件")));
+        assert_eq!(
+            role_of("[Gmail]/&XfJSoGYfaAc-"),
+            Some(("starred", "已加星标"))
+        );
+        assert_eq!(role_of("[Gmail]/&kc2JgQ-"), Some(("important", "重要")));
+        assert_eq!(role_of("[Gmail]/&XfJT0ZCuTvY-"), Some(("sent", "已发送")));
+        assert_eq!(role_of("[Gmail]/&g0l6Pw-"), Some(("drafts", "草稿")));
+        assert_eq!(role_of("[Gmail]/&V4NXPpCuTvY-"), Some(("junk", "垃圾邮件")));
+        assert_eq!(
+            role_of("[Gmail]/&XfJSIJZkkK5O9g-"),
+            Some(("trash", "已删除"))
+        );
+        assert_eq!(
+            role_of("&kc2JgQ-"),
+            Some(("other", "重要")),
+            "non-Gmail folder named 重要 must remain other"
+        );
+        assert_eq!(
+            role_of("&XfJSoGYfaAc-"),
+            Some(("other", "已加星标")),
+            "non-Gmail folder named 已加星标 must remain other"
+        );
+        let all_st = statuses2
+            .iter()
+            .find(|st| st.folder == "[Gmail]/&YkBnCZCuTvY-")
+            .unwrap();
+        assert_eq!(all_st.messages, 1);
+        assert!(all_st.highest_modseq.unwrap_or(0) >= 2);
+
+        // `[Google Mail]/` namespace prefix is also recognized case-insensitively.
+        assert_eq!(
+            folder_role("[Google Mail]/Starred", "Starred", &[]),
+            "starred"
+        );
+        assert_eq!(
+            folder_role("[google mail]/Important", "Important", &[]),
+            "important"
+        );
     }
 
     #[tokio::test]

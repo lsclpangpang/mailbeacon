@@ -51,6 +51,8 @@ pub struct ServerState {
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
+    /// Simulate a LIST-STATUS server that rejects RFC 6154 `SPECIAL-USE` in `RETURN (...)`.
+    pub reject_special_use_return: bool,
 }
 
 pub type Shared = Arc<Mutex<ServerState>>;
@@ -77,6 +79,7 @@ pub fn state(capabilities: &str, mailboxes: &[(&str, u32)]) -> Shared {
         stall_fetch_over: None,
         stall_bodies: Vec::new(),
         pause_reply: None,
+        reject_special_use_return: false,
     }))
 }
 
@@ -490,9 +493,13 @@ async fn serve(stream: DuplexStream, state: Shared) {
             let st = state.lock().unwrap();
             let condstore = has_cap(&st.capabilities, "CONDSTORE");
             let list_status = has_cap(&st.capabilities, "LIST-STATUS");
-            let is_return_status = upper.contains("RETURN (STATUS");
+            let is_extended_list = upper.contains(" RETURN (");
+            let is_return_status = is_extended_list && upper.contains("STATUS (");
+            let is_return_special_use = is_extended_list && upper.contains("SPECIAL-USE");
             if is_return_status && !list_status {
                 format!("{tag} BAD LIST-STATUS not supported\r\n")
+            } else if is_return_special_use && st.reject_special_use_return {
+                format!("{tag} BAD SPECIAL-USE return option not supported\r\n")
             } else {
                 let status_items = if is_return_status {
                     command
@@ -514,7 +521,29 @@ async fn serve(stream: DuplexStream, state: Shared) {
                     let mut reply = String::new();
                     for mailbox in &st.mailboxes {
                         let name = mailbox.name.replace('\\', "\\\\").replace('"', "\\\"");
-                        let attrs = mailbox.attrs.join(" ");
+                        // RFC 6154 §5.2: extended LIST omits special-use attributes unless
+                        // `SPECIAL-USE` is explicitly requested in `RETURN (...)`.
+                        let attrs = mailbox
+                            .attrs
+                            .iter()
+                            .filter(|a| {
+                                !is_extended_list
+                                    || is_return_special_use
+                                    || !matches!(
+                                        a.to_ascii_lowercase().as_str(),
+                                        "\\all"
+                                            | "\\archive"
+                                            | "\\drafts"
+                                            | "\\flagged"
+                                            | "\\important"
+                                            | "\\junk"
+                                            | "\\sent"
+                                            | "\\trash"
+                                    )
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(" ");
                         reply.push_str(&format!("* LIST ({attrs}) \"/\" \"{name}\"\r\n"));
                         if is_return_status
                             && !mailbox
