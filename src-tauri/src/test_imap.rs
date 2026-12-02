@@ -12,6 +12,10 @@ pub struct StoredMessage {
     pub uid: u32,
     pub raw: Vec<u8>,
     pub flags: Vec<String>,
+    pub gm_msgid: Option<u64>,
+    pub gm_thrid: Option<u64>,
+    pub gm_labels: Vec<String>,
+    pub modseq: u64,
 }
 
 #[derive(Default)]
@@ -19,6 +23,8 @@ pub struct Mailbox {
     pub name: String,
     pub validity: u32,
     pub next_uid: u32,
+    pub highest_modseq: u64,
+    pub attrs: Vec<String>,
     pub messages: Vec<StoredMessage>,
 }
 
@@ -45,6 +51,8 @@ pub struct ServerState {
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
+    /// Simulate a LIST-STATUS server that rejects RFC 6154 `SPECIAL-USE` in `RETURN (...)`.
+    pub reject_special_use_return: bool,
 }
 
 pub type Shared = Arc<Mutex<ServerState>>;
@@ -57,6 +65,8 @@ pub fn state(capabilities: &str, mailboxes: &[(&str, u32)]) -> Shared {
                 name: name.to_string(),
                 validity: *validity,
                 next_uid: 1,
+                highest_modseq: 1,
+                attrs: Vec::new(),
                 messages: Vec::new(),
             })
             .collect(),
@@ -69,6 +79,7 @@ pub fn state(capabilities: &str, mailboxes: &[(&str, u32)]) -> Shared {
         stall_fetch_over: None,
         stall_bodies: Vec::new(),
         pause_reply: None,
+        reject_special_use_return: false,
     }))
 }
 
@@ -84,12 +95,52 @@ impl ServerState {
         let mb = self.mailbox(mailbox);
         let uid = mb.next_uid;
         mb.next_uid += 1;
+        mb.highest_modseq += 1;
+        let modseq = mb.highest_modseq;
         mb.messages.push(StoredMessage {
             uid,
             raw: raw.as_bytes().to_vec(),
             flags: flags.iter().map(|f| f.to_string()).collect(),
+            gm_msgid: None,
+            gm_thrid: None,
+            gm_labels: Vec::new(),
+            modseq,
         });
         uid
+    }
+
+    pub fn add_gmail(
+        &mut self,
+        mailbox: &str,
+        raw: &str,
+        flags: &[&str],
+        gm_msgid: u64,
+        gm_thrid: u64,
+        labels: &[&str],
+    ) -> u32 {
+        let mb = self.mailbox(mailbox);
+        let uid = mb.next_uid;
+        mb.next_uid += 1;
+        mb.highest_modseq += 1;
+        let modseq = mb.highest_modseq;
+        mb.messages.push(StoredMessage {
+            uid,
+            raw: raw.as_bytes().to_vec(),
+            flags: flags.iter().map(|f| f.to_string()).collect(),
+            gm_msgid: Some(gm_msgid),
+            gm_thrid: Some(gm_thrid),
+            gm_labels: labels
+                .iter()
+                .map(|l| crate::imap::normalize_gmail_label(l))
+                .collect(),
+            modseq,
+        });
+        uid
+    }
+
+    pub fn set_mailbox_attrs(&mut self, mailbox: &str, attrs: &[&str]) {
+        let mb = self.mailbox(mailbox);
+        mb.attrs = attrs.iter().map(|a| a.to_string()).collect();
     }
 }
 
@@ -174,9 +225,126 @@ fn search_tokens(query: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// 只支持测试用到的条件：ALL、UNDELETED、UNSEEN、FLAGGED、HEADER 名字 值、FROM/TO/SUBJECT/TEXT 值、CHARSET、OR a b。
+fn has_cap(caps: &str, cap: &str) -> bool {
+    caps.split_whitespace().any(|c| c.eq_ignore_ascii_case(cap))
+}
+
+fn parse_paren_tokens(input: &str) -> Vec<String> {
+    let inner = input
+        .split_once('(')
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(inner, _)| inner)
+        .unwrap_or("");
+    let mut out = Vec::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+        } else if c == '"' {
+            chars.next();
+            let mut word = String::new();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '\\' => {
+                        if let Some(esc) = chars.next() {
+                            word.push(esc);
+                        }
+                    }
+                    '"' => break,
+                    other => word.push(other),
+                }
+            }
+            out.push(word);
+        } else {
+            let mut word = String::new();
+            while let Some(&ch) = chars.peek() {
+                if ch.is_whitespace() {
+                    break;
+                }
+                word.push(ch);
+                chars.next();
+            }
+            out.push(word);
+        }
+    }
+    out
+}
+
+fn format_gmail_wire_labels(labels: &[String]) -> String {
+    labels
+        .iter()
+        .map(|l| {
+            // 模拟真实 Gmail：`\Inbox` / `\Starred` 可不带引号，`\Important` 及含空格/非标准标签带引号并转义 `\`
+            if matches!(l.as_str(), "\\Inbox" | "\\Starred") {
+                l.clone()
+            } else {
+                format!("\"{}\"", l.replace('\\', "\\\\").replace('"', "\\\""))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn parse_changed_since(upper: &str) -> Option<u64> {
+    let idx = upper.find("CHANGEDSINCE")?;
+    let rest = &upper[idx + "CHANGEDSINCE".len()..];
+    rest.trim_start()
+        .trim_end_matches(')')
+        .split_whitespace()
+        .next()?
+        .trim_end_matches(')')
+        .parse()
+        .ok()
+}
+
+fn format_status_items(
+    mb: &Mailbox,
+    requested: &[String],
+    condstore: bool,
+) -> Result<String, &'static str> {
+    if requested.is_empty() {
+        return Ok(format!(
+            "UIDNEXT {} UIDVALIDITY {}",
+            mb.next_uid, mb.validity
+        ));
+    }
+    let mut parts = Vec::new();
+    for item in requested {
+        match item.to_ascii_uppercase().as_str() {
+            "MESSAGES" => parts.push(format!("MESSAGES {}", mb.messages.len())),
+            "UNSEEN" => {
+                let unseen = mb
+                    .messages
+                    .iter()
+                    .filter(|m| {
+                        !m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen"))
+                            && !m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted"))
+                    })
+                    .count();
+                parts.push(format!("UNSEEN {unseen}"));
+            }
+            "UIDNEXT" => parts.push(format!("UIDNEXT {}", mb.next_uid)),
+            "UIDVALIDITY" => parts.push(format!("UIDVALIDITY {}", mb.validity)),
+            "HIGHESTMODSEQ" => {
+                if !condstore {
+                    return Err("HIGHESTMODSEQ requires CONDSTORE");
+                }
+                parts.push(format!("HIGHESTMODSEQ {}", mb.highest_modseq.max(1)));
+            }
+            _ => return Err("unsupported STATUS attribute"),
+        }
+    }
+    Ok(parts.join(" "))
+}
+
+/// 只支持测试用到的条件：ALL、UNDELETED、UNSEEN、FLAGGED、UID 集合、HEADER 名字 值、FROM/TO/SUBJECT/TEXT 值、CHARSET、OR a b。
 /// 不认识的条件返回 None（服务器回 BAD），免得测试误以为服务器支持。
-fn search_matches(tokens: &[String], pos: &mut usize, m: &StoredMessage) -> Option<bool> {
+fn search_matches(
+    tokens: &[String],
+    pos: &mut usize,
+    m: &StoredMessage,
+    max_uid: u32,
+) -> Option<bool> {
     let has = |flag: &str| m.flags.iter().any(|f| f == flag);
     let word = tokens.get(*pos)?.to_ascii_uppercase();
     *pos += 1;
@@ -185,9 +353,14 @@ fn search_matches(tokens: &[String], pos: &mut usize, m: &StoredMessage) -> Opti
         "UNDELETED" => !has("\\Deleted"),
         "UNSEEN" => !has("\\Seen"),
         "FLAGGED" => has("\\Flagged"),
+        "UID" => {
+            let set = tokens.get(*pos)?;
+            *pos += 1;
+            uid_set_in(set, max_uid).contains(&m.uid)
+        }
         "OR" => {
-            let a = search_matches(tokens, pos, m)?;
-            let b = search_matches(tokens, pos, m)?;
+            let a = search_matches(tokens, pos, m, max_uid)?;
+            let b = search_matches(tokens, pos, m, max_uid)?;
             a || b
         }
         "CHARSET" => {
@@ -318,23 +491,95 @@ async fn serve(stream: DuplexStream, state: Shared) {
             format!("* CAPABILITY IMAP4rev1 {caps}\r\n{tag} OK done\r\n")
         } else if upper.starts_with("LIST ") {
             let st = state.lock().unwrap();
-            let mut reply = String::new();
-            for mailbox in &st.mailboxes {
-                let name = mailbox.name.replace('\\', "\\\\").replace('"', "\\\"");
-                reply.push_str(&format!("* LIST () \"/\" \"{name}\"\r\n"));
+            let condstore = has_cap(&st.capabilities, "CONDSTORE");
+            let list_status = has_cap(&st.capabilities, "LIST-STATUS");
+            let is_extended_list = upper.contains(" RETURN (");
+            let is_return_status = is_extended_list && upper.contains("STATUS (");
+            let is_return_special_use = is_extended_list && upper.contains("SPECIAL-USE");
+            if is_return_status && !list_status {
+                format!("{tag} BAD LIST-STATUS not supported\r\n")
+            } else if is_return_special_use && st.reject_special_use_return {
+                format!("{tag} BAD SPECIAL-USE return option not supported\r\n")
+            } else {
+                let status_items = if is_return_status {
+                    command
+                        .to_ascii_uppercase()
+                        .find("STATUS")
+                        .map(|idx| parse_paren_tokens(&command[idx..]))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if is_return_status
+                    && status_items
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case("HIGHESTMODSEQ"))
+                    && !condstore
+                {
+                    format!("{tag} BAD HIGHESTMODSEQ requires CONDSTORE\r\n")
+                } else {
+                    let mut reply = String::new();
+                    for mailbox in &st.mailboxes {
+                        let name = mailbox.name.replace('\\', "\\\\").replace('"', "\\\"");
+                        // RFC 6154 §5.2: extended LIST omits special-use attributes unless
+                        // `SPECIAL-USE` is explicitly requested in `RETURN (...)`.
+                        let attrs = mailbox
+                            .attrs
+                            .iter()
+                            .filter(|a| {
+                                !is_extended_list
+                                    || is_return_special_use
+                                    || !matches!(
+                                        a.to_ascii_lowercase().as_str(),
+                                        "\\all"
+                                            | "\\archive"
+                                            | "\\drafts"
+                                            | "\\flagged"
+                                            | "\\important"
+                                            | "\\junk"
+                                            | "\\sent"
+                                            | "\\trash"
+                                    )
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        reply.push_str(&format!("* LIST ({attrs}) \"/\" \"{name}\"\r\n"));
+                        if is_return_status
+                            && !mailbox
+                                .attrs
+                                .iter()
+                                .any(|a| a.eq_ignore_ascii_case("\\Noselect"))
+                            && let Ok(st_line) =
+                                format_status_items(mailbox, &status_items, condstore)
+                        {
+                            reply.push_str(&format!("* STATUS \"{name}\" ({st_line})\r\n"));
+                        }
+                    }
+                    reply.push_str(&format!("{tag} OK listed\r\n"));
+                    reply
+                }
             }
-            reply.push_str(&format!("{tag} OK listed\r\n"));
-            reply
         } else if upper.starts_with("SELECT") || upper.starts_with("EXAMINE") {
             let name = command
                 .split_once(' ')
-                .map(|(_, n)| n.trim_matches('"').to_string())
+                .map(|(_, n)| {
+                    n.trim_matches('"')
+                        .replace("\\\"", "\"")
+                        .replace("\\\\", "\\")
+                })
                 .unwrap_or_default();
             let mut st = state.lock().unwrap();
+            let condstore = has_cap(&st.capabilities, "CONDSTORE");
             match st.mailboxes.iter().find(|m| m.name == name) {
                 Some(mb) => {
+                    let modseq_line = if condstore {
+                        format!("* OK [HIGHESTMODSEQ {}] ok\r\n", mb.highest_modseq.max(1))
+                    } else {
+                        String::new()
+                    };
                     let reply = format!(
-                        "* {} EXISTS\r\n* OK [UIDVALIDITY {}] ok\r\n* OK [UIDNEXT {}] ok\r\n{tag} OK [READ-WRITE] selected\r\n",
+                        "* {} EXISTS\r\n* OK [UIDVALIDITY {}] ok\r\n* OK [UIDNEXT {}] ok\r\n{modseq_line}{tag} OK [READ-WRITE] selected\r\n",
                         mb.messages.len(),
                         mb.validity,
                         mb.next_uid
@@ -373,7 +618,17 @@ async fn serve(stream: DuplexStream, state: Shared) {
             let mb = st.mailbox(&name);
             let uid = mb.next_uid;
             mb.next_uid += 1;
-            mb.messages.push(StoredMessage { uid, raw, flags });
+            mb.highest_modseq += 1;
+            let modseq = mb.highest_modseq;
+            mb.messages.push(StoredMessage {
+                uid,
+                raw,
+                flags,
+                gm_msgid: None,
+                gm_thrid: None,
+                gm_labels: Vec::new(),
+                modseq,
+            });
             if caps.contains("UIDPLUS") {
                 format!("{tag} OK [APPENDUID {} {uid}] appended\r\n", mb.validity)
             } else {
@@ -383,6 +638,7 @@ async fn serve(stream: DuplexStream, state: Shared) {
             let mut st = state.lock().unwrap();
             let name = selected.clone().unwrap_or_default();
             let mb = st.mailbox(&name);
+            let max_uid = mb.messages.iter().map(|m| m.uid).max().unwrap_or(0);
             let query = command["UID SEARCH".len()..].trim().to_string();
             match search_tokens(&query).and_then(|tokens| {
                 let mut uids = Vec::new();
@@ -390,7 +646,7 @@ async fn serve(stream: DuplexStream, state: Shared) {
                     let mut pos = 0;
                     let mut all = true;
                     while pos < tokens.len() {
-                        all &= search_matches(&tokens, &mut pos, m)?;
+                        all &= search_matches(&tokens, &mut pos, m, max_uid)?;
                     }
                     if all {
                         uids.push(m.uid);
@@ -410,29 +666,66 @@ async fn serve(stream: DuplexStream, state: Shared) {
             }
         } else if upper.starts_with("UID STORE") {
             let parts: Vec<&str> = command.split_whitespace().collect();
-            let set = uid_set(parts.get(2).copied().unwrap_or(""));
-            let flags: Vec<String> = command
-                .split_once('(')
-                .and_then(|(_, rest)| rest.split_once(')'))
-                .map(|(f, _)| f.split_whitespace().map(str::to_string).collect())
-                .unwrap_or_default();
+            let op = parts.get(3).copied().unwrap_or("");
+            let op_upper = op.to_ascii_uppercase();
             let mut st = state.lock().unwrap();
-            let name = selected.clone().unwrap_or_default();
-            for m in st
-                .mailbox(&name)
-                .messages
-                .iter_mut()
-                .filter(|m| set.contains(&m.uid))
-            {
-                for f in &flags {
-                    if parts.get(3).is_some_and(|op| op.starts_with('-')) {
-                        m.flags.retain(|old| !old.eq_ignore_ascii_case(f));
-                    } else if !m.flags.contains(f) {
-                        m.flags.push(f.clone());
+            if op_upper.contains("X-GM-LABELS") && !has_cap(&st.capabilities, "X-GM-EXT-1") {
+                format!("{tag} BAD X-GM-EXT-1 not supported\r\n")
+            } else {
+                let name = selected.clone().unwrap_or_default();
+                let mb = st.mailbox(&name);
+                let max = mb.messages.iter().map(|m| m.uid).max().unwrap_or(0);
+                let set = uid_set_in(parts.get(2).copied().unwrap_or(""), max);
+                let items = parse_paren_tokens(&command);
+                if op_upper.contains("X-GM-LABELS") {
+                    for m in mb.messages.iter_mut().filter(|m| set.contains(&m.uid)) {
+                        for raw_label in &items {
+                            let label = crate::imap::normalize_gmail_label(raw_label);
+                            if op_upper.starts_with('-') {
+                                m.gm_labels.retain(|old| old != &label);
+                                if label == "\\Starred" {
+                                    m.flags.retain(|old| !old.eq_ignore_ascii_case("\\Flagged"));
+                                }
+                            } else {
+                                if !m.gm_labels.contains(&label) {
+                                    m.gm_labels.push(label.clone());
+                                }
+                                if label == "\\Starred"
+                                    && !m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Flagged"))
+                                {
+                                    m.flags.push("\\Flagged".into());
+                                }
+                            }
+                        }
+                        mb.highest_modseq += 1;
+                        m.modseq = mb.highest_modseq;
+                    }
+                } else {
+                    for m in mb.messages.iter_mut().filter(|m| set.contains(&m.uid)) {
+                        for f in &items {
+                            if op_upper.starts_with('-') {
+                                m.flags.retain(|old| !old.eq_ignore_ascii_case(f));
+                                if m.gm_msgid.is_some() && f.eq_ignore_ascii_case("\\Flagged") {
+                                    m.gm_labels.retain(|l| l != "\\Starred");
+                                }
+                            } else {
+                                if !m.flags.iter().any(|old| old.eq_ignore_ascii_case(f)) {
+                                    m.flags.push(f.clone());
+                                }
+                                if m.gm_msgid.is_some()
+                                    && f.eq_ignore_ascii_case("\\Flagged")
+                                    && !m.gm_labels.iter().any(|l| l == "\\Starred")
+                                {
+                                    m.gm_labels.push("\\Starred".into());
+                                }
+                            }
+                        }
+                        mb.highest_modseq += 1;
+                        m.modseq = mb.highest_modseq;
                     }
                 }
+                format!("{tag} OK stored\r\n")
             }
-            format!("{tag} OK stored\r\n")
         } else if upper.starts_with("UID MOVE") || upper.starts_with("UID COPY") {
             // UID MOVE|COPY set "target"
             let set = uid_set(command.split_whitespace().nth(2).unwrap_or(""));
@@ -443,9 +736,11 @@ async fn serve(stream: DuplexStream, state: Shared) {
             let omit_copyuid = st.omit_copyuid;
             if st.vanish_before_move {
                 let name = selected.clone().unwrap_or_default();
-                st.mailbox(&name).messages.retain(|m| !set.contains(&m.uid));
+                let src = st.mailbox(&name);
+                src.messages.retain(|m| !set.contains(&m.uid));
+                src.highest_modseq += 1;
             }
-            if moving && !caps.contains("MOVE") {
+            if moving && !has_cap(&caps, "MOVE") {
                 format!("{tag} BAD MOVE not supported\r\n")
             } else if !st.mailboxes.iter().any(|m| m.name == target) {
                 format!("{tag} NO [TRYCREATE] no such mailbox\r\n")
@@ -459,7 +754,9 @@ async fn serve(stream: DuplexStream, state: Shared) {
                     .cloned()
                     .collect();
                 if moving {
-                    st.mailbox(&name).messages.retain(|m| !set.contains(&m.uid));
+                    let src = st.mailbox(&name);
+                    src.messages.retain(|m| !set.contains(&m.uid));
+                    src.highest_modseq += 1;
                 }
                 let dest = st.mailbox(&target);
                 let copied_from = picked.iter().map(|m| m.uid.to_string()).collect::<Vec<_>>();
@@ -468,9 +765,11 @@ async fn serve(stream: DuplexStream, state: Shared) {
                     m.uid = dest.next_uid;
                     copied_to.push(m.uid.to_string());
                     dest.next_uid += 1;
+                    dest.highest_modseq += 1;
+                    m.modseq = dest.highest_modseq;
                     dest.messages.push(m);
                 }
-                if caps.contains("UIDPLUS") && !copied_from.is_empty() && !omit_copyuid {
+                if has_cap(&caps, "UIDPLUS") && !copied_from.is_empty() && !omit_copyuid {
                     format!(
                         "{tag} OK [COPYUID {} {} {}] done\r\n",
                         dest.validity,
@@ -485,20 +784,59 @@ async fn serve(stream: DuplexStream, state: Shared) {
             let set = uid_set(command.split_whitespace().nth(2).unwrap_or(""));
             let mut st = state.lock().unwrap();
             let name = selected.clone().unwrap_or_default();
-            st.mailbox(&name)
-                .messages
+            let mb = st.mailbox(&name);
+            mb.messages
                 .retain(|m| !(set.contains(&m.uid) && m.flags.iter().any(|f| f == "\\Deleted")));
+            mb.highest_modseq += 1;
             format!("{tag} OK expunged\r\n")
         } else if upper.starts_with("STATUS") {
-            let name = command.split('"').nth(1).unwrap_or_default().to_string();
+            let rest = command["STATUS".len()..].trim();
+            let name = if let Some(stripped) = rest.strip_prefix('"') {
+                let mut out = String::new();
+                let mut chars = stripped.chars();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' => {
+                            if let Some(esc) = chars.next() {
+                                out.push(esc);
+                            }
+                        }
+                        '"' => break,
+                        other => out.push(other),
+                    }
+                }
+                out
+            } else {
+                rest.split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let requested = parse_paren_tokens(&command);
             let st = state.lock().unwrap();
+            let condstore = has_cap(&st.capabilities, "CONDSTORE");
             match st.mailboxes.iter().find(|m| m.name == name) {
-                Some(mb) => format!(
-                    "* STATUS \"{name}\" (UIDNEXT {} UIDVALIDITY {})\r\n{tag} OK status\r\n",
-                    mb.next_uid, mb.validity
-                ),
+                Some(mb) => match format_status_items(mb, &requested, condstore) {
+                    Ok(items) => {
+                        let quoted_name = name.replace('\\', "\\\\").replace('"', "\\\"");
+                        format!("* STATUS \"{quoted_name}\" ({items})\r\n{tag} OK status\r\n")
+                    }
+                    Err(reason) => format!("{tag} BAD {reason}\r\n"),
+                },
                 None => format!("{tag} NO no such mailbox\r\n"),
             }
+        } else if upper.starts_with("UID FETCH")
+            && (upper.contains("X-GM-MSGID")
+                || upper.contains("X-GM-THRID")
+                || upper.contains("X-GM-LABELS"))
+            && !has_cap(&state.lock().unwrap().capabilities, "X-GM-EXT-1")
+        {
+            format!("{tag} BAD X-GM-EXT-1 not supported\r\n")
+        } else if upper.starts_with("UID FETCH")
+            && (upper.contains("MODSEQ") || upper.contains("CHANGEDSINCE"))
+            && !has_cap(&state.lock().unwrap().capabilities, "CONDSTORE")
+        {
+            format!("{tag} BAD CONDSTORE not supported\r\n")
         } else if upper.starts_with("UID FETCH")
             && upper.contains("RFC822.SIZE")
             && !upper.contains("BODY")
@@ -535,26 +873,56 @@ async fn serve(stream: DuplexStream, state: Shared) {
             && upper.contains("FLAGS")
             && !upper.contains("BODY")
         {
-            // 只问标记：UID FETCH set (UID FLAGS)
+            // 只问标记：UID FETCH set (UID FLAGS [X-GM-MSGID X-GM-LABELS MODSEQ]) [(CHANGEDSINCE n)]
             let mut st = state.lock().unwrap();
             let name = selected.clone().unwrap_or_default();
             let mb = st.mailbox(&name);
             let max = mb.messages.iter().map(|m| m.uid).max().unwrap_or(0);
             let set = uid_set_in(command.split_whitespace().nth(2).unwrap_or(""), max);
+            let changed_since = parse_changed_since(&upper);
+            let want_gm_msgid = upper.contains("X-GM-MSGID");
+            let want_gm_thrid = upper.contains("X-GM-THRID");
+            let want_gm_labels = upper.contains("X-GM-LABELS");
+            let want_modseq = upper.contains("MODSEQ");
             let mut out = String::new();
             for (i, m) in mb.messages.iter().enumerate() {
-                if set.contains(&m.uid) {
-                    out.push_str(&format!(
-                        "* {} FETCH (UID {} FLAGS ({}))\r\n",
-                        i + 1,
-                        m.uid,
-                        m.flags.join(" ")
+                if !set.contains(&m.uid) {
+                    continue;
+                }
+                if changed_since.is_some_and(|since| m.modseq <= since) {
+                    continue;
+                }
+                let mut extra = String::new();
+                if want_gm_msgid && let Some(id) = m.gm_msgid {
+                    extra.push_str(&format!(" X-GM-MSGID {id}"));
+                }
+                if want_gm_thrid && let Some(tid) = m.gm_thrid {
+                    extra.push_str(&format!(" X-GM-THRID {tid}"));
+                }
+                if want_gm_labels && m.gm_msgid.is_some() {
+                    extra.push_str(&format!(
+                        " X-GM-LABELS ({})",
+                        format_gmail_wire_labels(&m.gm_labels)
                     ));
                 }
+                if want_modseq {
+                    extra.push_str(&format!(" MODSEQ ({})", m.modseq.max(1)));
+                }
+                out.push_str(&format!(
+                    "* {} FETCH (UID {} FLAGS ({}){extra})\r\n",
+                    i + 1,
+                    m.uid,
+                    m.flags.join(" ")
+                ));
             }
             format!("{out}{tag} OK fetched\r\n")
         } else if upper.starts_with("UID FETCH") {
             let header_only = upper.contains("BODY.PEEK[HEADER]");
+            let want_gm_msgid = upper.contains("X-GM-MSGID");
+            let want_gm_thrid = upper.contains("X-GM-THRID");
+            let want_gm_labels = upper.contains("X-GM-LABELS");
+            let want_modseq = upper.contains("MODSEQ");
+            let changed_since = parse_changed_since(&upper);
             let out = {
                 let mut st = state.lock().unwrap();
                 let name = selected.clone().unwrap_or_default();
@@ -583,6 +951,25 @@ async fn serve(stream: DuplexStream, state: Shared) {
                         if !set.contains(&m.uid) {
                             continue;
                         }
+                        if changed_since.is_some_and(|since| m.modseq <= since) {
+                            continue;
+                        }
+                        let mut extra = String::new();
+                        if want_gm_msgid && let Some(id) = m.gm_msgid {
+                            extra.push_str(&format!(" X-GM-MSGID {id}"));
+                        }
+                        if want_gm_thrid && let Some(tid) = m.gm_thrid {
+                            extra.push_str(&format!(" X-GM-THRID {tid}"));
+                        }
+                        if want_gm_labels && m.gm_msgid.is_some() {
+                            extra.push_str(&format!(
+                                " X-GM-LABELS ({})",
+                                format_gmail_wire_labels(&m.gm_labels)
+                            ));
+                        }
+                        if want_modseq {
+                            extra.push_str(&format!(" MODSEQ ({})", m.modseq.max(1)));
+                        }
                         let body: Vec<u8> = if header_only {
                             let text = String::from_utf8_lossy(&m.raw);
                             let head = text.split("\r\n\r\n").next().unwrap_or("");
@@ -592,7 +979,7 @@ async fn serve(stream: DuplexStream, state: Shared) {
                         };
                         out.extend_from_slice(
                             format!(
-                                "* {} FETCH (UID {} FLAGS ({}) INTERNALDATE \"{}\" {} {{{}}}\r\n",
+                                "* {} FETCH (UID {} FLAGS ({}) INTERNALDATE \"{}\"{extra} {} {{{}}}\r\n",
                                 i + 1,
                                 m.uid,
                                 m.flags.join(" "),

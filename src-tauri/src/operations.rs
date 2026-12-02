@@ -23,12 +23,24 @@ pub struct Request {
     pub target: Option<String>,
     #[serde(default)]
     pub permanent_confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_folder: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GmailLabelUndo {
+    #[serde(default)]
+    pub add: Vec<String>,
+    #[serde(default)]
+    pub remove: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Undo {
     pub destination: MessageRef,
     pub original: MessageRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gmail_label_delta: Option<GmailLabelUndo>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +51,10 @@ pub struct ItemResult {
     pub undo: Option<Undo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flags_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affected_folders: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_revisions: Option<HashMap<String, u64>>,
 }
 impl ItemResult {
     fn new(source: &MessageRef, status: &str, message: impl ToString) -> Self {
@@ -48,6 +64,8 @@ impl ItemResult {
             message: message.to_string(),
             undo: None,
             flags_revision: None,
+            affected_folders: None,
+            folder_revisions: None,
         }
     }
 }
@@ -251,6 +269,7 @@ struct Reply {
 struct BatchReply {
     mappings: Option<(u32, HashMap<u32, u32>)>,
     flags_by_uid: HashMap<u32, Vec<String>>,
+    gm_labels_by_uid: HashMap<u32, Vec<String>>,
 }
 
 // Preserve tagged AND untagged COPYUID, but only after the matching tagged OK.
@@ -310,6 +329,17 @@ async fn batch_command<T: Stream>(
                             })
                             .unwrap_or_default();
                         reply.flags_by_uid.insert(uid, flags);
+                        if let Some(gm_labels) = attrs.iter().find_map(|a| match a {
+                            AttributeValue::GmailLabels(labels) => Some(
+                                labels
+                                    .iter()
+                                    .map(|l| imap::normalize_gmail_label(l))
+                                    .collect::<Vec<_>>(),
+                            ),
+                            _ => None,
+                        }) {
+                            reply.gm_labels_by_uid.insert(uid, gm_labels);
+                        }
                     }
                 }
                 _ => {}
@@ -483,6 +513,7 @@ async fn mutate<T: Stream>(
                     uid,
                     ..source.clone()
                 },
+                gmail_label_delta: None,
             }))
     }
     .await;
@@ -538,12 +569,15 @@ async fn mutate_indexed<T: Stream>(
     .await;
     if matches!(action, "seen" | "flagged") && outcome.status == "succeeded" {
         if let Some(index) = index {
-            match index.confirm_source_flags(
+            match index.confirm_source_flags_detailed(
                 source,
                 (action == "seen").then_some(value.unwrap_or(false)),
                 (action == "flagged").then_some(value.unwrap_or(false)),
             ) {
-                Ok(revision) => outcome.flags_revision = Some(revision),
+                Ok((revision, updates)) => {
+                    outcome.flags_revision = Some(revision);
+                    attach_propagated_metadata(&mut outcome, &updates);
+                }
                 Err(error) => eprintln!("更新标记后的索引失败：{error:#}"),
             }
         }
@@ -573,7 +607,7 @@ async fn mutate_indexed<T: Stream>(
 
 /// Execute a homogeneous group `(account_id, receive_epoch, folder, uid_validity)` in `O(1)`
 /// IMAP round-trips (`<= MAX_BATCH_UIDS` per command) while preserving exact per-UID safety.
-/// Returns `(results, Option<(selected_folder, selected_validity)>, connection_healthy)`.
+/// Returns `(results, preflight_seen_by_uid, Option<(selected_folder, selected_validity)>, connection_healthy)`.
 async fn mutate_batch<T: Stream>(
     s: &mut Session<T>,
     sources: &[MessageRef],
@@ -584,9 +618,15 @@ async fn mutate_batch<T: Stream>(
     confirmed: bool,
     expected_target_validity: Option<u32>,
     cached_selected_validity: Option<u32>,
-) -> (Vec<ItemResult>, Option<(String, u32)>, bool) {
+) -> (
+    Vec<ItemResult>,
+    HashMap<u32, bool>,
+    Option<(String, u32)>,
+    bool,
+) {
+    let mut preflight_seen = HashMap::new();
     if sources.is_empty() {
-        return (Vec::new(), None, true);
+        return (Vec::new(), preflight_seen, None, true);
     }
     for src in sources {
         if let Err(e) = src.validate() {
@@ -595,6 +635,7 @@ async fn mutate_batch<T: Stream>(
                     .iter()
                     .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
                     .collect(),
+                preflight_seen,
                 None,
                 true,
             );
@@ -605,6 +646,7 @@ async fn mutate_batch<T: Stream>(
                     .iter()
                     .map(|m| ItemResult::new(m, "failed", "账户收信服务器已变化，请刷新后重新选择"))
                     .collect(),
+                preflight_seen,
                 None,
                 true,
             );
@@ -622,6 +664,7 @@ async fn mutate_batch<T: Stream>(
                     .iter()
                     .map(|m| ItemResult::new(m, "failed", "缺少撤销目标"))
                     .collect(),
+                preflight_seen,
                 None,
                 true,
             );
@@ -635,6 +678,7 @@ async fn mutate_batch<T: Stream>(
                             .iter()
                             .map(|m| ItemResult::new(m, "failed", "原文件夹已被替换，无法安全撤销"))
                             .collect(),
+                        preflight_seen,
                         Some((target_folder.to_string(), actual)),
                         true,
                     );
@@ -647,6 +691,7 @@ async fn mutate_batch<T: Stream>(
                         .iter()
                         .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
                         .collect(),
+                    preflight_seen,
                     None,
                     healthy,
                 );
@@ -666,6 +711,7 @@ async fn mutate_batch<T: Stream>(
                         .iter()
                         .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
                         .collect(),
+                    preflight_seen,
                     None,
                     healthy,
                 );
@@ -678,6 +724,7 @@ async fn mutate_batch<T: Stream>(
                 .iter()
                 .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
                 .collect(),
+            preflight_seen,
             selected_after,
             true,
         );
@@ -691,6 +738,7 @@ async fn mutate_batch<T: Stream>(
                     .iter()
                     .map(|m| ItemResult::new(m, "failed", "缺少标记值"))
                     .collect(),
+                preflight_seen,
                 selected_after,
                 true,
             );
@@ -702,6 +750,7 @@ async fn mutate_batch<T: Stream>(
                     .iter()
                     .map(|m| ItemResult::new(m, "failed", "彻底删除前需要确认；尚未删除邮件"))
                     .collect(),
+                preflight_seen,
                 selected_after,
                 true,
             );
@@ -713,6 +762,7 @@ async fn mutate_batch<T: Stream>(
                         .iter()
                         .map(|m| ItemResult::new(m, "failed", "邮件已在目标文件夹"))
                         .collect(),
+                    preflight_seen,
                     selected_after,
                     true,
                 );
@@ -723,6 +773,7 @@ async fn mutate_batch<T: Stream>(
                         .iter()
                         .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
                         .collect(),
+                    preflight_seen,
                     selected_after,
                     true,
                 );
@@ -746,6 +797,7 @@ async fn mutate_batch<T: Stream>(
                                 ItemResult::new(m, "failed", "服务器无法按单封安全删除，已停止操作")
                             })
                             .collect(),
+                        preflight_seen,
                         selected_after,
                         true,
                     );
@@ -758,6 +810,7 @@ async fn mutate_batch<T: Stream>(
                         .iter()
                         .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
                         .collect(),
+                    preflight_seen,
                     None,
                     false,
                 );
@@ -768,6 +821,7 @@ async fn mutate_batch<T: Stream>(
                         .iter()
                         .map(|m| ItemResult::new(m, "failed", "读取服务器能力超时"))
                         .collect(),
+                    preflight_seen,
                     None,
                     false,
                 );
@@ -789,15 +843,16 @@ async fn mutate_batch<T: Stream>(
             let _ = chunk_idx;
             continue;
         }
-        let (chunk_results, chunk_healthy) =
+        let (chunk_results, chunk_seen, chunk_healthy) =
             mutate_chunk(s, chunk, action, value, target, can_move).await;
+        preflight_seen.extend(chunk_seen);
         if !chunk_healthy {
             healthy = false;
             selected_after = None;
         }
         all_results.extend(chunk_results);
     }
-    (all_results, selected_after, healthy)
+    (all_results, preflight_seen, selected_after, healthy)
 }
 
 async fn mutate_chunk<T: Stream>(
@@ -807,7 +862,7 @@ async fn mutate_chunk<T: Stream>(
     value: Option<bool>,
     target: Option<&str>,
     can_move: bool,
-) -> (Vec<ItemResult>, bool) {
+) -> (Vec<ItemResult>, HashMap<u32, bool>, bool) {
     let uids: Vec<u32> = chunk.iter().map(|m| m.uid).collect();
     let set = imap::uid_set(&uids);
     let preflight = match batch_command(s, &format!("UID FETCH {set} (UID FLAGS)"), &uids).await {
@@ -819,10 +874,16 @@ async fn mutate_chunk<T: Stream>(
                     .iter()
                     .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
                     .collect(),
+                HashMap::new(),
                 healthy,
             );
         }
     };
+    let seen_by_uid: HashMap<u32, bool> = preflight
+        .flags_by_uid
+        .iter()
+        .map(|(&u, fl)| (u, fl.iter().any(|f| f.eq_ignore_ascii_case("\\Seen"))))
+        .collect();
 
     let mut results: Vec<Option<ItemResult>> = vec![None; chunk.len()];
     let mut active_indices = Vec::with_capacity(chunk.len());
@@ -834,7 +895,11 @@ async fn mutate_chunk<T: Stream>(
         }
     }
     if active_indices.is_empty() {
-        return (results.into_iter().map(|r| r.unwrap()).collect(), true);
+        return (
+            results.into_iter().map(|r| r.unwrap()).collect(),
+            seen_by_uid,
+            true,
+        );
     }
 
     if action == "seen" || action == "flagged" {
@@ -858,7 +923,11 @@ async fn mutate_chunk<T: Stream>(
             }
         }
         if need_store.is_empty() {
-            return (results.into_iter().map(|r| r.unwrap()).collect(), true);
+            return (
+                results.into_iter().map(|r| r.unwrap()).collect(),
+                seen_by_uid,
+                true,
+            );
         }
         let store_uids: Vec<u32> = need_store.iter().map(|&i| chunk[i].uid).collect();
         let store_set = imap::uid_set(&store_uids);
@@ -876,6 +945,7 @@ async fn mutate_chunk<T: Stream>(
             }
             return (
                 results.into_iter().map(|r| r.unwrap()).collect(),
+                seen_by_uid,
                 !download_protocol::connection_problem(&e),
             );
         }
@@ -894,6 +964,7 @@ async fn mutate_chunk<T: Stream>(
                 }
                 return (
                     results.into_iter().map(|r| r.unwrap()).collect(),
+                    seen_by_uid,
                     !download_protocol::connection_problem(&e),
                 );
             }
@@ -916,7 +987,11 @@ async fn mutate_chunk<T: Stream>(
                 }
             }
         }
-        return (results.into_iter().map(|r| r.unwrap()).collect(), true);
+        return (
+            results.into_iter().map(|r| r.unwrap()).collect(),
+            seen_by_uid,
+            true,
+        );
     }
 
     // Move / Copy+Delete / Permanent Delete path
@@ -943,6 +1018,7 @@ async fn mutate_chunk<T: Stream>(
                 }
                 return (
                     results.into_iter().map(|r| r.unwrap()).collect(),
+                    seen_by_uid,
                     !download_protocol::connection_problem(&e),
                 );
             }
@@ -956,7 +1032,11 @@ async fn mutate_chunk<T: Stream>(
             for idx in active_indices {
                 results[idx] = Some(ItemResult::new(&chunk[idx], "unknown", msg));
             }
-            return (results.into_iter().map(|r| r.unwrap()).collect(), true);
+            return (
+                results.into_iter().map(|r| r.unwrap()).collect(),
+                seen_by_uid,
+                true,
+            );
         };
         // Only UIDs with verified COPYUID receipts proceed to source deletion/verification.
         let mut verified = Vec::with_capacity(active_indices.len());
@@ -977,7 +1057,11 @@ async fn mutate_chunk<T: Stream>(
     }
 
     if delete_indices.is_empty() {
-        return (results.into_iter().map(|r| r.unwrap()).collect(), true);
+        return (
+            results.into_iter().map(|r| r.unwrap()).collect(),
+            seen_by_uid,
+            true,
+        );
     }
     let delete_uids: Vec<u32> = delete_indices.iter().map(|&i| chunk[i].uid).collect();
     let delete_set = imap::uid_set(&delete_uids);
@@ -996,6 +1080,7 @@ async fn mutate_chunk<T: Stream>(
             }
             return (
                 results.into_iter().map(|r| r.unwrap()).collect(),
+                seen_by_uid,
                 !download_protocol::connection_problem(&e),
             );
         }
@@ -1006,6 +1091,7 @@ async fn mutate_chunk<T: Stream>(
             }
             return (
                 results.into_iter().map(|r| r.unwrap()).collect(),
+                seen_by_uid,
                 !download_protocol::connection_problem(&e),
             );
         }
@@ -1026,6 +1112,7 @@ async fn mutate_chunk<T: Stream>(
             }
             return (
                 results.into_iter().map(|r| r.unwrap()).collect(),
+                seen_by_uid,
                 !download_protocol::connection_problem(&e),
             );
         }
@@ -1051,6 +1138,7 @@ async fn mutate_chunk<T: Stream>(
                         uid: dst_uid,
                         ..src.clone()
                     },
+                    gmail_label_delta: None,
                 })
             });
             results[idx] = Some(ItemResult {
@@ -1059,9 +1147,488 @@ async fn mutate_chunk<T: Stream>(
             });
         }
     }
-    (results.into_iter().map(|r| r.unwrap()).collect(), true)
+    (
+        results.into_iter().map(|r| r.unwrap()).collect(),
+        seen_by_uid,
+        true,
+    )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GmailLabelOp {
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+    pub record_undo: bool,
+}
+
+pub(crate) fn resolve_gmail_label_op(
+    folders: &[imap::Folder],
+    source_folder: &str,
+    action: &str,
+    explicit: Option<&str>,
+    view_folder: Option<&str>,
+) -> Result<Option<GmailLabelOp>> {
+    let Some(all_mail) = folders.iter().find(|f| f.role == "all") else {
+        return Ok(None);
+    };
+    if !imap::mailbox_eq(&all_mail.path, source_folder) {
+        return Ok(None);
+    }
+    match action {
+        "archive" => Ok(Some(GmailLabelOp {
+            add: Vec::new(),
+            remove: vec!["\\Inbox".into()],
+            record_undo: true,
+        })),
+        "inbox" => Ok(Some(GmailLabelOp {
+            add: vec!["\\Inbox".into()],
+            remove: Vec::new(),
+            record_undo: true,
+        })),
+        "move" => {
+            let path = explicit.ok_or_else(|| anyhow!("找不到目标文件夹"))?;
+            let dst = folders
+                .iter()
+                .find(|f| imap::mailbox_eq(&f.path, path))
+                .ok_or_else(|| anyhow!("目标文件夹不存在或不可选择，请刷新文件夹列表"))?;
+            if matches!(dst.role.as_str(), "trash" | "junk") {
+                return Ok(None);
+            }
+            let dst_label = imap::gmail_label_for_folder(dst);
+            let view_label = view_folder
+                .filter(|vf| !vf.is_empty() && !vf.starts_with("__"))
+                .and_then(|vf| folders.iter().find(|f| imap::mailbox_eq(&f.path, vf)))
+                .and_then(imap::gmail_label_for_folder);
+            if (dst_label.is_some() && dst_label == view_label)
+                || (dst_label.is_none() && view_label.is_none())
+            {
+                bail!("邮件已经在这个文件夹中");
+            }
+            let add: Vec<String> = dst_label.into_iter().collect();
+            let remove: Vec<String> = view_label
+                .into_iter()
+                .filter(|l| !add.contains(l))
+                .collect();
+            Ok(Some(GmailLabelOp {
+                add,
+                remove,
+                record_undo: true,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn attach_propagated_metadata(
+    item: &mut ItemResult,
+    updates: &[crate::search_index::PropagatedFlagUpdate],
+) {
+    if updates.is_empty() {
+        return;
+    }
+    let mut folder_revs: HashMap<String, u64> = HashMap::new();
+    let mut affected: Vec<String> = Vec::new();
+    for u in updates {
+        let entry = folder_revs.entry(u.folder.clone()).or_default();
+        *entry = (*entry).max(u.flags_revision);
+        if !affected.contains(&u.folder) {
+            affected.push(u.folder.clone());
+        }
+    }
+    if folder_revs.len() > 1 || affected.iter().any(|f| f != &item.source.folder) {
+        item.affected_folders = Some(affected);
+        item.folder_revisions = Some(folder_revs);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct IndexedBatchSideEffects {
+    pub propagated_flags: Vec<crate::search_index::PropagatedFlagUpdate>,
+    pub removed_inbox_gm_msgids: Vec<String>,
+    pub invalidated_folders: Vec<String>,
+    pub local_updated_folders: Vec<String>,
+    pub inbox_unread_delta: isize,
+    pub inbox_flags_revision: Option<u64>,
+    pub trigger_all_mail_delta: bool,
+}
+
+fn attach_inbox_revision_to_outcomes(outcomes: &mut [ItemResult], inbox_rev: u64) {
+    for item in outcomes {
+        if item.status != "succeeded" {
+            continue;
+        }
+        item.folder_revisions
+            .get_or_insert_with(HashMap::new)
+            .insert("INBOX".into(), inbox_rev);
+        if item.source.folder.eq_ignore_ascii_case("INBOX") && item.flags_revision.is_none() {
+            item.flags_revision = Some(inbox_rev);
+        }
+    }
+}
+
+pub(crate) async fn mutate_gmail_labels_indexed<T: Stream>(
+    s: &mut Session<T>,
+    index: Option<&crate::search_index::SearchIndex>,
+    sources: &[MessageRef],
+    epoch: u64,
+    op: &GmailLabelOp,
+    cached_selected_validity: Option<u32>,
+) -> (
+    Vec<ItemResult>,
+    IndexedBatchSideEffects,
+    Option<(String, u32)>,
+    bool,
+) {
+    let mut effects = IndexedBatchSideEffects::default();
+    if sources.is_empty() {
+        return (Vec::new(), effects, None, true);
+    }
+    for src in sources {
+        if let Err(e) = src.validate() {
+            return (
+                sources
+                    .iter()
+                    .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
+                    .collect(),
+                effects,
+                None,
+                true,
+            );
+        }
+        if src.receive_epoch != epoch {
+            return (
+                sources
+                    .iter()
+                    .map(|m| ItemResult::new(m, "failed", "账户收信服务器已变化，请刷新后重新选择"))
+                    .collect(),
+                effects,
+                None,
+                true,
+            );
+        }
+    }
+    let folder = &sources[0].folder;
+    let expected_validity = sources[0].uid_validity;
+    let (actual_validity, mut selected_after) = match cached_selected_validity {
+        Some(v) if v == expected_validity => (v, Some((folder.clone(), v))),
+        _ => match validity(s, folder).await {
+            Ok(v) => (v, Some((folder.clone(), v))),
+            Err(e) => {
+                let healthy = !download_protocol::connection_problem(&e);
+                return (
+                    sources
+                        .iter()
+                        .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
+                        .collect(),
+                    effects,
+                    None,
+                    healthy,
+                );
+            }
+        },
+    };
+    if let Err(e) = sources[0].validate_current(epoch, actual_validity) {
+        return (
+            sources
+                .iter()
+                .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
+                .collect(),
+            effects,
+            selected_after,
+            true,
+        );
+    }
+
+    let wire_add = match op
+        .add
+        .iter()
+        .map(|l| imap::format_gmail_label_wire(l))
+        .collect::<Result<Vec<_>>>()
+    {
+        Ok(list) => list.join(" "),
+        Err(e) => {
+            return (
+                sources
+                    .iter()
+                    .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
+                    .collect(),
+                effects,
+                selected_after,
+                true,
+            );
+        }
+    };
+    let wire_remove = match op
+        .remove
+        .iter()
+        .map(|l| imap::format_gmail_label_wire(l))
+        .collect::<Result<Vec<_>>>()
+    {
+        Ok(list) => list.join(" "),
+        Err(e) => {
+            return (
+                sources
+                    .iter()
+                    .map(|m| ItemResult::new(m, "failed", format!("{e:#}")))
+                    .collect(),
+                effects,
+                selected_after,
+                true,
+            );
+        }
+    };
+
+    let mut all_results = Vec::with_capacity(sources.len());
+    let mut preflight_meta: HashMap<u32, (bool, Option<Vec<String>>)> = HashMap::new();
+    let mut healthy = true;
+
+    for chunk in sources.chunks(MAX_BATCH_UIDS) {
+        if !healthy {
+            all_results.extend(chunk.iter().map(|m| {
+                ItemResult::new(
+                    m,
+                    "failed",
+                    "前序批次连接异常中断，尚未执行本批邮件；请刷新后重试",
+                )
+            }));
+            continue;
+        }
+        let uids: Vec<u32> = chunk.iter().map(|m| m.uid).collect();
+        let set = imap::uid_set(&uids);
+        let preflight = match batch_command(
+            s,
+            &format!("UID FETCH {set} (UID FLAGS X-GM-LABELS)"),
+            &uids,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                healthy = !download_protocol::connection_problem(&e);
+                if !healthy {
+                    selected_after = None;
+                }
+                all_results.extend(
+                    chunk
+                        .iter()
+                        .map(|m| ItemResult::new(m, "failed", format!("{e:#}"))),
+                );
+                continue;
+            }
+        };
+        for (&u, fl) in &preflight.flags_by_uid {
+            let srv_seen = fl.iter().any(|f| f.eq_ignore_ascii_case("\\Seen"));
+            let srv_labels = preflight.gm_labels_by_uid.get(&u).cloned();
+            preflight_meta.insert(u, (srv_seen, srv_labels));
+        }
+
+        let mut results: Vec<Option<ItemResult>> = vec![None; chunk.len()];
+        let mut active_indices = Vec::with_capacity(chunk.len());
+        for (idx, src) in chunk.iter().enumerate() {
+            if preflight.flags_by_uid.contains_key(&src.uid) {
+                active_indices.push(idx);
+            } else {
+                results[idx] = Some(ItemResult::new(src, "failed", "原邮件已不存在，请刷新列表"));
+            }
+        }
+        if active_indices.is_empty() {
+            all_results.extend(results.into_iter().map(|r| r.unwrap()));
+            continue;
+        }
+
+        let active_uids: Vec<u32> = active_indices.iter().map(|&i| chunk[i].uid).collect();
+        let active_set = imap::uid_set(&active_uids);
+        let mut store_err: Option<anyhow::Error> = None;
+        if !wire_add.is_empty() {
+            if let Err(e) = batch_command(
+                s,
+                &format!("UID STORE {active_set} +X-GM-LABELS.SILENT ({wire_add})"),
+                &active_uids,
+            )
+            .await
+            {
+                store_err = Some(e);
+            }
+        }
+        if store_err.is_none() && !wire_remove.is_empty() {
+            if let Err(e) = batch_command(
+                s,
+                &format!("UID STORE {active_set} -X-GM-LABELS.SILENT ({wire_remove})"),
+                &active_uids,
+            )
+            .await
+            {
+                store_err = Some(e);
+            }
+        }
+        if let Some(e) = store_err {
+            healthy = !download_protocol::connection_problem(&e);
+            if !healthy {
+                selected_after = None;
+            }
+            let msg = format!("{e:#}");
+            for idx in active_indices {
+                results[idx] = Some(ItemResult::new(&chunk[idx], "unknown", &msg));
+            }
+            all_results.extend(results.into_iter().map(|r| r.unwrap()));
+            continue;
+        }
+
+        let after = match batch_command(
+            s,
+            &format!("UID FETCH {active_set} (UID FLAGS X-GM-LABELS)"),
+            &active_uids,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                healthy = !download_protocol::connection_problem(&e);
+                if !healthy {
+                    selected_after = None;
+                }
+                let msg = format!("{e:#}");
+                for idx in active_indices {
+                    results[idx] = Some(ItemResult::new(&chunk[idx], "unknown", &msg));
+                }
+                all_results.extend(results.into_iter().map(|r| r.unwrap()));
+                continue;
+            }
+        };
+
+        for idx in active_indices {
+            let src = &chunk[idx];
+            if !after.flags_by_uid.contains_key(&src.uid) {
+                results[idx] = Some(ItemResult::new(src, "unknown", "操作后邮件已消失"));
+                continue;
+            }
+            if let Some(after_labels) = after.gm_labels_by_uid.get(&src.uid) {
+                let add_ok = op.add.iter().all(|l| after_labels.contains(l));
+                let rem_ok = op.remove.iter().all(|l| !after_labels.contains(l));
+                if !add_ok || !rem_ok {
+                    results[idx] = Some(ItemResult::new(
+                        src,
+                        "unknown",
+                        "服务器未保留请求的标签变更，请刷新核对",
+                    ));
+                    continue;
+                }
+            }
+            let undo = if op.record_undo {
+                let pre_labels = preflight.gm_labels_by_uid.get(&src.uid);
+                let undo_add: Vec<String> = op
+                    .remove
+                    .iter()
+                    .filter(|l| pre_labels.is_none_or(|pre| pre.contains(l)))
+                    .cloned()
+                    .collect();
+                let undo_remove: Vec<String> = op
+                    .add
+                    .iter()
+                    .filter(|l| pre_labels.is_none_or(|pre| !pre.contains(l)))
+                    .cloned()
+                    .collect();
+                (!undo_add.is_empty() || !undo_remove.is_empty()).then(|| Undo {
+                    original: src.clone(),
+                    destination: src.clone(),
+                    gmail_label_delta: Some(GmailLabelUndo {
+                        add: undo_add,
+                        remove: undo_remove,
+                    }),
+                })
+            } else {
+                None
+            };
+            results[idx] = Some(ItemResult {
+                undo,
+                ..ItemResult::new(src, "succeeded", "已完成")
+            });
+        }
+        all_results.extend(results.into_iter().map(|r| r.unwrap()));
+    }
+
+    let removing_inbox = op.remove.iter().any(|l| l == "\\Inbox");
+    let adding_inbox = op.add.iter().any(|l| l == "\\Inbox");
+
+    for item in &all_results {
+        if item.status != "succeeded" {
+            continue;
+        }
+        let pre_summary = index.and_then(|idx| idx.snapshot_summary(&item.source).ok());
+        let (srv_seen, srv_labels) = preflight_meta
+            .get(&item.source.uid)
+            .cloned()
+            .unwrap_or((true, None));
+        let was_unread = pre_summary.as_ref().map(|s| !s.seen).unwrap_or(!srv_seen);
+        let had_inbox = srv_labels
+            .as_ref()
+            .map(|ls| ls.iter().any(|l| l == "\\Inbox"))
+            .or_else(|| {
+                pre_summary
+                    .as_ref()
+                    .map(|s| s.gm_labels.iter().any(|l| l == "\\Inbox"))
+            })
+            .unwrap_or(false);
+        if removing_inbox && had_inbox && was_unread {
+            effects.inbox_unread_delta -= 1;
+        } else if adding_inbox && !had_inbox && was_unread {
+            effects.inbox_unread_delta += 1;
+        }
+    }
+
+    if let Some(index) = index {
+        let first = &sources[0];
+        let namespace = crate::mail_ref::namespace(&first.account_id, first.receive_epoch);
+
+        for item in &mut all_results {
+            if item.status != "succeeded" {
+                continue;
+            }
+            if removing_inbox
+                && let Ok(summary) = index.snapshot_summary(&item.source)
+                && let Some(gm_msgid) = summary.gm_msgid.filter(|s| !s.is_empty())
+                && !effects.removed_inbox_gm_msgids.contains(&gm_msgid)
+            {
+                effects.removed_inbox_gm_msgids.push(gm_msgid);
+            }
+            match index.update_gm_labels_for_source(&item.source, &op.add, &op.remove) {
+                Ok((rev, updates)) => {
+                    item.flags_revision = Some(rev);
+                    attach_propagated_metadata(item, &updates);
+                    effects.propagated_flags.extend(updates);
+                }
+                Err(error) => eprintln!("更新 Gmail 本地标签失败：{error:#}"),
+            }
+        }
+        if adding_inbox {
+            let _ = index.invalidate_folder(&namespace, "INBOX");
+            if !effects
+                .invalidated_folders
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case("INBOX"))
+            {
+                effects.invalidated_folders.push("INBOX".into());
+            }
+        }
+        if removing_inbox
+            && !effects
+                .local_updated_folders
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case("INBOX"))
+        {
+            effects.local_updated_folders.push("INBOX".into());
+        }
+        if effects.inbox_unread_delta != 0 {
+            let inbox_rev = index.bump_flags_revision(&namespace, "INBOX");
+            effects.inbox_flags_revision = Some(inbox_rev);
+            attach_inbox_revision_to_outcomes(&mut all_results, inbox_rev);
+        }
+    }
+
+    (all_results, effects, selected_after, healthy)
+}
+
+#[allow(dead_code)]
 async fn mutate_batch_indexed<T: Stream>(
     session: &mut Session<T>,
     index: Option<&crate::search_index::SearchIndex>,
@@ -1074,7 +1641,46 @@ async fn mutate_batch_indexed<T: Stream>(
     expected_target_validity: Option<u32>,
     cached_selected_validity: Option<u32>,
 ) -> (Vec<ItemResult>, Option<(String, u32)>, bool) {
-    let (mut outcomes, selected_after, healthy) = mutate_batch(
+    let (outcomes, _, selected_after, healthy) = mutate_batch_indexed_detailed(
+        session,
+        index,
+        sources,
+        epoch,
+        action,
+        value,
+        target,
+        confirmed,
+        expected_target_validity,
+        cached_selected_validity,
+        imap::ServerCaps::default(),
+        &[],
+    )
+    .await;
+    (outcomes, selected_after, healthy)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn mutate_batch_indexed_detailed<T: Stream>(
+    session: &mut Session<T>,
+    index: Option<&crate::search_index::SearchIndex>,
+    sources: &[MessageRef],
+    epoch: u64,
+    action: &str,
+    value: Option<bool>,
+    target: Option<&str>,
+    confirmed: bool,
+    expected_target_validity: Option<u32>,
+    cached_selected_validity: Option<u32>,
+    caps: imap::ServerCaps,
+    folders: &[imap::Folder],
+) -> (
+    Vec<ItemResult>,
+    IndexedBatchSideEffects,
+    Option<(String, u32)>,
+    bool,
+) {
+    let mut effects = IndexedBatchSideEffects::default();
+    let (mut outcomes, preflight_seen, selected_after, healthy) = mutate_batch(
         session,
         sources,
         epoch,
@@ -1087,7 +1693,7 @@ async fn mutate_batch_indexed<T: Stream>(
     )
     .await;
     let Some(first) = sources.first() else {
-        return (outcomes, selected_after, healthy);
+        return (outcomes, effects, selected_after, healthy);
     };
     if matches!(action, "seen" | "flagged") {
         let succeeded_uids: Vec<u32> = outcomes
@@ -1095,26 +1701,42 @@ async fn mutate_batch_indexed<T: Stream>(
             .filter(|o| o.status == "succeeded")
             .map(|o| o.source.uid)
             .collect();
-        if !succeeded_uids.is_empty() {
-            if let Some(index) = index {
-                match index.confirm_source_flags_batch(
-                    &first.account_id,
-                    first.receive_epoch,
-                    &first.folder,
-                    first.uid_validity,
-                    &succeeded_uids,
-                    (action == "seen").then_some(value.unwrap_or(false)),
-                    (action == "flagged").then_some(value.unwrap_or(false)),
-                ) {
-                    Ok(revision) => {
-                        for item in &mut outcomes {
-                            if item.status == "succeeded" {
-                                item.flags_revision = Some(revision);
+        if !succeeded_uids.is_empty()
+            && let Some(index) = index
+        {
+            match index.confirm_source_flags_batch_detailed(
+                &first.account_id,
+                first.receive_epoch,
+                &first.folder,
+                first.uid_validity,
+                &succeeded_uids,
+                (action == "seen").then_some(value.unwrap_or(false)),
+                (action == "flagged").then_some(value.unwrap_or(false)),
+            ) {
+                Ok((revision, updates)) => {
+                    let mut folder_revs: HashMap<String, u64> = HashMap::new();
+                    let mut affected: Vec<String> = Vec::new();
+                    for u in &updates {
+                        let entry = folder_revs.entry(u.folder.clone()).or_default();
+                        *entry = (*entry).max(u.flags_revision);
+                        if !affected.contains(&u.folder) {
+                            affected.push(u.folder.clone());
+                        }
+                    }
+                    let multi =
+                        folder_revs.len() > 1 || affected.iter().any(|f| f != &first.folder);
+                    for item in &mut outcomes {
+                        if item.status == "succeeded" {
+                            item.flags_revision = Some(revision);
+                            if multi {
+                                item.affected_folders = Some(affected.clone());
+                                item.folder_revisions = Some(folder_revs.clone());
                             }
                         }
                     }
-                    Err(error) => eprintln!("更新批量标记后的索引失败：{error:#}"),
+                    effects.propagated_flags = updates;
                 }
+                Err(error) => eprintln!("更新批量标记后的索引失败：{error:#}"),
             }
         }
     } else {
@@ -1124,10 +1746,133 @@ async fn mutate_batch_indexed<T: Stream>(
             .filter(|o| o.status == "succeeded")
             .map(|o| o.source.uid)
             .collect();
+        if !any_unknown && first.folder.eq_ignore_ascii_case("INBOX") {
+            for item in &outcomes {
+                if item.status != "succeeded" {
+                    continue;
+                }
+                let was_unread = index
+                    .and_then(|idx| idx.snapshot_summary(&item.source).ok().map(|s| !s.seen))
+                    .or_else(|| preflight_seen.get(&item.source.uid).map(|&seen| !seen))
+                    .unwrap_or(false);
+                if was_unread {
+                    effects.inbox_unread_delta -= 1;
+                }
+            }
+        } else if !any_unknown
+            && !first.folder.eq_ignore_ascii_case("INBOX")
+            && target.is_some_and(|t| t.eq_ignore_ascii_case("INBOX"))
+        {
+            for item in &outcomes {
+                if item.status != "succeeded" {
+                    continue;
+                }
+                let was_unread = index
+                    .and_then(|idx| idx.snapshot_summary(&item.source).ok().map(|s| !s.seen))
+                    .or_else(|| preflight_seen.get(&item.source.uid).map(|&seen| !seen))
+                    .unwrap_or(false);
+                if was_unread {
+                    effects.inbox_unread_delta += 1;
+                }
+            }
+        }
         if (any_unknown || !succeeded_uids.is_empty())
             && let Some(index) = index
         {
             let namespace = crate::mail_ref::namespace(&first.account_id, first.receive_epoch);
+            let all_mail_path = caps
+                .gmail_ext
+                .then(|| {
+                    folders
+                        .iter()
+                        .find(|f| f.role == "all")
+                        .map(|f| f.path.clone())
+                })
+                .flatten();
+            let target_is_trash_or_junk = matches!(action, "trash" | "junk")
+                || target.is_some_and(|t| {
+                    folders.iter().any(|f| {
+                        imap::mailbox_eq(&f.path, t) && matches!(f.role.as_str(), "trash" | "junk")
+                    })
+                });
+
+            if !any_unknown && caps.gmail_ext {
+                let src_label = folders
+                    .iter()
+                    .find(|f| imap::mailbox_eq(&f.path, &first.folder))
+                    .and_then(imap::gmail_label_for_folder);
+                let dst_label = target
+                    .and_then(|t| folders.iter().find(|f| imap::mailbox_eq(&f.path, t)))
+                    .and_then(imap::gmail_label_for_folder);
+
+                for item in &mut outcomes {
+                    if item.status != "succeeded" {
+                        continue;
+                    }
+                    if target_is_trash_or_junk {
+                        let pre_summary = index.snapshot_summary(&item.source).ok();
+                        if !first.folder.eq_ignore_ascii_case("INBOX") {
+                            let inbox_sib_unread = index
+                                .sibling_sources_by_gm_msgid(&item.source)
+                                .ok()
+                                .and_then(|sibs| {
+                                    sibs.into_iter()
+                                        .find(|s| s.folder.eq_ignore_ascii_case("INBOX"))
+                                })
+                                .and_then(|sib| index.snapshot_summary(&sib).ok().map(|s| !s.seen));
+                            let was_inbox_unread = inbox_sib_unread.unwrap_or_else(|| {
+                                pre_summary.as_ref().is_some_and(|s| {
+                                    !s.seen && s.gm_labels.iter().any(|l| l == "\\Inbox")
+                                })
+                            });
+                            if was_inbox_unread {
+                                effects.inbox_unread_delta -= 1;
+                            }
+                        }
+                        if let Some(gm_msgid) = pre_summary
+                            .and_then(|s| s.gm_msgid)
+                            .filter(|s| !s.is_empty())
+                            && !effects.removed_inbox_gm_msgids.contains(&gm_msgid)
+                        {
+                            effects.removed_inbox_gm_msgids.push(gm_msgid);
+                        }
+                        if let Ok(affected) = index.remove_gm_siblings_except(&item.source, target)
+                        {
+                            if !affected.is_empty() {
+                                for f in &affected {
+                                    if !effects.local_updated_folders.contains(f) {
+                                        effects.local_updated_folders.push(f.clone());
+                                    }
+                                }
+                                item.affected_folders = Some(affected);
+                            }
+                        }
+                    } else if let Some(ref all_mail) = all_mail_path
+                        && !imap::mailbox_eq(&first.folder, all_mail)
+                        && let Ok(siblings) = index.sibling_sources_by_gm_msgid(&item.source)
+                    {
+                        let add: Vec<String> = dst_label.iter().cloned().collect();
+                        let remove: Vec<String> = src_label
+                            .iter()
+                            .filter(|s| dst_label.as_ref() != Some(*s))
+                            .cloned()
+                            .collect();
+                        if !add.is_empty() || !remove.is_empty() {
+                            for sib in siblings {
+                                if imap::mailbox_eq(&sib.folder, all_mail) {
+                                    if let Ok((_, updates)) =
+                                        index.update_gm_labels_for_source(&sib, &add, &remove)
+                                    {
+                                        attach_propagated_metadata(item, &updates);
+                                        effects.propagated_flags.extend(updates);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if any_unknown {
                 if let Err(error) = index.invalidate_folder(&namespace, &first.folder) {
                     eprintln!("失效移动后的源索引失败：{error:#}");
@@ -1143,20 +1888,188 @@ async fn mutate_batch_indexed<T: Stream>(
                 }
             }
             if let Some(folder) = target {
-                if let Err(error) = index.invalidate_folder(&namespace, folder) {
+                if all_mail_path
+                    .as_deref()
+                    .is_some_and(|am| imap::mailbox_eq(am, folder))
+                {
+                    effects.trigger_all_mail_delta = true;
+                } else if let Err(error) = index.invalidate_folder(&namespace, folder) {
                     eprintln!("失效移动后的目标索引失败：{error:#}");
                 }
             }
+            if effects.inbox_unread_delta != 0 {
+                let inbox_rev = index.bump_flags_revision(&namespace, "INBOX");
+                effects.inbox_flags_revision = Some(inbox_rev);
+                attach_inbox_revision_to_outcomes(&mut outcomes, inbox_rev);
+            }
         }
     }
-    (outcomes, selected_after, healthy)
+    (outcomes, effects, selected_after, healthy)
+}
+
+fn emit_operation_side_effects(
+    state: &AppState,
+    app: Option<&tauri::AppHandle>,
+    account: &crate::config::Account,
+    primary_folder: &str,
+    action: &str,
+    effects: IndexedBatchSideEffects,
+    any_non_flag_succeeded: bool,
+) {
+    let mut inbox_seen_changed: Option<u64> = None;
+    let mut by_sibling_folder: HashMap<(String, u32), (u64, u32, Vec<imap::FlagState>)> =
+        HashMap::new();
+
+    if !effects.propagated_flags.is_empty() {
+        let mut live_map = state.live.lock().unwrap();
+        let mut live = live_map.get_mut(&account.id);
+        for u in effects.propagated_flags {
+            if u.folder.eq_ignore_ascii_case("INBOX") {
+                inbox_seen_changed = Some(inbox_seen_changed.unwrap_or(0).max(u.flags_revision));
+                if let Some(ref mut l) = live {
+                    for m in &mut l.inbox {
+                        if m.uid == u.uid || (u.gm_msgid.is_some() && m.gm_msgid == u.gm_msgid) {
+                            if m.seen != u.seen {
+                                if u.seen {
+                                    l.unread = l.unread.saturating_sub(1);
+                                } else {
+                                    l.unread = l.unread.saturating_add(1);
+                                }
+                            }
+                            m.seen = u.seen;
+                            m.flagged = u.flagged;
+                            if let Some(ref labels) = u.gm_labels {
+                                m.gm_labels = labels.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            if u.folder != primary_folder {
+                let entry = by_sibling_folder
+                    .entry((u.folder, u.uid_validity))
+                    .or_insert_with(|| (u.flags_revision, u.uid, Vec::new()));
+                entry.0 = entry.0.max(u.flags_revision);
+                entry.1 = entry.1.min(u.uid);
+                entry.2.push(imap::FlagState {
+                    uid: u.uid,
+                    seen: u.seen,
+                    flagged: u.flagged,
+                    gm_msgid: u.gm_msgid,
+                    gm_labels: u.gm_labels,
+                });
+            }
+        }
+    }
+
+    if !effects.removed_inbox_gm_msgids.is_empty() && !primary_folder.eq_ignore_ascii_case("INBOX")
+    {
+        let gm_set: HashSet<&str> = effects
+            .removed_inbox_gm_msgids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut live_map = state.live.lock().unwrap();
+        if let Some(live) = live_map.get_mut(&account.id) {
+            live.inbox
+                .retain(|m| !m.gm_msgid.as_deref().is_some_and(|gm| gm_set.contains(gm)));
+        }
+    }
+
+    if effects.inbox_unread_delta != 0 {
+        let mut live_map = state.live.lock().unwrap();
+        if let Some(live) = live_map.get_mut(&account.id) {
+            if effects.inbox_unread_delta > 0 {
+                live.unread = live
+                    .unread
+                    .saturating_add(effects.inbox_unread_delta as usize);
+            } else {
+                live.unread = live
+                    .unread
+                    .saturating_sub((-effects.inbox_unread_delta) as usize);
+            }
+        }
+    }
+
+    let Some(app) = app else {
+        return;
+    };
+
+    for ((sib_folder, sib_validity), (sib_rev, min_uid, items)) in by_sibling_folder {
+        crate::sync::emit(
+            app,
+            crate::sync::Event::Flags {
+                account_id: &account.id,
+                folder: &sib_folder,
+                uid_validity: sib_validity,
+                flags_revision: Some(sib_rev),
+                min_uid,
+                items,
+                partial: true,
+            },
+        );
+    }
+
+    for sib_folder in &effects.local_updated_folders {
+        crate::sync::emit(
+            app,
+            crate::sync::Event::ListIndex {
+                account_id: &account.id,
+                folder: sib_folder,
+                error: None,
+            },
+        );
+    }
+
+    for sib_folder in &effects.invalidated_folders {
+        crate::sync::emit(
+            app,
+            crate::sync::Event::FolderChanged {
+                account_id: &account.id,
+                folder: sib_folder,
+            },
+        );
+    }
+
+    if effects.inbox_unread_delta != 0 || inbox_seen_changed.is_some() {
+        let count_opt = state
+            .live
+            .lock()
+            .unwrap()
+            .get(&account.id)
+            .map(|l| l.unread);
+        if let Some(count) = count_opt {
+            let inbox_rev = effects
+                .inbox_flags_revision
+                .filter(|&r| r > 0)
+                .or_else(|| inbox_seen_changed.filter(|&r| r > 0))
+                .or_else(|| state.flags_revision(account, "INBOX").filter(|&r| r > 0));
+            crate::sync::emit(
+                app,
+                crate::sync::Event::Unread {
+                    account_id: &account.id,
+                    count,
+                    flags_revision: inbox_rev,
+                },
+            );
+        }
+    }
+
+    if effects.trigger_all_mail_delta {
+        state.schedule_gmail_all_mail_delta(app, account);
+    }
+    if any_non_flag_succeeded || action == "flagged" {
+        crate::sidebar_counts::schedule_refresh(app.clone(), account.id.clone(), false, Vec::new());
+    }
 }
 
 async fn run_group(
     state: &AppState,
+    app: Option<&tauri::AppHandle>,
     request: &Request,
     sources: &[MessageRef],
     expected_target_validity: Option<u32>,
+    undo_label_delta: Option<GmailLabelUndo>,
 ) -> Vec<ItemResult> {
     let Some(first) = sources.first() else {
         return Vec::new();
@@ -1228,13 +2141,89 @@ async fn run_group(
     let result = state
         .with_cmd(&account_id, move |c, acct| {
             Box::pin(async move {
+                let caps = c.caps;
                 let mut refreshed_folders: Option<Vec<crate::imap::Folder>> = None;
+                let mut active_folders = cached_folders;
+                if active_folders.is_empty()
+                    && !matches!(req.action.as_str(), "seen" | "flagged")
+                    && undo_label_delta.is_none()
+                {
+                    let fresh = imap::list_folders(&mut c.s).await?;
+                    refreshed_folders = Some(fresh.clone());
+                    active_folders = fresh;
+                }
+
+                let cached_selected = c
+                    .selected
+                    .as_ref()
+                    .filter(|sel| imap::mailbox_eq(&sel.folder, &group_sources[0].folder))
+                    .map(|sel| sel.uid_validity);
+
+                let gmail_op = if let Some(delta) = undo_label_delta {
+                    if !caps.gmail_ext {
+                        bail!("服务器不支持 Gmail 标签撤销");
+                    }
+                    Some(GmailLabelOp {
+                        add: delta.add,
+                        remove: delta.remove,
+                        record_undo: false,
+                    })
+                } else if caps.gmail_ext && !matches!(req.action.as_str(), "seen" | "flagged") {
+                    match resolve_gmail_label_op(
+                        &active_folders,
+                        &group_sources[0].folder,
+                        &req.action,
+                        req.target.as_deref(),
+                        req.view_folder.as_deref(),
+                    ) {
+                        Ok(op) => op,
+                        Err(_) if refreshed_folders.is_none() => {
+                            let fresh = imap::list_folders(&mut c.s).await?;
+                            let op = resolve_gmail_label_op(
+                                &fresh,
+                                &group_sources[0].folder,
+                                &req.action,
+                                req.target.as_deref(),
+                                req.view_folder.as_deref(),
+                            )?;
+                            refreshed_folders = Some(fresh.clone());
+                            active_folders = fresh;
+                            op
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(op) = gmail_op {
+                    let (outcomes, effects, selected_after, healthy) = mutate_gmail_labels_indexed(
+                        &mut c.s,
+                        index.as_deref(),
+                        &group_sources,
+                        acct.receive_epoch,
+                        &op,
+                        cached_selected,
+                    )
+                    .await;
+                    match selected_after {
+                        Some((sel_folder, sel_validity)) => {
+                            c.set_selected(sel_folder, sel_validity)
+                        }
+                        None => c.clear_selected(),
+                    }
+                    if !healthy {
+                        return Err(BatchMutationError(outcomes).into());
+                    }
+                    return Ok((outcomes, effects, refreshed_folders, true));
+                }
+
                 let target = if req.action == "seen" || req.action == "flagged" {
                     None
                 } else {
-                    match (!cached_folders.is_empty()).then(|| {
+                    match (!active_folders.is_empty()).then(|| {
                         crate::resolve_move_target(
-                            &cached_folders,
+                            &active_folders,
                             &group_sources[0].folder,
                             &req.action,
                             req.target.as_deref(),
@@ -1249,17 +2238,13 @@ async fn run_group(
                                 &req.action,
                                 req.target.as_deref(),
                             )?;
-                            refreshed_folders = Some(fresh);
+                            refreshed_folders = Some(fresh.clone());
+                            active_folders = fresh;
                             resolved
                         }
                     }
                 };
-                let cached_selected = c
-                    .selected
-                    .as_ref()
-                    .filter(|sel| imap::mailbox_eq(&sel.folder, &group_sources[0].folder))
-                    .map(|sel| sel.uid_validity);
-                let (outcomes, selected_after, healthy) = mutate_batch_indexed(
+                let (outcomes, effects, selected_after, healthy) = mutate_batch_indexed_detailed(
                     &mut c.s,
                     index.as_deref(),
                     &group_sources,
@@ -1270,6 +2255,8 @@ async fn run_group(
                     req.permanent_confirmed,
                     expected_target_validity,
                     cached_selected,
+                    caps,
+                    &active_folders,
                 )
                 .await;
                 match selected_after {
@@ -1279,13 +2266,13 @@ async fn run_group(
                 if !healthy {
                     return Err(BatchMutationError(outcomes).into());
                 }
-                Ok((outcomes, refreshed_folders))
+                Ok((outcomes, effects, refreshed_folders, false))
             })
         })
         .await;
 
     match result {
-        Ok((outcomes, refreshed_folders)) => {
+        Ok((outcomes, effects, refreshed_folders, was_gmail_label_op)) => {
             if let Some(fresh) = refreshed_folders {
                 if let Ok(index) = state.search_index() {
                     let _ = index.save_folders(&first.account_id, first.receive_epoch, &fresh);
@@ -1296,35 +2283,47 @@ async fn run_group(
                     .unwrap()
                     .insert(first.account_id.clone(), fresh);
             }
-            if !matches!(request.action.as_str(), "seen" | "flagged") {
-                let moved_uids: Vec<u32> = outcomes
-                    .iter()
-                    .filter(|o| o.status == "succeeded")
-                    .map(|o| o.source.uid)
-                    .collect();
-                if !moved_uids.is_empty() {
-                    let moved_set: HashSet<u32> = moved_uids.iter().copied().collect();
-                    let namespace =
-                        crate::mail_ref::namespace(&first.account_id, first.receive_epoch);
-                    let disk = {
-                        let mut cache = state.bodies.lock().unwrap();
-                        cache.retain(|((account, folder, _, uid), _)| {
-                            !(account == &namespace
-                                && folder == &first.folder
-                                && moved_set.contains(uid))
-                        });
-                        cache.disk.clone()
-                    };
-                    if let Some(disk) = disk {
-                        disk.remove(&namespace, &first.folder, Some(&moved_uids));
-                    }
-                    if first.folder.eq_ignore_ascii_case("INBOX") {
-                        if let Some(live) = state.live.lock().unwrap().get_mut(&first.account_id) {
-                            crate::remove_moved_inbox(live, &moved_uids);
-                        }
+            let moved_uids: Vec<u32> = outcomes
+                .iter()
+                .filter(|o| o.status == "succeeded")
+                .map(|o| o.source.uid)
+                .collect();
+            if !was_gmail_label_op
+                && !matches!(request.action.as_str(), "seen" | "flagged")
+                && !moved_uids.is_empty()
+            {
+                let moved_set: HashSet<u32> = moved_uids.iter().copied().collect();
+                let namespace = crate::mail_ref::namespace(&first.account_id, first.receive_epoch);
+                let disk = {
+                    let mut cache = state.bodies.lock().unwrap();
+                    cache.retain(|((account, folder, _, uid), _)| {
+                        !(account == &namespace
+                            && folder == &first.folder
+                            && moved_set.contains(uid))
+                    });
+                    cache.disk.clone()
+                };
+                if let Some(disk) = disk {
+                    disk.remove(&namespace, &first.folder, Some(&moved_uids));
+                }
+                if first.folder.eq_ignore_ascii_case("INBOX") {
+                    let mut live_map = state.live.lock().unwrap();
+                    if let Some(live) = live_map.get_mut(&first.account_id) {
+                        live.inbox.retain(|m| !moved_set.contains(&m.uid));
                     }
                 }
             }
+            let any_non_flag_succeeded =
+                !matches!(request.action.as_str(), "seen" | "flagged") && !moved_uids.is_empty();
+            emit_operation_side_effects(
+                state,
+                app,
+                &account,
+                &first.folder,
+                &request.action,
+                effects,
+                any_non_flag_succeeded,
+            );
             outcomes
         }
         Err(e) => e
@@ -1349,7 +2348,12 @@ struct GroupKey {
     expected_target_validity: Option<u32>,
 }
 
-async fn execute(state: &AppState, request: Request, undo: &[Undo]) -> Result<Outcome> {
+async fn execute(
+    state: &AppState,
+    app: Option<&tauri::AppHandle>,
+    request: Request,
+    undo: &[Undo],
+) -> Result<Outcome> {
     if !matches!(
         request.action.as_str(),
         "seen" | "flagged" | "archive" | "trash" | "junk" | "inbox" | "move"
@@ -1381,7 +2385,7 @@ async fn execute(state: &AppState, request: Request, undo: &[Undo]) -> Result<Ou
     for (i, source) in request.items.iter().enumerate() {
         let expected_target_validity = undo
             .iter()
-            .find(|u| u.destination == *source)
+            .find(|u| u.destination == *source && u.gmail_label_delta.is_none())
             .map(|u| u.original.uid_validity);
         let key = GroupKey {
             account_id: source.account_id.clone(),
@@ -1404,7 +2408,15 @@ async fn execute(state: &AppState, request: Request, undo: &[Undo]) -> Result<Ou
         // The account repair writer cannot change credentials/endpoints during a mutation.
         let _guard = state.account_gate(&key.account_id).read_owned().await;
         let sources: Vec<MessageRef> = entries.iter().map(|(_, s)| s.clone()).collect();
-        let results = run_group(state, &request, &sources, key.expected_target_validity).await;
+        let results = run_group(
+            state,
+            app,
+            &request,
+            &sources,
+            key.expected_target_validity,
+            None,
+        )
+        .await;
         for ((idx, _), item_result) in entries.into_iter().zip(results) {
             outcome.items[idx] = item_result;
         }
@@ -1421,13 +2433,17 @@ async fn execute(state: &AppState, request: Request, undo: &[Undo]) -> Result<Ou
 #[tauri::command]
 pub async fn execute_mail_operation(
     state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
     request: Request,
 ) -> crate::CmdResult<Outcome> {
-    execute(&state, request, &[]).await.map_err(crate::err)
+    execute(&state, Some(&app), request, &[])
+        .await
+        .map_err(crate::err)
 }
 #[tauri::command]
 pub async fn undo_mail_operation(
     state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
     token: String,
 ) -> crate::CmdResult<Outcome> {
     let journal = state.operations.as_ref().map_err(Clone::clone)?;
@@ -1435,10 +2451,66 @@ pub async fn undo_mail_operation(
         .take_undo(&token, chrono::Utc::now().timestamp_millis())
         .map_err(crate::err)?;
     let mut outcomes = Vec::new();
-    // Batch receipts that share destination folder & original target folder into a single request.
+    let mut move_receipts = Vec::new();
+    let mut label_order: Vec<(String, u64, String, u32, Vec<String>, Vec<String>)> = Vec::new();
+    let mut label_batches: HashMap<
+        (String, u64, String, u32, Vec<String>, Vec<String>),
+        Vec<MessageRef>,
+    > = HashMap::new();
+
+    for receipt in receipts {
+        if let Some(delta) = receipt.gmail_label_delta {
+            let key = (
+                receipt.original.account_id.clone(),
+                receipt.original.receive_epoch,
+                receipt.original.folder.clone(),
+                receipt.original.uid_validity,
+                delta.add,
+                delta.remove,
+            );
+            if !label_batches.contains_key(&key) {
+                label_order.push(key.clone());
+            }
+            label_batches.entry(key).or_default().push(receipt.original);
+        } else {
+            move_receipts.push(receipt);
+        }
+    }
+
+    for (i, key) in label_order.into_iter().enumerate() {
+        let Some(sources) = label_batches.remove(&key) else {
+            continue;
+        };
+        let _guard = state.account_gate(&key.0).read_owned().await;
+        let synthetic_request = Request {
+            operation_id: format!("undo-label:{token}:{i}"),
+            action: "move".into(),
+            items: sources.clone(),
+            value: None,
+            target: None,
+            permanent_confirmed: false,
+            view_folder: None,
+        };
+        let delta = GmailLabelUndo {
+            add: key.4,
+            remove: key.5,
+        };
+        let results = run_group(
+            &state,
+            Some(&app),
+            &synthetic_request,
+            &sources,
+            None,
+            Some(delta),
+        )
+        .await;
+        outcomes.extend(results);
+    }
+
+    // Batch non-label receipts that share destination folder & original target folder into a single request.
     let mut batch_order: Vec<(String, u64, String, u32, String, u32)> = Vec::new();
     let mut batches: HashMap<(String, u64, String, u32, String, u32), Vec<Undo>> = HashMap::new();
-    for receipt in receipts {
+    for receipt in move_receipts {
         let key = (
             receipt.destination.account_id.clone(),
             receipt.destination.receive_epoch,
@@ -1464,9 +2536,10 @@ pub async fn undo_mail_operation(
             value: None,
             target: Some(key.4),
             permanent_confirmed: false,
+            view_folder: None,
         };
         outcomes.extend(
-            execute(&state, request, &group)
+            execute(&state, Some(&app), request, &group)
                 .await
                 .map_err(crate::err)?
                 .items,
@@ -1510,6 +2583,7 @@ mod tests {
             value: None,
             target: None,
             permanent_confirmed: false,
+            view_folder: None,
         }
     }
     async fn index_headers(
@@ -2047,6 +3121,7 @@ mod tests {
                 uid: 2,
                 ..source()
             },
+            gmail_label_delta: None,
         });
         let result = Outcome {
             operation_id: "op-1".into(),

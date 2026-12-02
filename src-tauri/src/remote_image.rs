@@ -27,6 +27,9 @@ const CACHE_MAX_ITEM_BYTES: usize = 8 * 1024 * 1024;
 
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15";
 const IMAGE_ACCEPT: &str = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
+const SEC_FETCH_DEST_IMAGE: &str = "image";
+const SEC_FETCH_MODE_NO_CORS: &str = "no-cors";
+const SEC_FETCH_SITE_CROSS_SITE: &str = "cross-site";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchedImage {
@@ -735,6 +738,9 @@ async fn fetch_image_inner(
     let response = client
         .get(parsed.clone())
         .header(reqwest::header::ACCEPT, IMAGE_ACCEPT)
+        .header("Sec-Fetch-Dest", SEC_FETCH_DEST_IMAGE)
+        .header("Sec-Fetch-Mode", SEC_FETCH_MODE_NO_CORS)
+        .header("Sec-Fetch-Site", SEC_FETCH_SITE_CROSS_SITE)
         .send()
         .await
         .map_err(|e| take_bridge_err().unwrap_or_else(|| format!("下载图片失败：{e}")))?;
@@ -884,8 +890,116 @@ mod tests {
             "{raw_req}"
         );
         assert!(
+            raw_req.contains("sec-fetch-dest: image\r\n"),
+            "must include Sec-Fetch-Dest: image: {raw_req}"
+        );
+        assert!(
+            raw_req.contains("sec-fetch-mode: no-cors\r\n"),
+            "must include Sec-Fetch-Mode: no-cors: {raw_req}"
+        );
+        assert!(
+            raw_req.contains("sec-fetch-site: cross-site\r\n"),
+            "must include Sec-Fetch-Site: cross-site: {raw_req}"
+        );
+        assert!(
             !raw_req.contains("\r\nreferer:"),
             "must not leak Referer: {raw_req}"
+        );
+    }
+
+    fn parse_client_hello_alpn(record: &[u8]) -> Vec<String> {
+        if record.len() < 9 || record[0] != 0x16 || record[5] != 0x01 {
+            return Vec::new();
+        }
+        let hs_len =
+            ((record[6] as usize) << 16) | ((record[7] as usize) << 8) | (record[8] as usize);
+        let Some(body) = record.get(9..9 + hs_len) else {
+            return Vec::new();
+        };
+        if body.len() < 35 {
+            return Vec::new();
+        }
+        let mut idx = 34;
+        let sid_len = *body.get(idx).unwrap_or(&0) as usize;
+        idx += 1 + sid_len;
+        let Some(cs_bytes) = body.get(idx..idx + 2) else {
+            return Vec::new();
+        };
+        idx += 2 + u16::from_be_bytes([cs_bytes[0], cs_bytes[1]]) as usize;
+        let Some(&comp_len) = body.get(idx) else {
+            return Vec::new();
+        };
+        idx += 1 + comp_len as usize;
+        let Some(ext_total_bytes) = body.get(idx..idx + 2) else {
+            return Vec::new();
+        };
+        let ext_total = u16::from_be_bytes([ext_total_bytes[0], ext_total_bytes[1]]) as usize;
+        idx += 2;
+        let Some(mut exts) = body.get(idx..idx + ext_total) else {
+            return Vec::new();
+        };
+        while exts.len() >= 4 {
+            let ext_type = u16::from_be_bytes([exts[0], exts[1]]);
+            let ext_len = u16::from_be_bytes([exts[2], exts[3]]) as usize;
+            let Some(ext_data) = exts.get(4..4 + ext_len) else {
+                break;
+            };
+            exts = &exts[4 + ext_len..];
+            if ext_type == 0x0010 && ext_data.len() >= 2 {
+                let list_len = u16::from_be_bytes([ext_data[0], ext_data[1]]) as usize;
+                let Some(mut list) = ext_data.get(2..2 + list_len) else {
+                    break;
+                };
+                let mut protos = Vec::new();
+                while let Some(&plen) = list.first() {
+                    let plen = plen as usize;
+                    let Some(pbytes) = list.get(1..1 + plen) else {
+                        break;
+                    };
+                    protos.push(String::from_utf8_lossy(pbytes).into_owned());
+                    list = &list[1 + plen..];
+                }
+                return protos;
+            }
+        }
+        Vec::new()
+    }
+
+    #[tokio::test]
+    async fn https_requests_advertise_h2_alpn_in_tls_client_hello() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_alpn: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = captured_alpn.clone();
+
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = [0u8; 5];
+                if stream.read_exact(&mut head).await.is_ok() && head[0] == 0x16 {
+                    let rec_len = u16::from_be_bytes([head[3], head[4]]) as usize;
+                    let mut record = Vec::with_capacity(5 + rec_len);
+                    record.extend_from_slice(&head);
+                    let mut rest = vec![0u8; rec_len];
+                    if stream.read_exact(&mut rest).await.is_ok() {
+                        record.extend_from_slice(&rest);
+                        *captured_clone.lock().unwrap() = parse_client_hello_alpn(&record);
+                    }
+                }
+            }
+        });
+
+        let url = format!("https://{addr}/assets/img/logo.png");
+        let _ = fetch_image_inner(&url, 1024, None, true, false).await;
+        let _ = server.await;
+
+        let alpn = captured_alpn.lock().unwrap().clone();
+        assert!(
+            alpn.iter().any(|p| p == "h2"),
+            "HTTPS image requests must advertise h2 ALPN to avoid CDN HTTP/1.1 bot blocks, got {alpn:?}"
+        );
+        assert!(
+            alpn.iter().any(|p| p == "http/1.1"),
+            "HTTPS image requests must keep http/1.1 ALPN fallback, got {alpn:?}"
         );
     }
 

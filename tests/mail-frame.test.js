@@ -483,3 +483,272 @@ test('reader strips 1x1 and webhook open-tracking pixels before mounting srcdoc 
   assert.notEqual(imgState?.state, 'error', 'must not record an image failure state for stripped tracking pixels');
   assert.equal(imgState?.failed ?? 0, 0, 'failed count must remain 0');
 });
+
+test('hydrateRemoteImages suppresses false failure banner when WebView decodes image before or after backend fetch error, while reporting genuine broken images', async () => {
+  function makeImg({ src, dataSrc = '', complete = false, naturalWidth = 0 }) {
+    const listeners = new Map();
+    return {
+      tagName: 'IMG',
+      complete,
+      naturalWidth,
+      src,
+      dataset: dataSrc ? { src: dataSrc } : {},
+      getAttribute(name) {
+        if (name === 'src') return this.src;
+        if (name === 'data-src') return dataSrc;
+        return '';
+      },
+      hasAttribute: () => false,
+      toggleAttribute() {},
+      addEventListener(type, fn) {
+        const list = listeners.get(type) || [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      removeEventListener(type, fn) {
+        const list = listeners.get(type);
+        if (!list) return;
+        listeners.set(type, list.filter((f) => f !== fn));
+      },
+      emit(type) {
+        for (const fn of [...(listeners.get(type) || [])]) fn({ target: this });
+      },
+    };
+  }
+
+  const source = fs.readFileSync(require.resolve('../ui/app.js'), 'utf8');
+  function bootReaderHarness(imgs) {
+    const hideTimers = [];
+    const frame = {
+      style: { height: '200px' },
+      isConnected: true,
+      contentDocument: {
+        body: {},
+        documentElement: { scrollHeight: 480 },
+        addEventListener() {},
+        querySelectorAll: (sel) => (sel === 'img' ? imgs : []),
+      },
+    };
+    const context = vm.createContext({
+      window: {
+        MailBeaconSearch: require('../ui/mail-search.js'),
+        MailBeaconSelection: require('../ui/mail-selection.js'),
+        MailBeaconOperations: require('../ui/mail-operations.js'),
+        MailBeaconViews: require('../ui/views.js'),
+        MailBeaconPrefs: require('../ui/prefs.js'),
+        MailBeaconBodyCache: require('../ui/body-cache.js'),
+        MailBeaconRules: require('../ui/rules.js'),
+        MailBeaconThreads: require('../ui/threads.js'),
+        MailBeaconExtras: require('../ui/compose-extras.js'),
+        __TAURI__: {
+          core: {
+            invoke: async (cmd) => {
+              if (cmd === 'fetch_mail_image') throw new Error('下载图片失败：HTTP 403 Forbidden');
+            },
+          },
+          event: { listen: async () => {} },
+        },
+        MailPulseQuote: require('../ui/compose-quote.js'),
+      },
+      document: { querySelector: (sel) => (sel === '#mail-frame' ? frame : null), addEventListener() {} },
+      ResizeObserver: class { observe() {} disconnect() {} },
+      MutationObserver: class { observe() {} disconnect() {} },
+      setTimeout: (fn, ms) => {
+        if (ms >= 500) {
+          hideTimers.push(fn);
+          return { unref() {} };
+        }
+        return setTimeout(fn, ms);
+      },
+      clearTimeout,
+      console,
+    });
+    context.window.MailBeaconPlatform = require('../ui/platform.js').forPlatform('macos');
+    vm.runInContext(
+      source.slice(0, source.indexOf('(async function boot()')) + '\nglobalThis.api = { S, mountFrame, remoteImageBarMarkup };',
+      context
+    );
+    vm.runInContext(
+      'S.accounts = [{ id: "g1", email: "me@gmail.com", proxy: { enabled: true, kind: "socks5", host: "127.0.0.1", port: 7897 } }]; S.showImages.add("from:support@racknerd.com");',
+      context
+    );
+    return { frame, api: context.api, flushHideTimers: () => { while (hideTimers.length) hideTimers.shift()(); } };
+  }
+
+  const msg = {
+    html: '<img src="https://my.racknerd.com/assets/img/logo.png" alt="RackNerd LLC">',
+    hasRemote: true,
+    from: { addr: 'support@racknerd.com' },
+  };
+  const sel = { accountId: 'g1', folder: 'INBOX', uid: 611 };
+
+  // (a) Already-decoded WebView image (complete && naturalWidth > 0) when fetch_mail_image fails -> 0 failed, no banner
+  {
+    const decodedLogo = makeImg({ src: 'https://my.racknerd.com/assets/img/logo.png', complete: true, naturalWidth: 290 });
+    const { frame, api, flushHideTimers } = bootReaderHarness([decodedLogo]);
+    api.mountFrame(msg, sel);
+    frame.onload();
+    await new Promise((r) => setTimeout(r, 20));
+
+    const st = api.S.remoteImageStates.get('g1|INBOX|611');
+    assert.notEqual(st?.state, 'error', 'already-decoded image must not enter error state');
+    assert.equal(st?.failed ?? 0, 0, 'failedCount must stay 0');
+    assert.equal(decodedLogo.dataset.mpFailed, undefined, 'must not mark mpFailed on decoded image');
+    assert.doesNotMatch(api.remoteImageBarMarkup(msg, sel, true), /图片加载失败/, 'must never render failure banner');
+    flushHideTimers();
+    assert.equal(api.remoteImageBarMarkup(msg, sel, true), '', 'loading bar hides cleanly after debounce');
+  }
+
+  // (b) fetch_mail_image fails first while WebView is still loading, then native <img> load succeeds -> banner clears to 0 failed
+  {
+    const inflightLogo = makeImg({ src: 'https://my.racknerd.com/assets/img/logo.png', complete: false, naturalWidth: 0 });
+    const { frame, api } = bootReaderHarness([inflightLogo]);
+    api.mountFrame(msg, sel);
+    frame.onload();
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(api.S.remoteImageStates.get('g1|INBOX|611')?.failed, 1, 'initially records 1 failed while WebView has not decoded yet');
+    assert.match(api.remoteImageBarMarkup(msg, sel, true), /1 张图片加载失败/);
+
+    inflightLogo.complete = true;
+    inflightLogo.naturalWidth = 290;
+    inflightLogo.emit('load');
+
+    const cleared = api.S.remoteImageStates.get('g1|INBOX|611');
+    assert.notEqual(cleared?.state, 'error', 'late native load clears error state');
+    assert.equal(cleared?.failed ?? 0, 0, 'failedCount decrements back to 0');
+    assert.equal(inflightLogo.dataset.mpFailed, undefined, 'clears mpFailed dataset flag');
+    assert.equal(api.remoteImageBarMarkup(msg, sel, true), '', 'failure banner disappears once image decodes');
+  }
+
+  // (c) Genuine broken image (naturalWidth === 0 + fetch_mail_image fails, plus tiny lazy placeholder) -> accurately reports failure
+  {
+    const brokenImg = makeImg({ src: 'https://my.racknerd.com/assets/img/missing.png', complete: true, naturalWidth: 0 });
+    const lazyPlaceholder = makeImg({
+      src: 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7',
+      dataSrc: 'https://my.racknerd.com/assets/img/lazy.png',
+      complete: true,
+      naturalWidth: 1,
+    });
+    const { frame, api } = bootReaderHarness([brokenImg, lazyPlaceholder]);
+    api.mountFrame(msg, sel);
+    frame.onload();
+    await new Promise((r) => setTimeout(r, 20));
+
+    const st = api.S.remoteImageStates.get('g1|INBOX|611');
+    assert.equal(st?.state, 'error');
+    assert.equal(st?.failed, 2, 'broken image and unhydrated 1x1 lazy placeholder both count as failed');
+    assert.match(api.remoteImageBarMarkup(msg, sel, true), /2 张图片加载失败/);
+  }
+});
+
+for (const kind of ['reader', 'quote']) {
+  test(`${kind} fitMailFrame prevents WKWebView @media + scrollbar oscillation at critical widths while keeping >8000px scrolling`, () => {
+    const observers = [];
+    let outerW = 653;
+    let desktopScrollH = 1541;
+    let mobileScrollH = 1550;
+    const deStyle = { overflowY: '' };
+    const frame = {
+      style: { height: '200px' },
+      isConnected: true,
+      get clientWidth() { return outerW; },
+    };
+    // Simulate macOS WKWebView layout where a horizontal scrollbar (9px) reduces clientHeight,
+    // spawning a 9px vertical scrollbar unless overflowY === 'hidden', which in turn shrinks
+    // clientWidth across @media (max-width: 649px) (653 -> 644px).
+    const computeLayout = () => {
+      const winH = parseFloat(frame.style.height) || 200;
+      const desktopOverflowsX = 710 > outerW;
+      const hbarIfDesktop = desktopOverflowsX ? 9 : 0;
+      const spawnsSpuriousVbar = deStyle.overflowY !== 'hidden' && (winH - hbarIfDesktop < desktopScrollH);
+      const clientWidth = outerW - (spawnsSpuriousVbar ? 9 : 0);
+      const mqMobile = clientWidth <= 649;
+      const scrollWidth = mqMobile ? clientWidth : Math.max(clientWidth, 710);
+      const scrollHeight = mqMobile ? mobileScrollH : desktopScrollH;
+      const hbar = scrollWidth > clientWidth ? 9 : 0;
+      const clientHeight = winH - hbar;
+      return { winH, clientWidth, clientHeight, scrollWidth, scrollHeight, mqMobile };
+    };
+    const de = {
+      style: deStyle,
+      get clientWidth() { return computeLayout().clientWidth; },
+      get clientHeight() { return computeLayout().clientHeight; },
+      get scrollWidth() { return computeLayout().scrollWidth; },
+      get scrollHeight() { return computeLayout().scrollHeight; },
+    };
+    frame.contentDocument = {
+      body: {},
+      documentElement: de,
+      defaultView: { get innerHeight() { return parseFloat(frame.style.height) || 200; } },
+      addEventListener() {},
+      querySelectorAll: () => [],
+    };
+    const sheet = { querySelector: () => frame, _quotePreview: { html: '<p>Meta</p>' }, _quoteRemoteImages: false };
+    const source = fs.readFileSync(require.resolve('../ui/app.js'), 'utf8');
+    const context = vm.createContext({
+      window: {
+        MailBeaconSearch: require('../ui/mail-search.js'),
+        MailBeaconSelection: require('../ui/mail-selection.js'),
+        MailBeaconOperations: require('../ui/mail-operations.js'),
+        MailBeaconViews: require('../ui/views.js'),
+        MailBeaconPrefs: require('../ui/prefs.js'),
+        MailBeaconBodyCache: require('../ui/body-cache.js'),
+        MailBeaconRules: require('../ui/rules.js'),
+        MailBeaconThreads: require('../ui/threads.js'),
+        MailBeaconExtras: require('../ui/compose-extras.js'),
+        MailBeaconPlatform: require('../ui/platform.js').forPlatform('macos'),
+        __TAURI__: { core: { invoke: async () => {} }, event: { listen: async () => {} } },
+        MailPulseQuote: require('../ui/compose-quote.js'),
+      },
+      document: { querySelector: () => frame, addEventListener() {} },
+      ResizeObserver: class { constructor(cb) { observers.push(cb); } observe() {} disconnect() {} },
+      MutationObserver: class { observe() {} disconnect() {} },
+      setTimeout,
+      clearTimeout,
+      console,
+    });
+    vm.runInContext(
+      source.slice(0, source.indexOf('(async function boot()')) + '\nglobalThis.api = { S, mountFrame, mountComposeQuote };',
+      context
+    );
+
+    if (kind === 'quote') context.api.mountComposeQuote(sheet);
+    else context.api.mountFrame({ html: '<p>Meta</p>', from: { addr: 'meta@example.test' } }, { accountId: 'a', folder: 'INBOX', uid: 610 });
+    frame.onload();
+
+    // 1. At critical 653px width: locks overflowY='hidden', adds +9px horizontal scrollbar thickness (1541 + 9 = 1550px), and never oscillates
+    assert.equal(deStyle.overflowY, 'hidden', 'suppresses spurious inner vertical scrollbar below 8000px');
+    assert.equal(de.clientWidth, 653, 'preserves full 653px desktop clientWidth without flipping @media <=649px');
+    assert.equal(frame.style.height, '1550px', 'compensates +9px horizontal scrollbar height in 1 step');
+    assert.equal(de.clientHeight, 1541, 'unclipped content clientHeight equals desktop scrollHeight');
+    for (let i = 0; i < 20; i++) observers.at(-1)();
+    assert.equal(frame.style.height, '1550px', 'remains completely stable across repeated ResizeObserver ticks');
+    assert.equal(deStyle.overflowY, 'hidden');
+
+    // 2. Ultra-long >8000px email latches overflowY='auto' and caps at 8000px without boundary toggling
+    desktopScrollH = 12000;
+    mobileScrollH = 12400;
+    observers.at(-1)();
+    assert.equal(frame.style.height, '8000px');
+    assert.equal(deStyle.overflowY, 'auto', 'ultra-long >8000px mail keeps inner vertical scrolling');
+    desktopScrollH = 7996;
+    mobileScrollH = 7996;
+    observers.at(-1)();
+    assert.equal(deStyle.overflowY, 'auto', 'latched overflow does not toggle near the 8000px boundary at same width');
+
+    // 3. Resizing outer pane width resets the latch when content reflows below 8000px
+    outerW = 760;
+    desktopScrollH = 1400;
+    mobileScrollH = 1480;
+    observers.at(-1)();
+    assert.equal(deStyle.overflowY, 'hidden', 'resets latch on outer width resize');
+    assert.equal(frame.style.height, '1400px', 'no horizontal overflow at 760px -> exact scrollHeight');
+  });
+}
+
+test('reader and compose scroll containers reserve stable scrollbar-gutter', () => {
+  const css = fs.readFileSync(require.resolve('../ui/style.css'), 'utf8');
+  assert.match(css, /\.read-scroll\s*\{[^}]*scrollbar-gutter:\s*stable\b/, '.read-scroll must set scrollbar-gutter: stable');
+  assert.match(css, /\.compose-editor\s*\{[^}]*scrollbar-gutter:\s*stable\b/, '.compose-editor must set scrollbar-gutter: stable');
+});

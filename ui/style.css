@@ -466,7 +466,7 @@ mark[data-mailbeacon-search-hit] { background: #fde047 !important; color: #1c191
 .tb-btn.plain { border-color: transparent; background: none; }
 .tb-btn.plain:hover:not(:disabled) { background: var(--hover); }
 
-.read-scroll { flex: 1; overflow-y: auto; min-height: 0; padding: 24px 28px 40px; }
+.read-scroll { flex: 1; overflow-y: auto; scrollbar-gutter: stable; min-height: 0; padding: 24px 28px 40px; }
 .read-scroll.is-entering { animation: reader-content-enter 200ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }
 @keyframes reader-content-enter {
   from { opacity: 0; transform: translateX(10px); }
@@ -807,7 +807,7 @@ mark[data-mailbeacon-search-hit] { background: #fde047 !important; color: #1c191
 .compose-confirm-actions { display: flex; justify-content: flex-end; gap: 10px; }
 .compose-sheet button:disabled { opacity: 0.55; }
 .compose-sheet .sheet-head h3 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.compose-editor { flex: 1; min-height: 0; overflow-y: auto; }
+.compose-editor { flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; }
 .compose-editor .compose-body { display: block; width: 100%; min-height: 160px; }
 div.compose-body { overflow-y: auto; overflow-wrap: break-word; cursor: text; }
 .compose-editor div.compose-body { overflow: visible; }

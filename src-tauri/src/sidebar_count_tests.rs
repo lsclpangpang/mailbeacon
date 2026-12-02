@@ -257,3 +257,164 @@ fn sidebar_confirmed_batch_removal_updates_total_once_and_keeps_empty_exact() {
     assert_eq!(empty.total.value, Some(0));
     assert!(empty.total.exact);
 }
+
+#[test]
+fn sidebar_status_detects_uid_next_turnover_at_constant_total_and_tracks_modseq_delta_need() {
+    let index = SearchIndex::in_memory().unwrap();
+    let key = crate::mail_ref::namespace("a", 1);
+    for uid in [1, 2] {
+        insert(&index, &seeded("a", 1, "[Gmail]/All Mail", 9, uid, "mail"));
+    }
+    index
+        .save_meta_with_cursors(
+            &key,
+            "[Gmail]/All Mail",
+            9,
+            false,
+            2,
+            2,
+            0,
+            Some(3),
+            Some(10),
+        )
+        .unwrap();
+    assert!(index.listed(&key, "[Gmail]/All Mail").unwrap().is_some());
+    assert!(
+        !index
+            .folder_needs_delta_sync("a", 1, "[Gmail]/All Mail")
+            .unwrap()
+    );
+
+    // Case 1: Only HIGHESTMODSEQ increased (flag/label change) -> headers_ready stays intact,
+    // while folder_needs_delta_sync becomes true!
+    index
+        .record_sidebar_status_full("a", 1, "[Gmail]/All Mail", 9, 2, Some(3), Some(14))
+        .unwrap();
+    assert!(
+        index.listed(&key, "[Gmail]/All Mail").unwrap().is_some(),
+        "flag-only MODSEQ bump must not discard complete header list"
+    );
+    assert!(
+        index
+            .folder_needs_delta_sync("a", 1, "[Gmail]/All Mail")
+            .unwrap()
+    );
+
+    // Case 2: 1 deleted + 1 arrived -> total stays 2, but uid_next advances 3 -> 4!
+    // Must invalidate stale enumeration!
+    index
+        .record_sidebar_status_full("a", 1, "[Gmail]/All Mail", 9, 2, Some(4), Some(15))
+        .unwrap();
+    assert!(
+        index.listed(&key, "[Gmail]/All Mail").unwrap().is_none(),
+        "uid_next advance at constant total must invalidate stale cached list"
+    );
+}
+
+#[test]
+fn sidebar_gmail_projected_folder_counts_and_deduplicated_totals_are_exact() {
+    let index = SearchIndex::in_memory().unwrap();
+    index
+        .save_folders(
+            "g",
+            1,
+            &[
+                crate::imap::Folder {
+                    path: "INBOX".into(),
+                    name: "收件箱".into(),
+                    role: "inbox".into(),
+                },
+                crate::imap::Folder {
+                    path: "[Gmail]/All Mail".into(),
+                    name: "所有邮件".into(),
+                    role: "all".into(),
+                },
+                crate::imap::Folder {
+                    path: "[Gmail]/Important".into(),
+                    name: "重要".into(),
+                    role: "important".into(),
+                },
+                crate::imap::Folder {
+                    path: "Work".into(),
+                    name: "Work".into(),
+                    role: "other".into(),
+                },
+            ],
+        )
+        .unwrap();
+    let key = crate::mail_ref::namespace("g", 1);
+    index.record_snapshot(&key, "INBOX", 7).unwrap();
+    index.record_snapshot(&key, "[Gmail]/All Mail", 9).unwrap();
+
+    let mut m1_inbox = seeded("g", 1, "INBOX", 7, 1, "dup starred");
+    m1_inbox.flagged = true;
+    m1_inbox.gm_msgid = Some("7001".into());
+    m1_inbox.gm_labels = vec!["\\Inbox".into(), "\\Important".into(), "\\Starred".into()];
+
+    let mut m1_all = seeded("g", 1, "[Gmail]/All Mail", 9, 101, "dup starred");
+    m1_all.flagged = true;
+    m1_all.gm_msgid = Some("7001".into());
+    m1_all.gm_labels = vec!["\\Inbox".into(), "\\Important".into(), "\\Starred".into()];
+
+    let mut m2_all = seeded("g", 1, "[Gmail]/All Mail", 9, 102, "archived work");
+    m2_all.flagged = true;
+    m2_all.gm_msgid = Some("7002".into());
+    m2_all.gm_labels = vec!["\\Starred".into(), "Work".into()];
+
+    index
+        .upsert_summaries(&key, "INBOX", 7, &[m1_inbox.clone()])
+        .unwrap();
+    index.save_meta(&key, "INBOX", 7, true, 1, 1, 1).unwrap();
+    index
+        .upsert_summaries(
+            &key,
+            "[Gmail]/All Mail",
+            9,
+            &[m1_all.clone(), m2_all.clone()],
+        )
+        .unwrap();
+    index
+        .save_meta(&key, "[Gmail]/All Mail", 9, true, 2, 2, 2)
+        .unwrap();
+
+    let raw_att = b"From: s@example.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhi\r\n--x\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=a.pdf\r\n\r\n%PDF\r\n--x--\r\n";
+    index
+        .index_full_body(&m1_inbox.message_ref().unwrap(), raw_att)
+        .unwrap();
+    index
+        .index_full_body(&m1_all.message_ref().unwrap(), raw_att)
+        .unwrap();
+    index
+        .index_full_body(
+            &m2_all.message_ref().unwrap(),
+            b"From: s@example.test\r\nSubject: plain\r\n\r\nno attachment\r\n",
+        )
+        .unwrap();
+
+    let imp_counts = index
+        .sidebar_folder_counts("g", 1, "[Gmail]/Important")
+        .unwrap();
+    assert_eq!(imp_counts.total.value, Some(1));
+    assert!(imp_counts.total.exact);
+
+    let work_counts = index.sidebar_folder_counts("g", 1, "Work").unwrap();
+    assert_eq!(work_counts.total.value, Some(1));
+    assert_eq!(work_counts.starred.value, Some(1));
+
+    let (starred_total, att_total) = index
+        .sidebar_gmail_starred_and_attachment_totals("g", 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        starred_total.value,
+        Some(2),
+        "starred count must include archived starred mail without double-counting INBOX+All Mail"
+    );
+    assert!(starred_total.exact);
+    assert_eq!(
+        att_total.value,
+        Some(1),
+        "attachment count must deduplicate INBOX + All Mail copies of gm_msgid 7001"
+    );
+    assert!(att_total.exact);
+}

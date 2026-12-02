@@ -436,7 +436,9 @@
     check_mail: () => new Promise((resolve) => setTimeout(() => resolve(location.search.includes("check-new") ? 1 : 0), 600)),
     list_messages: ({ accountId, folder, flaggedOnly, unreadOnly, before }) => folder === "__outbox"
       ? outbox.filter((i) => i.accountId === accountId).map((i) => ({ accountId, folder, uid: i.id, fromName: "我", fromAddr: accounts.find((a) => a.id === accountId).email, to: i.to, subject: i.subject, date: i.sendAt, seen: true, flagged: false, attachment: false, recipients: [] }))
-      : messages(accountId, folder)
+      : ((flaggedOnly && folder === "[Gmail]/All Mail" && !messages(accountId, folder).length)
+          ? messages(accountId, "INBOX")
+          : messages(accountId, folder))
       .filter(m => (!flaggedOnly || m.flagged) && (!unreadOnly || !m.seen) && (!before || m.uid < before))
       .map((m) => ({ recipients: [accounts.find((a) => a.id === accountId)?.email].filter(Boolean), ...m })),
     get_previews: ({ accountId, folder, uids }) => uids.map((u) => ({ uid: u, text: find(accountId, u, folder)?._prev || "" })),

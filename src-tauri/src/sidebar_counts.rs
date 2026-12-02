@@ -71,9 +71,13 @@ pub struct AccountCounts {
 pub struct Snapshot {
     pub accounts: Vec<AccountCounts>,
 }
+#[derive(Default)]
 pub struct Refresh {
     pub last_full: Option<Instant>,
     pub running: bool,
+    pub dirty_full: bool,
+    pub dirty_folders: std::collections::HashSet<String>,
+    pub trailing_scheduled: bool,
 }
 
 fn combine<'a>(counts: impl Iterator<Item = &'a Count>, complete: bool) -> Count {
@@ -129,23 +133,33 @@ fn snapshot_for(state: &AppState, selected: Option<&str>) -> Result<Snapshot> {
                     .unwrap_or_else(|| FolderCounts::unknown(&folder.path)),
             );
         }
-        let starred = folders
-            .iter()
-            .find(|f| f.folder.eq_ignore_ascii_case("INBOX"))
-            .map(|f| f.starred.clone())
-            .unwrap_or_else(Count::unknown);
-        let attachments = combine(
-            folders
+        let (starred, attachments) = if let Some((gm_starred, gm_attachments)) =
+            index.and_then(|i| {
+                i.sidebar_gmail_starred_and_attachment_totals(&account.id, account.receive_epoch)
+                    .ok()
+                    .flatten()
+            }) {
+            (gm_starred, gm_attachments)
+        } else {
+            let starred = folders
                 .iter()
-                .filter(|f| {
-                    catalog.iter().any(|c| {
-                        c.path == f.folder
-                            && !matches!(c.role.as_str(), "junk" | "trash" | "drafts")
+                .find(|f| f.folder.eq_ignore_ascii_case("INBOX"))
+                .map(|f| f.starred.clone())
+                .unwrap_or_else(Count::unknown);
+            let attachments = combine(
+                folders
+                    .iter()
+                    .filter(|f| {
+                        catalog.iter().any(|c| {
+                            c.path == f.folder
+                                && !matches!(c.role.as_str(), "junk" | "trash" | "drafts")
+                        })
                     })
-                })
-                .map(|f| &f.attachments),
-            catalog_complete,
-        );
+                    .map(|f| &f.attachments),
+                catalog_complete,
+            );
+            (starred, attachments)
+        };
         let send_records = state
             .sending()
             .and_then(|s| s.count(&account.id))
@@ -202,6 +216,7 @@ pub fn get_sidebar_counts(
     snapshot_for(&state, account_id.as_deref()).map_err(err)
 }
 
+#[allow(dead_code)]
 pub(crate) async fn status<T>(
     session: &mut async_imap::Session<T>,
     folder: &str,
@@ -220,6 +235,7 @@ where
                 folder: name,
                 messages: Some(count),
                 validity: Some(validity),
+                ..
             } if imap::mailbox_eq(&name, folder) && validity > 0 => Some((validity, count)),
             _ => None,
         })
@@ -227,6 +243,59 @@ where
 }
 
 static COUNT_NETWORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+const FULL_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+
+pub(crate) fn schedule_refresh(
+    app: AppHandle,
+    account_id: String,
+    force: bool,
+    folders: Vec<String>,
+) {
+    tauri::async_runtime::spawn(async move {
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
+        let folders_opt = (!folders.is_empty()).then_some(folders);
+        let _ =
+            refresh_sidebar_counts_inner(&state, &app, account_id, Some(force), folders_opt).await;
+    });
+}
+
+fn spawn_trailing_refresh(app: AppHandle, account_id: String, key: String, delay: Duration) {
+    tauri::async_runtime::spawn(async move {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
+        let action = {
+            let mut jobs = state.sidebar_count_jobs.lock().unwrap();
+            let Some(job) = jobs.get_mut(&key) else {
+                return;
+            };
+            job.trailing_scheduled = false;
+            if job.running {
+                return;
+            }
+            if job.dirty_full {
+                job.dirty_full = false;
+                job.dirty_folders.clear();
+                Some(None)
+            } else if !job.dirty_folders.is_empty() {
+                let subset: Vec<String> = job.dirty_folders.drain().collect();
+                Some(Some(subset))
+            } else {
+                None
+            }
+        };
+        if let Some(folders_opt) = action {
+            let _ =
+                refresh_sidebar_counts_inner(&state, &app, account_id, Some(false), folders_opt)
+                    .await;
+        }
+    });
+}
 
 #[tauri::command]
 pub async fn refresh_sidebar_counts(
@@ -236,9 +305,19 @@ pub async fn refresh_sidebar_counts(
     force: Option<bool>,
     folders: Option<Vec<String>>,
 ) -> CmdResult<Snapshot> {
+    refresh_sidebar_counts_inner(&state, &app, account_id, force, folders).await
+}
+
+async fn refresh_sidebar_counts_inner(
+    state: &AppState,
+    app: &AppHandle,
+    account_id: String,
+    force: Option<bool>,
+    folders: Option<Vec<String>>,
+) -> CmdResult<Snapshot> {
     let account = state.configured_account(&account_id).map_err(err)?;
     if account.receive_protocol == config::ReceiveProtocol::Pop3 {
-        return snapshot_for(&state, Some(&account_id)).map_err(err);
+        return snapshot_for(state, Some(&account_id)).map_err(err);
     }
     let requested_folders: Option<Vec<String>> = folders
         .map(|list| {
@@ -259,23 +338,33 @@ pub async fn refresh_sidebar_counts(
     let key = mail_ref::namespace(&account.id, account.receive_epoch);
     {
         let mut jobs = state.sidebar_count_jobs.lock().unwrap();
-        if jobs.get(&key).is_some_and(|j| {
-            j.running
-                || (!is_partial
-                    && force != Some(true)
-                    && j.last_full
-                        .is_some_and(|at| at.elapsed() < Duration::from_secs(30)))
-        }) {
-            return snapshot_for(&state, Some(&account_id)).map_err(err);
+        let entry = jobs.entry(key.clone()).or_default();
+        let cooldown_remaining = (!is_partial && force != Some(true))
+            .then(|| {
+                entry.last_full.and_then(|at| {
+                    let elapsed = at.elapsed();
+                    (elapsed < FULL_REFRESH_COOLDOWN).then(|| FULL_REFRESH_COOLDOWN - elapsed)
+                })
+            })
+            .flatten();
+        if entry.running || cooldown_remaining.is_some() {
+            if let Some(subset) = &requested_folders {
+                for f in subset {
+                    entry.dirty_folders.insert(f.clone());
+                }
+            } else {
+                entry.dirty_full = true;
+            }
+            if !entry.running && !entry.trailing_scheduled {
+                entry.trailing_scheduled = true;
+                let delay = cooldown_remaining
+                    .unwrap_or(Duration::from_millis(50))
+                    .max(Duration::from_millis(50));
+                spawn_trailing_refresh(app.clone(), account_id.clone(), key, delay);
+            }
+            return snapshot_for(state, Some(&account_id)).map_err(err);
         }
-        let prev_full = jobs.get(&key).and_then(|j| j.last_full);
-        jobs.insert(
-            key.clone(),
-            Refresh {
-                last_full: prev_full,
-                running: true,
-            },
-        );
+        entry.running = true;
     }
     let mut completed_full = false;
     let outcome = async {
@@ -324,6 +413,7 @@ pub async fn refresh_sidebar_counts(
                             acct.receive_epoch == epoch,
                             "收信服务器已更改，请重新读取数量"
                         );
+                        let caps = c.caps;
                         let mut out = Vec::with_capacity(targets.len());
                         let mut first_error = None;
                         for path in targets {
@@ -332,8 +422,8 @@ pub async fn refresh_sidebar_counts(
                                 epoch,
                                 &path,
                             )?;
-                            match status(&mut c.s, &path).await {
-                                Ok((validity, total)) => out.push((path, validity, total, rev)),
+                            match imap::mailbox_status_info(&mut c.s, &path, caps).await {
+                                Ok(info) => out.push((info, rev)),
                                 Err(error) => {
                                     let disconnected =
                                         download_protocol::connection_problem(&error);
@@ -351,22 +441,39 @@ pub async fn refresh_sidebar_counts(
                 })
                 .await?;
             let (rows, first_error) = statuses;
+            let mut check_all_mail: Option<String> = None;
             {
                 let _gate = state.account_gate(&account_id).read_owned().await;
                 anyhow::ensure!(
                     state.configured_account(&account_id)?.receive_epoch == account.receive_epoch,
                     "收信服务器已更改，请重新读取数量"
                 );
-                for (path, validity, total, revision) in rows {
-                    index.record_sidebar_status_if_current(
+                for (info, revision) in rows {
+                    index.record_sidebar_status_full_if_current(
                         &account.id,
                         account.receive_epoch,
-                        &path,
-                        validity,
-                        total,
+                        &info.folder,
+                        info.validity,
+                        info.messages,
+                        info.uid_next,
+                        info.highest_modseq,
                         revision,
                     )?;
+                    if cached_catalog
+                        .iter()
+                        .any(|f| f.role == "all" && imap::mailbox_eq(&f.path, &info.folder))
+                    {
+                        check_all_mail = Some(info.folder);
+                    }
                 }
+            }
+            if let Some(all_mail_path) = check_all_mail
+                && state.server_caps(&account.id).is_some_and(|c| c.gmail_ext)
+                && index
+                    .folder_needs_delta_sync(&account.id, account.receive_epoch, &all_mail_path)
+                    .unwrap_or(false)
+            {
+                state.schedule_gmail_all_mail_delta(app, &account);
             }
             if let Some(error) = first_error {
                 return Err(error);
@@ -376,9 +483,15 @@ pub async fn refresh_sidebar_counts(
 
         // Full refresh (or uncataloged account): reuse `with_bg` and `LIST-STATUS` (1 RTT when supported).
         let mut pre_revisions = HashMap::new();
-        for f in &cached_catalog {
-            if let Ok(rev) =
-                index.sidebar_status_revision(&account.id, account.receive_epoch, &f.path)
+        for f in cached_catalog.iter().chain(
+            index
+                .saved_folders(&account.id, account.receive_epoch)
+                .unwrap_or_default()
+                .iter(),
+        ) {
+            if !pre_revisions.contains_key(&f.path)
+                && let Ok(rev) =
+                    index.sidebar_status_revision(&account.id, account.receive_epoch, &f.path)
             {
                 pre_revisions.insert(f.path.clone(), rev);
             }
@@ -394,8 +507,9 @@ pub async fn refresh_sidebar_counts(
                         acct.receive_epoch == epoch,
                         "收信服务器已更改，请重新读取数量"
                     );
+                    let caps = c.caps;
                     let (folders, inline_statuses) =
-                        imap::list_folders_with_status(&mut c.s).await?;
+                        imap::list_folders_with_status_info(&mut c.s, Some(caps)).await?;
                     let targets: Vec<String> = match &subset_filter {
                         Some(subset) => folders
                             .iter()
@@ -407,12 +521,25 @@ pub async fn refresh_sidebar_counts(
                     let mut rows = Vec::with_capacity(targets.len());
                     let mut first_error = None;
                     for path in targets {
-                        if let Some(&(_, validity, total)) = inline_statuses
+                        if let Some(inline) = inline_statuses
                             .iter()
-                            .find(|(name, _, _)| imap::mailbox_eq(name, &path))
+                            .find(|s| imap::mailbox_eq(&s.folder, &path))
                         {
-                            let rev = pre_revisions.get(&path).copied().unwrap_or((0, 0));
-                            rows.push((path, validity, total, rev));
+                            let rev = match pre_revisions.get(&path).copied() {
+                                Some(r) => r,
+                                None => index_for_lane.sidebar_status_revision(
+                                    &account_id_ref,
+                                    epoch,
+                                    &path,
+                                )?,
+                            };
+                            rows.push((
+                                imap::MailboxStatusInfo {
+                                    folder: path,
+                                    ..inline.clone()
+                                },
+                                rev,
+                            ));
                             continue;
                         }
                         let rev = index_for_lane.sidebar_status_revision(
@@ -420,8 +547,8 @@ pub async fn refresh_sidebar_counts(
                             epoch,
                             &path,
                         )?;
-                        match status(&mut c.s, &path).await {
-                            Ok((validity, total)) => rows.push((path, validity, total, rev)),
+                        match imap::mailbox_status_info(&mut c.s, &path, caps).await {
+                            Ok(info) => rows.push((info, rev)),
                             Err(error) => {
                                 let disconnected = download_protocol::connection_problem(&error);
                                 if first_error.is_none() {
@@ -438,6 +565,10 @@ pub async fn refresh_sidebar_counts(
             })
             .await?;
 
+        let all_mail_path = listed_folders
+            .iter()
+            .find(|f| f.role == "all")
+            .map(|f| f.path.clone());
         {
             let _gate = state.account_gate(&account_id).read_owned().await;
             anyhow::ensure!(
@@ -450,16 +581,26 @@ pub async fn refresh_sidebar_counts(
                 .lock()
                 .unwrap()
                 .insert(account.id.clone(), listed_folders);
-            for (path, validity, total, revision) in collected_statuses {
-                index.record_sidebar_status_if_current(
+            for (info, revision) in collected_statuses {
+                index.record_sidebar_status_full_if_current(
                     &account.id,
                     account.receive_epoch,
-                    &path,
-                    validity,
-                    total,
+                    &info.folder,
+                    info.validity,
+                    info.messages,
+                    info.uid_next,
+                    info.highest_modseq,
                     revision,
                 )?;
             }
+        }
+        if let Some(all_mail) = all_mail_path
+            && state.server_caps(&account.id).is_some_and(|c| c.gmail_ext)
+            && index
+                .folder_needs_delta_sync(&account.id, account.receive_epoch, &all_mail)
+                .unwrap_or(false)
+        {
+            state.schedule_gmail_all_mail_delta(app, &account);
         }
         if let Some(error) = first_error {
             return Err(error);
@@ -468,15 +609,40 @@ pub async fn refresh_sidebar_counts(
         Ok(())
     }
     .await;
-    if let Some(job) = state.sidebar_count_jobs.lock().unwrap().get_mut(&key) {
-        job.running = false;
-        if completed_full {
-            job.last_full = Some(Instant::now());
+    let trailing_delay = {
+        let mut jobs = state.sidebar_count_jobs.lock().unwrap();
+        if let Some(job) = jobs.get_mut(&key) {
+            job.running = false;
+            if completed_full {
+                job.last_full = Some(Instant::now());
+            }
+            if (job.dirty_full || !job.dirty_folders.is_empty()) && !job.trailing_scheduled {
+                job.trailing_scheduled = true;
+                let delay = if job.dirty_full {
+                    job.last_full
+                        .and_then(|at| {
+                            let elapsed = at.elapsed();
+                            (elapsed < FULL_REFRESH_COOLDOWN)
+                                .then(|| FULL_REFRESH_COOLDOWN - elapsed)
+                        })
+                        .unwrap_or(Duration::from_millis(50))
+                } else {
+                    Duration::from_millis(50)
+                };
+                Some(delay)
+            } else {
+                None
+            }
+        } else {
+            None
         }
+    };
+    if let Some(delay) = trailing_delay {
+        spawn_trailing_refresh(app.clone(), account_id.clone(), key, delay);
     }
     // Aggregate once for the whole round, including folders fetched before a later failure.
     // This avoids repeatedly scanning every folder and reading local draft MIME for each STATUS.
-    let snapshot = snapshot_for(&state, Some(&account_id)).map_err(err)?;
+    let snapshot = snapshot_for(state, Some(&account_id)).map_err(err)?;
     let _ = app.emit("sidebarCounts", snapshot.clone());
     outcome.map_err(err)?;
     Ok(snapshot)

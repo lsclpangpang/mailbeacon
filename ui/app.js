@@ -18,6 +18,7 @@ const ICON = {
   sliders: '<path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4"/>',
   inbox: '<path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>',
   star: '<path d="M12 2.5l2.94 5.96 6.56.95-4.75 4.63 1.12 6.53L12 17.5l-5.87 3.07 1.12-6.53L2.5 9.41l6.56-.95z"/>',
+  important: '<path d="M3 7a2 2 0 0 1 2-2h10l6 7-6 7H5a2 2 0 0 1-2-2l4-5z"/>',
   draft: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z"/><path d="M14 2v4a2 2 0 0 0 2 2h4M16 13H8M16 17H8M10 9H8"/>',
   sent: '<path d="M22 2 15 22l-4-9-9-4z"/><path d="M22 2 11 13"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
@@ -68,7 +69,7 @@ const ICON = {
 };
 const icon = (name, cls = "") => `<svg class="i ${cls}" viewBox="0 0 24 24">${ICON[name]}</svg>`;
 
-const ROLE_ICON = { inbox: "inbox", drafts: "draft", sent: "sent", all: "mail", junk: "junk", trash: "trash", archive: "archive", other: "folder", outbox: "clock" };
+const ROLE_ICON = { inbox: "inbox", starred: "star", important: "important", drafts: "draft", sent: "sent", all: "mail", junk: "junk", trash: "trash", archive: "archive", other: "folder", outbox: "clock" };
 const X = () => window.MailBeaconExtras;
 const GMAIL_APP_PASSWORD_URL = "https://myaccount.google.com/apppasswords";
 const KINDS = [
@@ -122,6 +123,9 @@ const S = {
   sidebarCounts: new Map(), // 账户级数量快照，不从当前分页或搜索结果推算
   remindersLoaded: false,
   folderSeq: new Map(),
+  messages: new Map(), // sourceKey → 归一化后的唯一 Summary 实体
+  byLogicalId: new Map(), // "acct|epoch|gm:<gmMsgid>" → Set<sourceKey>（仅 Gmail 64 位字符串 ID）
+  logicalFlags: new Map(), // "acct|epoch|gm:<gmMsgid>" → { seen, flagged } 跨目录确认版本栅栏
   lists: new Map(),    // "acct|folder" → [summary]（folder 也可能是 "__starred"）
   results: new Map(),  // "acct|folder" → { query, items }：服务器搜索结果，不覆盖 lists
   loading: new Set(),  // 正在加载的 "acct|folder"
@@ -424,11 +428,33 @@ async function refreshSidebarCounts() {
 
 /** 当前视图里的邮件（已按时间排好、按搜索和「只看未读」过滤） */
 function searchActive() { return window.MailBeaconSearch?.active(S) ?? !!S.query.trim(); }
+function dedupeLogicalMessages(items, preferredFolder = "INBOX") {
+  if (!Array.isArray(items) || items.length < 2) return items;
+  const chosen = new Map();
+  const score = (m) => (isSel(m) ? 4 : 0) + (m.folder === "INBOX" ? 2 : 0) + (m.folder === preferredFolder ? 1 : 0);
+  for (const m of items) {
+    const lk = logicalKey(m);
+    if (!lk) continue;
+    const prev = chosen.get(lk);
+    if (!prev || score(m) > score(prev)) chosen.set(lk, m);
+  }
+  if (!chosen.size) return items;
+  const emitted = new Set();
+  const out = [];
+  for (const m of items) {
+    const lk = logicalKey(m);
+    if (!lk) { out.push(m); continue; }
+    if (emitted.has(lk)) continue;
+    emitted.add(lk);
+    out.push(chosen.get(lk));
+  }
+  return out;
+}
 function currentListRaw() {
   const query = S.query.trim();
   const q = query.toLocaleLowerCase();
   const scoped = S.results.get("__search");
-  if (searchActive() && scoped?.query === query) return scoped.items;
+  if (searchActive() && scoped?.query === query) return dedupeLogicalMessages(scoped.items, S.folder);
   if (searchActive() && !q) return [];
   const ids = S.acct === "all" ? S.accounts.map((a) => a.id) : [S.acct];
   let items = ids.flatMap((id) => {
@@ -444,6 +470,7 @@ function currentListRaw() {
   });
   // 按收件时间排，不按 UID：导入/迁移过的邮箱里两者顺序可能不一致
   items = items.slice().sort((a, b) => b.date - a.date || b.uid - a.uid);
+  if (q || window.MailBeaconViews.isVirtual(S.folder)) items = dedupeLogicalMessages(items, S.folder);
   // 「所有未读」里刚读过的邮件移出列表（正在看的那封除外）
   if (S.folder === "__unread") items = items.filter((m) => !m.seen || isSel(m));
   if (S.folder === "__starred") items = items.filter((m) => m.flagged || isSel(m));
@@ -485,6 +512,274 @@ const allLists = () => [...S.lists.values(), ...[...S.results.values()].map((r) 
 const isSel = (m) => S.sel && S.sel.accountId === m.accountId && S.sel.folder === m.folder && S.sel.uid === m.uid;
 
 const sameMsg = (m, accountId, folder, uid) => m.accountId === accountId && m.folder === folder && m.uid === uid;
+function entitySourceKey(m) {
+  if (!m || !m.accountId || m.uid == null) return "";
+  if (typeof MS === "function" && MS()?.key) return MS().key(m);
+  return JSON.stringify([m.accountId, m.receiveEpoch ?? 1, m.folder || "INBOX", m.uidValidity ?? 0, m.uid]);
+}
+function logicalKey(m) {
+  if (!m?.accountId || typeof m.gmMsgid !== "string" || !m.gmMsgid) return null;
+  return `${m.accountId}|${m.receiveEpoch ?? 1}|gm:${m.gmMsgid}`;
+}
+function syncGmailStarredLabel(m, flagged) {
+  if (!Array.isArray(m?.gmLabels)) return;
+  const has = m.gmLabels.includes("\\Starred");
+  if (flagged && !has) m.gmLabels = [...m.gmLabels, "\\Starred"];
+  else if (!flagged && has) m.gmLabels = m.gmLabels.filter((l) => l !== "\\Starred");
+}
+function removeGmailLabel(m, label) {
+  if (!label || !Array.isArray(m?.gmLabels)) return;
+  if (m.gmLabels.includes(label)) m.gmLabels = m.gmLabels.filter((l) => l !== label);
+}
+function addGmailLabel(m, label) {
+  if (!label || !Array.isArray(m?.gmLabels)) return;
+  if (!m.gmLabels.includes(label)) m.gmLabels = [...m.gmLabels, label];
+}
+function gmailLabelForFolder(accountId, folderPath) {
+  if (!folderPath || folderPath.startsWith("__")) return null;
+  if (folderPath === "INBOX") return "\\Inbox";
+  const role = folderInfo(accountId, folderPath)?.role;
+  if (role === "all") return null;
+  const roleMap = {
+    inbox: "\\Inbox",
+    starred: "\\Starred",
+    important: "\\Important",
+    sent: "\\Sent",
+    drafts: "\\Draft",
+    junk: "\\Spam",
+    trash: "\\Trash",
+  };
+  return roleMap[role] || folderPath;
+}
+function isInboxMember(m) {
+  if (!m) return false;
+  if (m.folder === "INBOX") return true;
+  return Array.isArray(m.gmLabels) && m.gmLabels.includes("\\Inbox");
+}
+function isEntityInboxUnread(target) {
+  if (!target) return null;
+  const { accountId, folder, uid } = target;
+  const epoch = target.receiveEpoch ?? account(accountId)?.receiveEpoch ?? 1;
+  const matches = [];
+  for (const list of allLists()) {
+    for (const m of list) if (sameMsg(m, accountId, folder, uid)) matches.push(m);
+  }
+  for (const m of S.messages.values()) {
+    if (sameMsg(m, accountId, folder, uid) && !matches.includes(m)) matches.push(m);
+  }
+  const gmId = [target.gmMsgid, ...matches.map((m) => m.gmMsgid)]
+    .find((v) => typeof v === "string" && v.length > 0) || null;
+  if (gmId) {
+    const lk = `${accountId}|${epoch}|gm:${gmId}`;
+    for (const sk of S.byLogicalId.get(lk) || []) {
+      const m = S.messages.get(sk);
+      if (m && !matches.includes(m)) matches.push(m);
+    }
+    for (const list of allLists()) {
+      for (const m of list) {
+        if (m.accountId === accountId && (m.receiveEpoch ?? 1) === epoch && m.gmMsgid === gmId && !matches.includes(m)) {
+          matches.push(m);
+        }
+      }
+    }
+  }
+  const inboxRows = matches.filter(isInboxMember);
+  if (!inboxRows.length) return isInboxMember(target) ? !target.seen : null;
+  const realInbox = inboxRows.find((m) => m.folder === "INBOX");
+  return realInbox ? !realInbox.seen : !inboxRows[0].seen;
+}
+function registerLogicalIndex(m, sk = entitySourceKey(m)) {
+  const lk = logicalKey(m);
+  if (!lk || !sk) return;
+  let set = S.byLogicalId.get(lk);
+  if (!set) {
+    set = new Set();
+    S.byLogicalId.set(lk, set);
+  }
+  set.add(sk);
+}
+function deleteCanonicalEntity(m, sk = entitySourceKey(m)) {
+  if (!sk) return;
+  const existing = S.messages.get(sk) || m;
+  S.messages.delete(sk);
+  const lk = existing && logicalKey(existing);
+  const set = lk && S.byLogicalId.get(lk);
+  if (set) {
+    set.delete(sk);
+    if (!set.size) S.byLogicalId.delete(lk);
+  }
+}
+function recordLogicalFlagMutation(lk, flag, value, { primaryFolder = null, primaryRev = undefined, folderRevisions = null, siblings = [] } = {}) {
+  if (!lk) return;
+  const entryMap = S.logicalFlags.get(lk) || {};
+  const prev = entryMap[flag];
+  const exactRevs = {};
+  const minRevs = { ...(prev?.minFolderRevisions || {}) };
+  if (primaryFolder && Number.isSafeInteger(primaryRev)) {
+    exactRevs[primaryFolder] = primaryRev;
+    minRevs[primaryFolder] = primaryRev;
+  }
+  if (folderRevisions && typeof folderRevisions === "object") {
+    for (const [fld, rev] of Object.entries(folderRevisions)) {
+      if (Number.isSafeInteger(rev)) {
+        exactRevs[fld] = rev;
+        minRevs[fld] = rev;
+      }
+    }
+  }
+  for (const sib of siblings) {
+    if (!sib?.folder || Number.isSafeInteger(exactRevs[sib.folder])) continue;
+    const sibConfirmedRev = S.confirmedFlags.get(entitySourceKey(sib))?.[flag]?.revision;
+    if (Number.isSafeInteger(sibConfirmedRev)) {
+      minRevs[sib.folder] = Math.max(minRevs[sib.folder] || 0, sibConfirmedRev + 1);
+    }
+  }
+  entryMap[flag] = {
+    value,
+    origin: "mutation",
+    folderRevisions: exactRevs,
+    minFolderRevisions: minRevs,
+  };
+  S.logicalFlags.set(lk, entryMap);
+}
+function reconcileLogicalFlags(source, merged, revision, { fromLocal = false, serverPush = false, acknowledgement = false } = {}) {
+  if (acknowledgement || !merged) return merged;
+  const lk = logicalKey(merged) || logicalKey(source);
+  if (!lk) return merged;
+  const entryMap = S.logicalFlags.get(lk);
+  if (!entryMap) return merged;
+  const folder = merged.folder || source?.folder || "INBOX";
+  const sk = entitySourceKey(source);
+  for (const flag of ["seen", "flagged"]) {
+    if (typeof merged[flag] !== "boolean") continue;
+    const logical = entryMap[flag];
+    if (!logical || logical.origin !== "mutation") continue;
+    const minRev = logical.minFolderRevisions?.[folder];
+    if (Number.isSafeInteger(minRev)) {
+      if (!Number.isSafeInteger(revision) || revision < minRev) {
+        merged[flag] = logical.value;
+        if (sk) {
+          const saved = S.confirmedFlags.get(sk) || {};
+          saved[flag] = { revision: minRev, value: logical.value, origin: "mutation" };
+          S.confirmedFlags.set(sk, saved);
+        }
+      } else if (!fromLocal) {
+        logical.value = merged[flag];
+        logical.origin = "observed";
+        logical.folderRevisions[folder] = revision;
+        logical.minFolderRevisions[folder] = revision;
+      }
+    } else if (merged[flag] !== logical.value) {
+      merged[flag] = logical.value;
+      const calibrated = Number.isSafeInteger(revision) ? revision + 1 : null;
+      if (calibrated !== null) logical.minFolderRevisions[folder] = calibrated;
+      if (sk) {
+        const saved = S.confirmedFlags.get(sk) || {};
+        saved[flag] = { revision: calibrated, value: logical.value, origin: "mutation" };
+        S.confirmedFlags.set(sk, saved);
+      }
+    } else if (Number.isSafeInteger(revision)) {
+      logical.minFolderRevisions[folder] = revision;
+    }
+  }
+  return merged;
+}
+function purgeAccountEntities(accountId, predicate = null) {
+  for (const [sk, m] of S.messages) {
+    if (m.accountId !== accountId || (predicate && !predicate(m))) continue;
+    deleteCanonicalEntity(m, sk);
+  }
+  const prefix = `["${accountId}",`;
+  for (const map of [S.confirmedFlags, S.seenIntents, S.flagOperations]) {
+    for (const k of [...map.keys()]) {
+      if (!k.startsWith(prefix)) continue;
+      if (!predicate) { map.delete(k); continue; }
+      try {
+        const parsed = JSON.parse(k);
+        if (Array.isArray(parsed) && predicate({
+          accountId: parsed[0],
+          receiveEpoch: parsed[1],
+          folder: parsed[2],
+          uidValidity: parsed[3],
+          uid: parsed[4],
+        })) map.delete(k);
+      } catch { /* ignore malformed custom key */ }
+    }
+  }
+  if (!predicate) {
+    for (const k of [...S.byLogicalId.keys()]) if (k.startsWith(accountId + "|")) S.byLogicalId.delete(k);
+    for (const k of [...S.logicalFlags.keys()]) if (k.startsWith(accountId + "|")) S.logicalFlags.delete(k);
+  } else {
+    for (const k of [...S.logicalFlags.keys()]) {
+      if (k.startsWith(accountId + "|") && !S.byLogicalId.has(k)) S.logicalFlags.delete(k);
+    }
+  }
+}
+function internMessage(raw, revision = undefined, options = {}) {
+  if (!raw || typeof raw !== "object") return raw;
+  const acknowledgement = options === true || !!options?.acknowledgement;
+  const fromLocal = !!options?.fromLocal;
+  const serverPush = !!options?.serverPush;
+  const sk = entitySourceKey(raw);
+  if (!sk) return raw;
+  const existing = S.messages.get(sk);
+  const merged = mergeConfirmedFlags(raw, raw, revision, acknowledgement, { serverPush });
+  const lk = logicalKey(merged) || (existing && logicalKey(existing));
+  if (lk && !merged.gmMsgid && existing?.gmMsgid) merged.gmMsgid = existing.gmMsgid;
+  reconcileLogicalFlags(raw, merged, revision, { fromLocal, serverPush, acknowledgement });
+  if (typeof merged.flagged === "boolean") syncGmailStarredLabel(merged, merged.flagged);
+  if (existing) {
+    const keepOnline = fromLocal && existing.localOnly === false;
+    const prevGmMsgid = existing.gmMsgid;
+    const prevGmThrid = existing.gmThrid;
+    const prevGmLabels = existing.gmLabels;
+    Object.assign(existing, merged);
+    if (keepOnline) existing.localOnly = false;
+    if (merged.gmMsgid === undefined && prevGmMsgid !== undefined) existing.gmMsgid = prevGmMsgid;
+    if (merged.gmThrid === undefined && prevGmThrid !== undefined) existing.gmThrid = prevGmThrid;
+    if (merged.gmLabels === undefined && prevGmLabels !== undefined) existing.gmLabels = prevGmLabels;
+    registerLogicalIndex(existing, sk);
+    return existing;
+  }
+  const canonical = { ...merged };
+  S.messages.set(sk, canonical);
+  registerLogicalIndex(canonical, sk);
+  return canonical;
+}
+function syncVirtualListsForAccount(accountId, candidates = []) {
+  const unreadKey = key(accountId, "__unread");
+  if (S.lists.has(unreadKey)) {
+    const list = (S.lists.get(unreadKey) || []).filter((m) => !m.seen || isSel(m));
+    const unreadSources = new Set(listSources(accountId, "__unread").map((s) => s.folder));
+    for (const m of candidates) {
+      if (m.accountId !== accountId || m.seen || !unreadSources.has(m.folder)) continue;
+      const sk = entitySourceKey(m), lk = logicalKey(m);
+      if (!list.some((x) => entitySourceKey(x) === sk || (lk && logicalKey(x) === lk))) list.push(m);
+    }
+    list.sort((a, b) => b.date - a.date || b.uid - a.uid);
+    S.lists.set(unreadKey, list);
+  }
+  const starredKey = key(accountId, "__starred");
+  if (S.lists.has(starredKey)) {
+    const list = (S.lists.get(starredKey) || []).filter((m) => m.flagged || isSel(m));
+    const starredSources = new Set(listSources(accountId, "__starred").map((s) => s.folder));
+    const byGroup = new Map();
+    for (const m of candidates) {
+      if (m.accountId !== accountId || !m.flagged) continue;
+      const isGmail = typeof m.gmMsgid === "string" && m.gmMsgid.length > 0;
+      if (!isGmail && !starredSources.has(m.folder)) continue;
+      const groupKey = logicalKey(m) || entitySourceKey(m);
+      const prev = byGroup.get(groupKey);
+      if (!prev || (starredSources.has(m.folder) && !starredSources.has(prev.folder))) byGroup.set(groupKey, m);
+    }
+    for (const m of byGroup.values()) {
+      const sk = entitySourceKey(m), lk = logicalKey(m);
+      if (!list.some((x) => entitySourceKey(x) === sk || (lk && logicalKey(x) === lk))) list.push(m);
+    }
+    list.sort((a, b) => b.date - a.date || b.uid - a.uid);
+    S.lists.set(starredKey, list);
+  }
+}
 function findMsg(sel) {
   if (!sel) return null;
   for (const list of allLists()) {
@@ -494,27 +789,284 @@ function findMsg(sel) {
   if (S.attachmentPreviewMail && sameMsg(S.attachmentPreviewMail, sel.accountId, sel.folder, sel.uid)) {
     return S.attachmentPreviewMail;
   }
+  for (const m of S.messages.values()) {
+    if (sameMsg(m, sel.accountId, sel.folder, sel.uid) && (!sel.receiveEpoch || !m.receiveEpoch || m.receiveEpoch === sel.receiveEpoch) && (!sel.uidValidity || !m.uidValidity || m.uidValidity === sel.uidValidity)) {
+      return m;
+    }
+  }
   return null;
 }
 
-/** 本地修改某封邮件（所有列表里的副本一起改） */
-function patchMsg(accountId, folder, uid, patch, source = null) {
+function applyEntityPatch(target, patch, { source = null, flagsRevision = undefined, folderRevisions = null, acknowledgement = false, updateUnreadCount = false, prevInboxUnread = undefined } = {}) {
+  if (!target || !patch) return [];
+  const { accountId, folder, uid } = target;
+  const epoch = target.receiveEpoch ?? source?.receiveEpoch ?? account(accountId)?.receiveEpoch ?? 1;
+  const matchesPrimary = (m) => sameMsg(m, accountId, folder, uid)
+    && (!source || sameMailSource(window.MailBeaconSearch?.source(m), source));
+
+  const primarySet = new Set();
   for (const list of allLists()) {
-    for (const m of list) if (sameMsg(m, accountId, folder, uid) && (!source || sameMailSource(window.MailBeaconSearch.source(m), source))) Object.assign(m, patch);
+    for (const m of list) if (matchesPrimary(m)) primarySet.add(m);
   }
+  for (const m of S.messages.values()) {
+    if (matchesPrimary(m)) primarySet.add(m);
+  }
+  const primaryList = [...primarySet];
+  const gmId = [patch.gmMsgid, target.gmMsgid, ...primaryList.map((m) => m.gmMsgid)]
+    .find((v) => typeof v === "string" && v.length > 0) || null;
+  const lk = gmId ? `${accountId}|${epoch}|gm:${gmId}` : null;
+
+  const hasCrossFolderField = "seen" in patch || "flagged" in patch || "gmLabels" in patch;
+  const siblingSet = new Set();
+  if (gmId && hasCrossFolderField) {
+    for (const sk of S.byLogicalId.get(lk) || []) {
+      const m = S.messages.get(sk);
+      if (m && !primarySet.has(m)) siblingSet.add(m);
+    }
+    for (const list of allLists()) {
+      for (const m of list) {
+        if (!primarySet.has(m) && m.accountId === accountId && (m.receiveEpoch ?? 1) === epoch && m.gmMsgid === gmId) {
+          siblingSet.add(m);
+        }
+      }
+    }
+  }
+
+  const allMatched = [...primaryList, ...siblingSet];
+  const inboxEntities = allMatched.filter(isInboxMember);
+  const realInboxBefore = inboxEntities.find((m) => m.folder === "INBOX");
+  const computedWasInboxUnread = inboxEntities.length
+    ? (realInboxBefore ? !realInboxBefore.seen : !inboxEntities[0].seen)
+    : null;
+  const wasInboxUnread = typeof prevInboxUnread === "boolean" || prevInboxUnread === null
+    ? prevInboxUnread
+    : computedWasInboxUnread;
+
+  if (acknowledgement) {
+    const flagKeys = ["seen", "flagged"].filter((f) => typeof patch[f] === "boolean");
+    if (flagKeys.length) {
+      const primarySource = source || primaryList[0] || target;
+      const primaryRev = Number.isSafeInteger(flagsRevision)
+        ? flagsRevision
+        : (Number.isSafeInteger(folderRevisions?.[folder]) ? folderRevisions[folder] : undefined);
+      if (lk) {
+        for (const f of flagKeys) {
+          recordLogicalFlagMutation(lk, f, patch[f], {
+            primaryFolder: folder,
+            primaryRev,
+            folderRevisions,
+            siblings: [...siblingSet],
+          });
+        }
+      }
+      if (entitySourceKey(primarySource)) {
+        const flagPatch = Object.fromEntries(flagKeys.map((f) => [f, patch[f]]));
+        mergeConfirmedFlags(primarySource, flagPatch, primaryRev, true);
+      }
+      for (const sib of siblingSet) {
+        const sibRev = Number.isSafeInteger(folderRevisions?.[sib.folder]) ? folderRevisions[sib.folder] : undefined;
+        const flagPatch = Object.fromEntries(flagKeys.map((f) => [f, patch[f]]));
+        mergeConfirmedFlags(sib, flagPatch, sibRev, true);
+      }
+    }
+  }
+
+  for (const m of primaryList) {
+    Object.assign(m, patch);
+    if (typeof patch.flagged === "boolean") syncGmailStarredLabel(m, patch.flagged);
+    if (gmId && !m.gmMsgid) m.gmMsgid = gmId;
+    registerLogicalIndex(m);
+  }
+
+  if (siblingSet.size) {
+    const sibPatch = {};
+    if (typeof patch.seen === "boolean") sibPatch.seen = patch.seen;
+    if (typeof patch.flagged === "boolean") sibPatch.flagged = patch.flagged;
+    if (Array.isArray(patch.gmLabels)) sibPatch.gmLabels = [...patch.gmLabels];
+    for (const sib of siblingSet) {
+      Object.assign(sib, sibPatch);
+      if (typeof sibPatch.flagged === "boolean") syncGmailStarredLabel(sib, sibPatch.flagged);
+      registerLogicalIndex(sib);
+    }
+  }
+
+  if (updateUnreadCount && typeof patch.seen === "boolean") {
+    const live = S.live[accountId];
+    const inboxRev = folder === "INBOX" && Number.isSafeInteger(flagsRevision)
+      ? flagsRevision
+      : (Number.isSafeInteger(folderRevisions?.INBOX) ? folderRevisions.INBOX : undefined);
+    const alreadyCountedByUnreadEvent = Number.isSafeInteger(inboxRev)
+      && Number.isSafeInteger(live?.unreadCountRevision)
+      && live.unreadCountRevision >= inboxRev;
+    if (live && Number.isSafeInteger(inboxRev)) {
+      live.unreadRevision = Math.max(live.unreadRevision || 0, inboxRev);
+    }
+    if (typeof wasInboxUnread === "boolean" && live && typeof live.unread === "number" && !alreadyCountedByUnreadEvent) {
+      const nowInboxUnread = !patch.seen;
+      if (wasInboxUnread !== nowInboxUnread) {
+        live.unread = Math.max(0, live.unread + (nowInboxUnread ? 1 : -1));
+      }
+      if (Number.isSafeInteger(inboxRev)) {
+        live.unreadCountRevision = Math.max(live.unreadCountRevision || 0, inboxRev);
+      }
+    }
+  }
+
+  if ("seen" in patch || "flagged" in patch) {
+    syncVirtualListsForAccount(accountId, allMatched);
+  }
+  return allMatched;
 }
-function dropMsg(accountId, folder, uid) {
-  viewCache.deleteMessage(accountId, folder, uid);
-  // 会话里删掉、移走的邮件不再显示，下次打开时重新查
+
+function dropEntity(target, { action = null, targetFolder = null, viewFolder = null, prevInboxUnread = undefined, inboxRevision = undefined } = {}) {
+  if (!target) return [];
+  const { accountId, folder, uid } = target;
+  const epoch = target.receiveEpoch ?? account(accountId)?.receiveEpoch ?? 1;
+  const primaryMatches = [];
+  for (const list of allLists()) {
+    for (const m of list) if (sameMsg(m, accountId, folder, uid)) primaryMatches.push(m);
+  }
+  const fromStore = [...S.messages.values()].filter((m) => sameMsg(m, accountId, folder, uid));
+  const gmId = [target.gmMsgid, ...primaryMatches.map((m) => m.gmMsgid), ...fromStore.map((m) => m.gmMsgid)]
+    .find((v) => typeof v === "string" && v.length > 0) || null;
+
+  const allMailPath = folderByRole(accountId, "all")?.path || "[Gmail]/All Mail";
+  const isAllMailSource = folder === allMailPath || folderInfo(accountId, folder)?.role === "all";
+  const targetRole = targetFolder ? folderInfo(accountId, targetFolder)?.role : null;
+  const dropAllSiblings = !!gmId && (action === "trash" || action === "junk" || targetRole === "trash" || targetRole === "junk");
+
+  const toDrop = new Map();
+  const addDrop = (acct, fld, u, ep = epoch, uv = undefined) => {
+    const id = `${acct}|${fld}|${u}`;
+    if (!toDrop.has(id)) toDrop.set(id, { accountId: acct, folder: fld, uid: u, receiveEpoch: ep, uidValidity: uv });
+  };
+  addDrop(accountId, folder, uid, epoch, target.uidValidity);
+
+  const adjustUnreadForRemoval = (wasUnread) => {
+    const live = S.live[accountId];
+    if (!wasUnread || !live || typeof live.unread !== "number") return;
+    const alreadyCounted = Number.isSafeInteger(inboxRevision)
+      && Number.isSafeInteger(live.unreadCountRevision)
+      && live.unreadCountRevision >= inboxRevision;
+    if (Number.isSafeInteger(inboxRevision)) {
+      live.unreadRevision = Math.max(live.unreadRevision || 0, inboxRevision);
+    }
+    if (!alreadyCounted) {
+      live.unread = Math.max(0, live.unread - 1);
+      if (Number.isSafeInteger(inboxRevision)) {
+        live.unreadCountRevision = Math.max(live.unreadCountRevision || 0, inboxRevision);
+      }
+    }
+  };
+
+  if (gmId) {
+    const lk = `${accountId}|${epoch}|gm:${gmId}`;
+    const siblings = [];
+    for (const sk of S.byLogicalId.get(lk) || []) {
+      const m = S.messages.get(sk);
+      if (m) siblings.push(m);
+    }
+    for (const list of allLists()) {
+      for (const m of list) {
+        if (m.accountId === accountId && (m.receiveEpoch ?? 1) === epoch && m.gmMsgid === gmId && !siblings.includes(m)) {
+          siblings.push(m);
+        }
+      }
+    }
+    const computedInboxUnread = (() => {
+      const inboxRows = siblings.filter(isInboxMember);
+      if (!inboxRows.length) return false;
+      const realInbox = inboxRows.find((m) => m.folder === "INBOX");
+      return realInbox ? !realInbox.seen : !inboxRows[0].seen;
+    })();
+    const wasInboxUnread = typeof prevInboxUnread === "boolean" ? prevInboxUnread : computedInboxUnread;
+
+    if (dropAllSiblings) {
+      for (const sib of siblings) {
+        addDrop(sib.accountId, sib.folder, sib.uid, sib.receiveEpoch ?? epoch, sib.uidValidity);
+      }
+      adjustUnreadForRemoval(wasInboxUnread);
+    } else if (action === "archive") {
+      // Gmail archive ALWAYS removes \Inbox and retains the [Gmail]/All Mail entity!
+      for (const sib of siblings) {
+        removeGmailLabel(sib, "\\Inbox");
+        if (sib.folder === "INBOX") {
+          addDrop(sib.accountId, "INBOX", sib.uid, sib.receiveEpoch ?? epoch, sib.uidValidity);
+        }
+      }
+      if (isAllMailSource) {
+        toDrop.delete(`${accountId}|${folder}|${uid}`);
+      }
+      for (const listKey of [key(accountId, "INBOX"), key(accountId, "__unread")]) {
+        if (S.lists.has(listKey)) {
+          S.lists.set(listKey, (S.lists.get(listKey) || []).filter((m) => m.gmMsgid !== gmId));
+        }
+      }
+      adjustUnreadForRemoval(wasInboxUnread);
+    } else if (action === "move" || action === "inbox") {
+      const effectiveTarget = action === "inbox" ? "INBOX" : targetFolder;
+      const dstLabel = gmailLabelForFolder(accountId, effectiveTarget);
+      const srcFolderForLabel = isAllMailSource ? viewFolder : folder;
+      const srcLabel = srcFolderForLabel && srcFolderForLabel !== allMailPath
+        ? gmailLabelForFolder(accountId, srcFolderForLabel)
+        : null;
+      for (const sib of siblings) {
+        if (srcLabel) removeGmailLabel(sib, srcLabel);
+        if (dstLabel) addGmailLabel(sib, dstLabel);
+        if (srcLabel === "\\Inbox" && sib.folder === "INBOX") {
+          addDrop(sib.accountId, "INBOX", sib.uid, sib.receiveEpoch ?? epoch, sib.uidValidity);
+        }
+      }
+      if (isAllMailSource) {
+        // Projected row in viewFolder (e.g. "Work" -> "Projects"): keep All Mail entity, remove only from viewFolder!
+        toDrop.delete(`${accountId}|${folder}|${uid}`);
+        if (viewFolder && viewFolder !== folder && S.lists.has(key(accountId, viewFolder))) {
+          S.lists.set(key(accountId, viewFolder), (S.lists.get(accountId + "|" + viewFolder) || []).filter((m) => m.gmMsgid !== gmId));
+        }
+        if (srcLabel === "\\Inbox" && S.lists.has(key(accountId, "__unread"))) {
+          S.lists.set(key(accountId, "__unread"), (S.lists.get(key(accountId, "__unread")) || []).filter((m) => m.gmMsgid !== gmId));
+        }
+      }
+      if (srcLabel === "\\Inbox" && dstLabel !== "\\Inbox") {
+        adjustUnreadForRemoval(wasInboxUnread);
+      }
+    }
+  }
+
+  const dropped = [...toDrop.values()];
+  const isDropped = (m) => dropped.some((d) => sameMsg(m, d.accountId, d.folder, d.uid));
+  for (const d of dropped) {
+    if (action) S.removed.add(messageKey(d));
+    viewCache.deleteMessage(d.accountId, d.folder, d.uid);
+  }
+  for (const [sk, m] of S.messages) {
+    if (!isDropped(m)) continue;
+    deleteCanonicalEntity(m, sk);
+  }
   if (S.thread) {
-    S.thread.items = S.thread.items.filter((m) => !sameMsg(m, accountId, folder, uid));
+    S.thread.items = S.thread.items.filter((m) => !isDropped(m));
     S.thread.stale = true;
   }
   for (const [k, list] of S.lists) {
     if (!k.startsWith(accountId + "|")) continue;
-    S.lists.set(k, list.filter((m) => !sameMsg(m, accountId, folder, uid)));
+    S.lists.set(k, list.filter((m) => !isDropped(m)));
   }
-  for (const r of S.results.values()) r.items = r.items.filter((m) => !sameMsg(m, accountId, folder, uid));
+  for (const r of S.results.values()) {
+    r.items = r.items.filter((m) => !isDropped(m));
+  }
+  if (dropped.length) {
+    attachmentCenter?.dropSource?.((src) => !!src && isDropped(src));
+    attachmentCenter?.scheduleRefresh?.();
+  }
+  return dropped;
+}
+
+/** 本地修改某封邮件（所有列表里的副本一起改） */
+function patchMsg(accountId, folder, uid, patch, source = null) {
+  applyEntityPatch({ accountId, folder, uid }, patch, { source });
+}
+function dropMsg(accountId, folder, uid) {
+  dropEntity({ accountId, folder, uid });
 }
 
 async function loadFolders(accountId, { report = false } = {}) {
@@ -526,14 +1078,21 @@ async function loadFolders(accountId, { report = false } = {}) {
     if (saved?.length && S.folderSeq.get(accountId) === seq && (account(accountId)?.receiveEpoch ?? 1) === epoch && !S.folders[accountId]) { S.folders[accountId] = saved; render(); }
     const folders = await invoke("list_folders", { accountId });
     if (S.folderSeq.get(accountId) === seq && (account(accountId)?.receiveEpoch ?? 1) === epoch) {
+      const view = S.folder;
+      const prevSources = window.MailBeaconViews.isVirtual(view)
+        ? JSON.stringify(window.MailBeaconViews.sources(view, S.folders[accountId] || []))
+        : "";
       S.folders[accountId] = folders;
       scheduleSidebarCounts({ accountId, remote: true });
       S.folderErrors.delete(accountId);
       redrawNotifySection(accountId);
-      // 之前因为缺少文件夹列表没能加载的聚合视图，现在补上
-      const view = S.folder;
+      // 之前因为缺少文件夹列表没能加载的聚合视图，或真实源文件夹变化（如 Gmail 星标走 All Mail），现在补上
       const k = key(accountId, view);
-      if (window.MailBeaconViews.isVirtual(view) && (S.acct === accountId || S.acct === "all") && !S.lists.has(k) && !S.loading.has(k)) {
+      const nextSources = window.MailBeaconViews.isVirtual(view)
+        ? JSON.stringify(window.MailBeaconViews.sources(view, folders || []))
+        : "";
+      if (window.MailBeaconViews.isVirtual(view) && (S.acct === accountId || S.acct === "all")
+          && !S.loading.has(k) && (!S.lists.has(k) || prevSources !== nextSources)) {
         loadList(accountId, view, { force: true });
       }
       render();
@@ -552,17 +1111,18 @@ async function loadFolders(accountId, { report = false } = {}) {
  * 旧版本后端和测试里的假数据只有数组，按“还有更早的”处理。
  */
 function listedPage(res) {
-  if (Array.isArray(res)) return { items: res, complete: false, more: null };
+  if (Array.isArray(res)) return { items: res, complete: false, more: null, flagsRevision: undefined };
   if (Array.isArray(res?.items)) {
     return {
       items: res.items,
       complete: !!res.complete,
       more: typeof res.more === "boolean" ? res.more : null,
       uidValidity: res.uidValidity || null,
+      flagsRevision: Number.isSafeInteger(res.flagsRevision) ? res.flagsRevision : undefined,
     };
   }
   // 不是约定的结构（旧后端、测试里的空返回值）：不动当前列表
-  return { items: null, complete: false, more: null };
+  return { items: null, complete: false, more: null, flagsRevision: undefined };
 }
 
 function mergeListRows(previous, incoming) {
@@ -645,8 +1205,10 @@ async function loadList(accountId, folder, { more = false, force = false, forceR
     // 这次请求已通过代次检查，是移动完成后重新读取的服务器结果。
     // 若 UID 被服务器重新使用，以服务器为准，不永久隐藏它。
     const page = listedPage(response);
-    const got = page.items?.map(m => mergeConfirmedFlags(m, m));
-    if (!got) return;
+    if (!page.items) return;
+    const got = virtual
+      ? sourcePages.flatMap(part => (part.items || []).map(m => internMessage(m, part.flagsRevision)))
+      : page.items.map(m => internMessage(m, page.flagsRevision));
     for (const source of sourcePages) invalidateInboxGeneration(accountId, source.items, source.folder, k, source.uidValidity);
     const byFolder = new Map();
     for (const m of got) byFolder.set(m.folder, (byFolder.get(m.folder) || []).concat(m));
@@ -677,7 +1239,9 @@ async function loadList(accountId, folder, { more = false, force = false, forceR
       S.morePages.delete(k);
     }
     for (const [real, msgs] of byFolder) {
-      if (isFolderVisibleInView(accountId, real)) loadPreviews(accountId, real, msgs);
+      if ((S.acct === "all" || S.acct === accountId) && (S.folder === folder || isFolderVisibleInView(accountId, real))) {
+        loadPreviews(accountId, real, msgs);
+      }
     }
   } catch (e) {
     if (S.listSeq.get(k) !== seq || (account(accountId)?.receiveEpoch ?? 1) !== epoch) return;
@@ -728,8 +1292,16 @@ function requestServerSearch({ more = false } = {}) {
       const page = await invoke(S.activeSavedView ? "search_saved_view" : "search_mail", S.activeSavedView ? input : { input });
       if (seq !== S.searchSeq || query !== S.query.trim() || epochs !== JSON.stringify(S.accounts.map(a => [a.id, a.receiveEpoch ?? 1]))) return;
       if (!page || !Array.isArray(page.items)) throw new Error("搜索结果格式无效，请重试");
+      const revByFolder = new Map((page.coverage || [])
+        .filter(c => Number.isSafeInteger(c.flagsRevision))
+        .map(c => [`${c.accountId}|${c.receiveEpoch ?? 1}|${c.folder}`, c.flagsRevision]));
+      const interned = page.items.map(m => internMessage(
+        m,
+        revByFolder.get(`${m.accountId}|${m.receiveEpoch ?? 1}|${m.folder}`)
+          ?? (Number.isSafeInteger(page.flagsRevision) ? page.flagsRevision : undefined),
+      ));
       const previous = more ? S.results.get("__search")?.items || [] : [];
-      S.results.set("__search", { ...page, query, requestKey, items: previous.concat(page.items) });
+      S.results.set("__search", { ...page, query, requestKey, items: previous.concat(interned) });
       S.searchPage = page;
     } catch (error) {
       if (seq !== S.searchSeq) return;
@@ -831,6 +1403,11 @@ function savedSourceValidity(page) {
   return page?.coverage?.find(c => c.folder === page.folder && c.uidValidity)?.uidValidity
     || page?.items?.find(m => m.uidValidity)?.uidValidity || null;
 }
+function savedSourceRevision(page, folder = page?.folder) {
+  if (Number.isSafeInteger(page?.flagsRevision)) return page.flagsRevision;
+  const cov = page?.coverage?.find(c => c.folder === folder && Number.isSafeInteger(c.flagsRevision));
+  return cov ? cov.flagsRevision : undefined;
+}
 
 function savedListSnapshot(sourcePages) {
   const matches = (p, m) => (!p.flaggedOnly || m.flagged) && (!p.unreadOnly || !m.seen);
@@ -857,9 +1434,11 @@ async function loadSavedPage(accountId, folder, more = false) {
     const sameGeneration = !!savedSourceValidity(old) && savedSourceValidity(old) === savedSourceValidity(fresh);
     const position = !more && sameGeneration && old.hasMore && old.nextCursor
       ? { hasMore: old.hasMore, nextCursor: old.nextCursor } : {};
+    const rev = savedSourceRevision(page, src.folder);
+    const interned = page.items.map(m => internMessage(m, rev, { fromLocal: true }));
     // Local origin does not make a message permanently offline. openMessage
     // already shows its cached body first and validates the exact source online.
-    return { ...fresh, ...position, updates: page.items.map(m => mergeConfirmedFlags(m, m)), items: sameGeneration ? mergeListRows(old.items || [], page.items) : page.items };
+    return { ...fresh, ...position, updates: interned, items: sameGeneration ? mergeListRows(old.items || [], interned) : interned };
   }))).filter(Boolean);
   if (!sourcePages.length) return null;
   return savedListSnapshot(sourcePages);
@@ -921,7 +1500,8 @@ function requestLegacySearch() {
       if (r.status === "fulfilled") {
         // 契约：{ items, indexing }；indexing 为 null（POP3）时就是普通结果。
         // 后端灰度期间还可能返回旧数组，按旧结构兜底。
-        const items = Array.isArray(r.value) ? r.value : (r.value?.items ?? []);
+        const rawItems = Array.isArray(r.value) ? r.value : (r.value?.items ?? []);
+        const items = rawItems.map(m => internMessage(m));
         const indexing = Array.isArray(r.value) ? null : (r.value?.indexing ?? null);
         S.results.set(k, { query, items });
         loadPreviews(a.id, S.folder, items);
@@ -1243,6 +1823,7 @@ function invalidateInboxGeneration(accountId, messages, folder = 'INBOX', reques
     S.localLoading.delete(k); S.morePages.delete(k); S.exhausted.delete(k); S.indexing.delete(k); S.listErrors.delete(k);
   }
   const prefix = key(accountId, folder) + '|';
+  purgeAccountEntities(accountId, obsolete);
   viewCache.invalidateFolderGeneration(accountId, folder, validity);
   for (const k of [...S.previews.keys()]) if (k.startsWith(prefix)) S.previews.delete(k);
   for (const [id, arrived] of S.listArrivals) if (arrived.accountId === accountId && arrived.folder === folder && arrived.uidValidity !== validity) S.listArrivals.delete(id);
@@ -1262,24 +1843,44 @@ function invalidateInboxGeneration(accountId, messages, folder = 'INBOX', reques
 
 // Incoming snapshots carry the revision captured before their server read.
 // Preserve only confirmed fields on the exact source; unrelated/new mail still arrives.
-function mergeConfirmedFlags(source, incoming, revision, acknowledgement = false) {
-  const id = MS().key(source), saved = S.confirmedFlags.get(id) || {};
+function mergeConfirmedFlags(source, incoming, revision, acknowledgement = false, { serverPush = false } = {}) {
+  const id = entitySourceKey(source), saved = (id && S.confirmedFlags.get(id)) || {};
   const next = { ...incoming };
   for (const flag of ["seen", "flagged"]) {
     if (typeof incoming[flag] !== "boolean") continue;
     const confirmed = saved[flag];
-    // A server snapshot captured at this mutation's revision was read after
-    // its STORE; a delayed acknowledgement must not overwrite that observation.
-    if (confirmed && (!Number.isSafeInteger(revision) || revision < confirmed.revision
-        || (acknowledgement && revision === confirmed.revision))) next[flag] = confirmed.value;
-    else if (Number.isSafeInteger(revision)) saved[flag] = { revision, value: incoming[flag] };
+    if (Number.isSafeInteger(revision)) {
+      // A server snapshot captured at this mutation's revision was read after
+      // its STORE; a delayed acknowledgement must not overwrite that observation.
+      if (confirmed && Number.isSafeInteger(confirmed.revision)
+          && (revision < confirmed.revision || (acknowledgement && revision === confirmed.revision))) {
+        next[flag] = confirmed.value;
+      } else {
+        saved[flag] = { revision, value: incoming[flag], origin: acknowledgement ? "mutation" : "observed" };
+      }
+    } else if (acknowledgement) {
+      saved[flag] = {
+        revision: Number.isSafeInteger(confirmed?.revision) ? confirmed.revision + 1 : null,
+        value: incoming[flag],
+        origin: "mutation",
+      };
+    } else if (confirmed && confirmed.origin === "mutation") {
+      if (serverPush && !Number.isSafeInteger(confirmed.revision)) {
+        saved[flag] = { revision: null, value: incoming[flag], origin: "observed" };
+      } else {
+        next[flag] = confirmed.value;
+      }
+    }
   }
-  if (Object.keys(saved).length) S.confirmedFlags.set(id, saved);
+  if (id && Object.keys(saved).length) S.confirmedFlags.set(id, saved);
   return next;
 }
-function olderFlagsSnapshot(source, revision) {
-  return Object.values(S.confirmedFlags.get(MS().key(source)) || {})
-    .some(confirmed => !Number.isSafeInteger(revision) || revision < confirmed.revision);
+function olderFlagsSnapshot(source, revision, { serverPush = false } = {}) {
+  const id = entitySourceKey(source);
+  return Object.values((id && S.confirmedFlags.get(id)) || {})
+    .some(confirmed => Number.isSafeInteger(revision)
+      ? Number.isSafeInteger(confirmed.revision) && revision < confirmed.revision
+      : confirmed.origin === "mutation" && (!serverPush || Number.isSafeInteger(confirmed.revision)));
 }
 function flagsEventMatches(ev, source) {
   return (ev.folder == null || ev.folder === source.folder)
@@ -1491,12 +2092,12 @@ function onMailEvent(ev) {
       // 首屏只有最新 100 封（服务器分页的第一页）：保留已经从本地索引导入的
       // 更早邮件，重连后不要把用户翻出来的列表打回第一页
       const k = key(a, "INBOX");
-      const fresh = keepPresent(ev.messages).map(m => mergeConfirmedFlags(m, m, ev.flagsRevision));
+      const fresh = keepPresent(ev.messages).map(m => internMessage(m, ev.flagsRevision, { serverPush: true }));
       const current = S.lists.get(k) || [];
       const minUid = fresh.length ? Math.min(...fresh.map((m) => m.uid)) : Infinity;
       const started = new Set(fresh.map((m) => m.uid));
       const older = current.filter((m) => !started.has(m.uid)
-        && (m.uid < minUid || olderFlagsSnapshot(m, ev.flagsRevision)));
+        && (m.uid < minUid || olderFlagsSnapshot(m, ev.flagsRevision, { serverPush: true })));
       S.lists.set(k, fresh.concat(older));
       if (isFolderVisibleInView(a, "INBOX")) loadPreviews(a, "INBOX", fresh);
       break;
@@ -1505,18 +2106,19 @@ function onMailEvent(ev) {
       if (Number.isSafeInteger(ev.flagsRevision)) live.unreadRevision = Math.max(live.unreadRevision || 0, ev.flagsRevision);
       if (S.thread) S.thread.stale = true;
       const list = S.lists.get(key(a, "INBOX")) || [];
-      const fresh = keepPresent(ev.messages).map(m => mergeConfirmedFlags(m, m, ev.flagsRevision));
+      const fresh = keepPresent(ev.messages).map(m => internMessage(m, ev.flagsRevision, { serverPush: true }));
       for (const m of fresh) S.listArrivals.set(MS().key(m), { ...MS().source(m), version: ++S.listArrivalSeq });
       const freshUids = new Set(fresh.map((m) => m.uid));
       // POP3 的序号可能在删除后重用；同 UID 的新摘要应替换旧行。
       S.lists.set(key(a, "INBOX"), fresh.concat(list.filter((m) => !freshUids.has(m.uid))));
-      // 已加载的聚合视图也收到新邮件
+      // 已加载的聚合视图也收到新邮件（直接复用归一化实体，不克隆副本）
       for (const [view, match] of [["__unread", (m) => !m.seen], ["__starred", (m) => m.flagged]]) {
         const k = key(a, view);
         if (!S.lists.has(k)) continue;
         const add = fresh.filter(match);
         const uids = new Set(add.map((m) => m.uid));
-        S.lists.set(k, add.map((m) => ({ ...m })).concat(S.lists.get(k).filter((m) => !(m.folder === "INBOX" && uids.has(m.uid)))));
+        const lks = new Set(add.map(logicalKey).filter(Boolean));
+        S.lists.set(k, add.concat(S.lists.get(k).filter((m) => !(m.folder === "INBOX" && uids.has(m.uid)) && !(logicalKey(m) && lks.has(logicalKey(m))))));
       }
       // Only receive events are new mail; index completion and pagination fill
       // historical rows without adding to the new-mail prompt.
@@ -1527,52 +2129,137 @@ function onMailEvent(ev) {
       break;
     }
     case "flags": {
-      if (Number.isSafeInteger(ev.flagsRevision)) live.unreadRevision = Math.max(live.unreadRevision || 0, ev.flagsRevision);
-      const byUid = new Map(ev.items.map((f) => [f.uid, f]));
-      const list = S.lists.get(key(a, "INBOX")) || [];
-      const kept = [];
-      for (const m of list) {
-        if (!flagsEventMatches(ev, m)) { kept.push(m); continue; }
-        const raw = byUid.get(m.uid);
-        const f = raw && mergeConfirmedFlags(m, raw, ev.flagsRevision);
-        if (f) {
-          m.seen = f.seen;
-          m.flagged = f.flagged;
-          kept.push(m);
-        } else if (m.uid < ev.minUid || isSel(m) || olderFlagsSnapshot(m, ev.flagsRevision)) {
-          kept.push(m);
+      const targetFolder = ev.folder || "INBOX";
+      const partial = ev.partial === true;
+      if (targetFolder === "INBOX" && Number.isSafeInteger(ev.flagsRevision)) {
+        live.unreadRevision = Math.max(live.unreadRevision || 0, ev.flagsRevision);
+      }
+      const byUid = new Map((ev.items || []).map((f) => [f.uid, f]));
+      const folderKey = key(a, targetFolder);
+      const siblingUpdates = [];
+      const resolveFlagEventItem = (m, raw) => {
+        if (!raw) return null;
+        const base = mergeConfirmedFlags(m, raw, ev.flagsRevision, false, { serverPush: true });
+        if (typeof raw.gmMsgid === "string" && raw.gmMsgid && !base.gmMsgid) base.gmMsgid = raw.gmMsgid;
+        else if (!base.gmMsgid && m?.gmMsgid) base.gmMsgid = m.gmMsgid;
+        base.accountId = m.accountId;
+        base.receiveEpoch = m.receiveEpoch ?? ev.receiveEpoch ?? configured?.receiveEpoch ?? 1;
+        base.folder = m.folder || targetFolder;
+        return reconcileLogicalFlags(m, base, ev.flagsRevision, { serverPush: true });
+      };
+      if (S.lists.has(folderKey)) {
+        const list = S.lists.get(folderKey) || [];
+        const kept = [];
+        for (const m of list) {
+          if (!flagsEventMatches(ev, m)) { kept.push(m); continue; }
+          const raw = byUid.get(m.uid);
+          const f = resolveFlagEventItem(m, raw);
+          if (f) {
+            m.seen = f.seen;
+            m.flagged = f.flagged;
+            if (typeof raw.gmMsgid === "string" && raw.gmMsgid) m.gmMsgid = raw.gmMsgid;
+            if (Array.isArray(raw.gmLabels)) m.gmLabels = [...raw.gmLabels];
+            syncGmailStarredLabel(m, m.flagged);
+            registerLogicalIndex(m);
+            siblingUpdates.push(m);
+            kept.push(m);
+          } else if (partial || m.uid < ev.minUid || isSel(m) || olderFlagsSnapshot(m, ev.flagsRevision, { serverPush: true })) {
+            kept.push(m);
+          } else {
+            deleteCanonicalEntity(m);
+          }
+        }
+        S.lists.set(folderKey, kept);
+      } else if (partial) {
+        for (const raw of ev.items || []) {
+          if (typeof raw.gmMsgid === "string" && raw.gmMsgid) {
+            const temp = { accountId: a, receiveEpoch: ev.receiveEpoch ?? configured?.receiveEpoch ?? 1, folder: targetFolder, uidValidity: ev.uidValidity ?? 0, uid: raw.uid, gmMsgid: raw.gmMsgid };
+            const f = resolveFlagEventItem(temp, raw);
+            siblingUpdates.push({ ...temp, seen: f.seen, flagged: f.flagged, gmMsgid: raw.gmMsgid, gmLabels: raw.gmLabels });
+          }
         }
       }
-      S.lists.set(key(a, "INBOX"), kept);
       // 搜索结果里的同一封邮件也同步已读和星标（覆盖旧 POP3 搜索与现代 IMAP __search）
-      for (const resKey of [key(a, "INBOX"), "__search"]) {
+      for (const resKey of [folderKey, "__search"]) {
         const res = S.results.get(resKey);
         if (!res?.items) continue;
         res.items = res.items.filter((m) => {
-          if (m.accountId !== a || m.folder !== "INBOX" || !flagsEventMatches(ev, m)) return true;
+          if (m.accountId !== a || m.folder !== targetFolder || !flagsEventMatches(ev, m)) return true;
           const raw = byUid.get(m.uid);
-          const f = raw && mergeConfirmedFlags(m, raw, ev.flagsRevision);
-          if (f) Object.assign(m, { seen: f.seen, flagged: f.flagged });
-          return !!f || m.uid < ev.minUid || isSel(m) || olderFlagsSnapshot(m, ev.flagsRevision);
+          const f = resolveFlagEventItem(m, raw);
+          if (f) {
+            Object.assign(m, { seen: f.seen, flagged: f.flagged });
+            if (typeof raw.gmMsgid === "string" && raw.gmMsgid) m.gmMsgid = raw.gmMsgid;
+            if (Array.isArray(raw.gmLabels)) m.gmLabels = [...raw.gmLabels];
+            syncGmailStarredLabel(m, m.flagged);
+            siblingUpdates.push(m);
+          }
+          return !!f || partial || m.uid < ev.minUid || isSel(m) || olderFlagsSnapshot(m, ev.flagsRevision, { serverPush: true });
         });
       }
-      // 聚合视图里收件箱的邮件同样同步；不再符合视图条件或在别处删除的移出（正在阅读的除外）
+      // Gmail 同一逻辑邮件跨文件夹副本同步标记
+      for (const u of siblingUpdates) {
+        if (typeof u.gmMsgid !== "string" || !u.gmMsgid) continue;
+        const lk = `${a}|${u.receiveEpoch ?? configured?.receiveEpoch ?? 1}|gm:${u.gmMsgid}`;
+        const logicalMap = S.logicalFlags.get(lk);
+        const sibSet = new Set();
+        for (const sk of S.byLogicalId.get(lk) || []) {
+          const sib = S.messages.get(sk);
+          if (sib && sib !== u && sib.folder !== targetFolder) sibSet.add(sib);
+        }
+        for (const list of allLists()) {
+          for (const sib of list) {
+            if (sib !== u && sib.accountId === a && sib.folder !== targetFolder && (sib.receiveEpoch ?? 1) === (u.receiveEpoch ?? 1) && sib.gmMsgid === u.gmMsgid) {
+              sibSet.add(sib);
+            }
+          }
+        }
+        for (const sib of sibSet) {
+          const sibSk = entitySourceKey(sib);
+          const sibSaved = sibSk ? S.confirmedFlags.get(sibSk) : null;
+          if (typeof u.seen === "boolean") {
+            sib.seen = u.seen;
+            if (sibSaved?.seen && logicalMap?.seen?.origin === "observed") {
+              sibSaved.seen = { ...sibSaved.seen, value: u.seen, origin: "observed" };
+            }
+          }
+          if (typeof u.flagged === "boolean") {
+            sib.flagged = u.flagged;
+            syncGmailStarredLabel(sib, u.flagged);
+            if (sibSaved?.flagged && logicalMap?.flagged?.origin === "observed") {
+              sibSaved.flagged = { ...sibSaved.flagged, value: u.flagged, origin: "observed" };
+            }
+          }
+          if (Array.isArray(u.gmLabels)) {
+            sib.gmLabels = [...u.gmLabels];
+            syncGmailStarredLabel(sib, sib.flagged);
+          }
+        }
+      }
+      // 聚合视图同步；不再符合视图条件或在别处删除的移出（正在阅读的除外）
       for (const view of ["__unread", "__starred"]) {
         const k = key(a, view);
         const virtual = S.lists.get(k);
         if (!virtual) continue;
         S.lists.set(k, virtual.filter((m) => {
-          if (m.folder !== "INBOX" || !flagsEventMatches(ev, m)) return true;
-          const raw = byUid.get(m.uid);
-          const f = raw && mergeConfirmedFlags(m, raw, ev.flagsRevision);
-          if (f) {
-            Object.assign(m, { seen: f.seen, flagged: f.flagged });
-            const matchesView = view === "__unread" ? !f.seen : !!f.flagged;
-            return matchesView || isSel(m);
+          if (m.folder === targetFolder && flagsEventMatches(ev, m)) {
+            const raw = byUid.get(m.uid);
+            const f = resolveFlagEventItem(m, raw);
+            if (f) {
+              Object.assign(m, { seen: f.seen, flagged: f.flagged });
+              if (typeof raw.gmMsgid === "string" && raw.gmMsgid) m.gmMsgid = raw.gmMsgid;
+              if (Array.isArray(raw.gmLabels)) m.gmLabels = [...raw.gmLabels];
+              syncGmailStarredLabel(m, m.flagged);
+              const matchesView = view === "__unread" ? !f.seen : !!f.flagged;
+              return matchesView || isSel(m);
+            }
+            return partial || m.uid < ev.minUid || isSel(m) || olderFlagsSnapshot(m, ev.flagsRevision, { serverPush: true });
           }
-          return m.uid < ev.minUid || isSel(m) || olderFlagsSnapshot(m, ev.flagsRevision);
+          const matchesView = view === "__unread" ? !m.seen : !!m.flagged;
+          return matchesView || isSel(m);
         }));
       }
+      syncVirtualListsForAccount(a, siblingUpdates);
       break;
     }
     case "unread": {
@@ -1580,6 +2267,7 @@ function onMailEvent(ev) {
       if (Number.isSafeInteger(unreadRev)) {
         if (Number.isSafeInteger(live.unreadRevision) && unreadRev < live.unreadRevision) break;
         live.unreadRevision = unreadRev;
+        live.unreadCountRevision = Math.max(live.unreadCountRevision || 0, unreadRev);
       }
       live.unread = ev.count;
       updateBadge();
@@ -1671,8 +2359,11 @@ function renderSidebar() {
       const f = folders.find((x) => x.role === role);
       if (f) nav += navItem(f.name, ROLE_ICON[role], S.folder === f.path, `data-go="${esc(f.path)}"`, countFor(f.path));
     }
-    const others = folders.filter((x) => x.role === "other");
-    more = others.map((f) => navItem(f.name, "folder", S.folder === f.path, `data-go="${esc(f.path)}"`, countFor(f.path))).join("");
+    const others = [
+      ...folders.filter((x) => x.role === "important"),
+      ...folders.filter((x) => x.role === "other"),
+    ];
+    more = others.map((f) => navItem(f.name, ROLE_ICON[f.role] || "folder", S.folder === f.path, `data-go="${esc(f.path)}"`, countFor(f.path))).join("");
   }
   const folderHeading = `<div class="side-label folder-label"><span>文件夹</span><button class="icon-btn" data-action="create-folder" title="新建文件夹" aria-label="新建文件夹">${icon("plus")}</button></div>`;
   more = all ? more + folderHeading : folderHeading + more;
@@ -2589,7 +3280,45 @@ function linkify(text) {
 function fitMailFrame(frame, doc) {
   // A mail using vh/% plus padding can otherwise grow its iframe on every
   // ResizeObserver notification. Long mail stays available via iframe scrolling.
-  const height = Math.min(8000, Math.max(120, doc.documentElement.scrollHeight));
+  const de = doc?.documentElement;
+  if (!de) return;
+  const outerW = frame.clientWidth || 0;
+  if (frame._fitDoc !== doc || frame._fitLastOuterW !== outerW) {
+    frame._fitDoc = doc;
+    frame._fitLastOuterW = outerW;
+    frame._fitOverflowLatched = false;
+  }
+  let scrollH = de.scrollHeight;
+  if (scrollH > 8000) frame._fitOverflowLatched = true;
+  let capped = !!frame._fitOverflowLatched;
+  if (de.style) {
+    const nextOverflowY = capped ? "auto" : "hidden";
+    if (de.style.overflowY !== nextOverflowY) {
+      de.style.overflowY = nextOverflowY;
+      scrollH = de.scrollHeight;
+      if (scrollH > 8000) {
+        frame._fitOverflowLatched = true;
+        capped = true;
+        de.style.overflowY = "auto";
+      }
+    }
+  }
+  let hbar = 0;
+  if (!capped) {
+    const winH = Number.isFinite(doc.defaultView?.innerHeight)
+      ? doc.defaultView.innerHeight
+      : Number.isFinite(frame.clientHeight)
+        ? frame.clientHeight
+        : parseFloat(frame.style?.height);
+    if (
+      Number.isFinite(winH)
+      && Number.isFinite(de.clientHeight)
+      && de.scrollWidth > de.clientWidth
+    ) {
+      hbar = Math.max(0, winH - de.clientHeight);
+    }
+  }
+  const height = Math.min(8000, Math.max(120, scrollH + hbar));
   const value = `${height}px`;
   if (frame.style.height !== value) frame.style.height = value;
 }
@@ -3027,6 +3756,61 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
     });
   };
 
+  const hasDecodedRealImage = (img) => {
+    if (!(img?.complete && img.naturalWidth > 0)) return false;
+    const rawAttr = typeof img.getAttribute === "function" ? (img.getAttribute("src") || "") : "";
+    const cur = String(rawAttr || img.currentSrc || img.src || "").trim();
+    if (!cur || cur.startsWith("about:")) return false;
+    if (cur.startsWith("data:") && cur.length < 200 && !img.dataset?.mpHydrated) return false;
+    return true;
+  };
+
+  const recordBackendFailure = (img) => {
+    if (hasDecodedRealImage(img)) {
+      if (img.dataset) delete img.dataset.mpFailed;
+      return;
+    }
+    failedCount++;
+    if (img.dataset) img.dataset.mpFailed = "1";
+    const rawAttr = typeof img?.getAttribute === "function" ? (img.getAttribute("src") || "") : "";
+    const liveUrl = normalizeRemoteImageUrl(rawAttr || img?.src || "");
+    if (!liveUrl || img?.complete) return;
+    let settled = false;
+    const cleanup = () => {
+      directChecks.delete(checkLateLoad);
+      img?.removeEventListener?.("load", tryRecover);
+      img?.removeEventListener?.("error", stopWatch);
+    };
+    const stopWatch = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+    };
+    const tryRecover = () => {
+      if (settled || signal?.aborted) return;
+      if (!hasDecodedRealImage(img)) {
+        if (img?.complete) stopWatch();
+        return;
+      }
+      settled = true;
+      cleanup();
+      failedCount = Math.max(0, failedCount - 1);
+      if (img.dataset) delete img.dataset.mpFailed;
+      report();
+    };
+    const checkLateLoad = () => {
+      if (hasDecodedRealImage(img)) tryRecover();
+      else if (img?.complete) stopWatch();
+    };
+    directChecks.add(checkLateLoad);
+    signal?.addEventListener?.("abort", stopWatch, { once: true });
+    img?.addEventListener?.("load", tryRecover, { once: true });
+    img?.addEventListener?.("error", stopWatch, { once: true });
+    if (typeof img?.decode === "function") {
+      img.decode().then(tryRecover, stopWatch);
+    }
+  };
+
   let fetchRunning = 0;
   const fetchViaBackend = async (img, url, { shouldSkipApply = null } = {}) => {
     if (signal?.aborted || shouldSkipApply?.()) return;
@@ -3037,13 +3821,11 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
         img.src = res.dataUrl;
         if (img.dataset) { img.dataset.mpHydrated = "1"; delete img.dataset.mpFailed; }
       } else {
-        failedCount++;
-        if (img.dataset) img.dataset.mpFailed = "1";
+        recordBackendFailure(img);
       }
     } catch {
       if (signal?.aborted || shouldSkipApply?.()) return;
-      failedCount++;
-      if (img.dataset) img.dataset.mpFailed = "1";
+      recordBackendFailure(img);
     }
   };
 
@@ -3320,7 +4102,8 @@ async function loadThread(sel) {
   try {
     const found = await invoke("thread_messages", { accountId: sel.accountId, folder: sel.folder, uid: sel.uid, hint });
     if (seq !== S.threadSeq || !S.threads || !isSel(sel)) return;
-    S.thread = { key: messageKey(sel), items: TH().mergeConversation(found, listedConversation(sel)), at: Date.now(), stale: false };
+    const interned = Array.isArray(found) ? found.map((x) => internMessage(x)) : [];
+    S.thread = { key: messageKey(sel), items: TH().mergeConversation(interned, listedConversation(sel)), at: Date.now(), stale: false };
     renderReader();
   } catch (e) {
     console.warn("读取会话失败", e);
@@ -3464,7 +4247,9 @@ async function fetchMessage(sel, seq, { downloadFull = false, prewarmedView = nu
   try {
     const localFolder = ["__local_drafts", "__outbox"].includes(sel.folder);
     const pop3 = account(sel.accountId)?.receiveProtocol === "pop3";
-    let v, readMarked = false;
+    const preReadEntity = findMsg(sel);
+    const prevInboxUnread = preReadEntity ? isEntityInboxUnread(preReadEntity) : (sel.folder === "INBOX" ? !sel.seen : null);
+    let v, readMarked = false, readFlagsRevision = undefined, readGmMsgid = undefined;
     if (localFolder || pop3) {
       v = await invoke("get_message", { accountId: sel.accountId, folder: sel.folder, uid: sel.uid });
       readMarked = pop3;
@@ -3499,17 +4284,34 @@ async function fetchMessage(sel, seq, { downloadFull = false, prewarmedView = nu
       }
       v = { ...snapshotView(result), syncing: false };
       readMarked = !v.localOnly && !!result.readMarked;
+      readFlagsRevision = Number.isSafeInteger(result.flagsRevision) ? result.flagsRevision : undefined;
+      readGmMsgid = typeof result.gmMsgid === "string" && result.gmMsgid
+        ? result.gmMsgid
+        : (typeof result.message?.gmMsgid === "string" && result.message.gmMsgid ? result.message.gmMsgid : undefined);
     }
     if (stale()) return;
     S.msg = v;
     S.msgError = "";
     const m = findMsg(sel);
-    if (readMarked && m && !m.seen && seenIntent === S.seenIntents.get(MS().key(sel))) {
-      patchMsg(sel.accountId, sel.folder, sel.uid, { seen: true }, source);
-      if (sel.folder === "INBOX" && S.live[sel.accountId]) S.live[sel.accountId].unread = Math.max(0, S.live[sel.accountId].unread - 1);
+    if (readGmMsgid && m && !m.gmMsgid) {
+      m.gmMsgid = readGmMsgid;
+      registerLogicalIndex(m);
+    }
+    if (readMarked && m && seenIntent === S.seenIntents.get(MS().key(sel))) {
+      applyEntityPatch(
+        { ...sel, gmMsgid: readGmMsgid || m.gmMsgid },
+        { seen: true, ...(readGmMsgid ? { gmMsgid: readGmMsgid } : {}) },
+        {
+          source,
+          flagsRevision: readFlagsRevision,
+          acknowledgement: true,
+          updateUnreadCount: true,
+          prevInboxUnread,
+        },
+      );
       updateBadge();
     }
-    patchMsg(sel.accountId, sel.folder, sel.uid, { localOnly: !!v.localOnly }, source);
+    applyEntityPatch(sel, { localOnly: !!v.localOnly }, { source });
     if (!v.localOnly && !v.partial && !v.downloadDeferred && !v.syncError && source) {
       viewCache.put(source, v);
     }
@@ -3842,7 +4644,7 @@ function operationDestination(source, target, action, result) {
   // success. Only a subsequent server list may add a destination row.
   return target || (action === "inbox" ? "INBOX" : (folderByRole(source.accountId,action) || (action === "archive" && folderByRole(source.accountId,"all")))?.path);
 }
-function refreshOperationSources(items, target, { action = null, results = [], forceRefresh = false } = {}) {
+function refreshOperationSources(items, target, { action = null, results = [], forceRefresh = false, viewFolder = null } = {}) {
   const folders = new Map();
   const outcomes = new Map(results.filter(item=>item.source).map(item=>[MS().key(item.source),item]));
   const add = (id,folder,verify) => {
@@ -3861,6 +4663,16 @@ function refreshOperationSources(items, target, { action = null, results = [], f
     const destination = operationDestination(m,target,action,result);
     const verifyDestination=forceRefresh || uncertain || (result.status === "succeeded" && !["seen","flagged"].includes(action));
     if (destination && destination !== m.folder) add(m.accountId,destination,verifyDestination);
+    if (viewFolder && viewFolder !== m.folder && viewFolder !== destination
+        && (!!m.gmMsgid || folderInfo(m.accountId, m.folder)?.role === "all")) {
+      add(m.accountId, viewFolder, verifySource);
+    }
+    if (Array.isArray(result?.affectedFolders)) {
+      for (const af of result.affectedFolders) {
+        if (!af || af === m.folder || af === destination) continue;
+        if (S.lists.has(key(m.accountId, af)) || S.folder === af) add(m.accountId, af, forceRefresh || uncertain);
+      }
+    }
     if (window.MailBeaconViews.isVirtual(S.folder)) {
       const sources=window.MailBeaconViews.sources(S.folder,S.folders[m.accountId]||[]);
       const verify=forceRefresh || sources.some(src=>(src.folder===m.folder && verifySource) || (src.folder===destination && destination!==m.folder && verifyDestination));
@@ -3958,7 +4770,10 @@ async function runMailOperation(action, messages, {value=null,target=null,quiet=
     if (parts.permanent.length && !(confirmed = await confirmPermanent(parts.permanent))) return false;
   }
   const refs = items.map(m=>MS().source(m));
-  const request = {operationId:globalThis.crypto?.randomUUID?.() || `mail-${Date.now()}-${++operationSequence}`,action,value,target,permanentConfirmed:confirmed,items:refs};
+  const activeViewFolder = typeof S.folder === "string" && S.folder && !S.folder.startsWith("__") && !S.activeSavedView ? S.folder : undefined;
+  const prevInboxUnreadByKey = new Map();
+  for (const m of items) prevInboxUnreadByKey.set(MS().key(m), isEntityInboxUnread(m));
+  const request = {operationId:globalThis.crypto?.randomUUID?.() || `mail-${Date.now()}-${++operationSequence}`,action,value,target,permanentConfirmed:confirmed,items:refs,...(activeViewFolder ? {viewFolder:activeViewFolder} : {})};
   for (const m of items) {
     S.moving.add(messageKey(m));
     if (flagOperation) S.flagOperations.set(MS().key(m), { action, value, operationId: request.operationId });
@@ -3975,45 +4790,76 @@ async function runMailOperation(action, messages, {value=null,target=null,quiet=
     if (!Array.isArray(reply?.items)) throw new Error("未收到操作完成记录，请刷新核对，勿重复操作");
     const result = { ...MO().completeResult(reply,refs), action, value };
     const successful = [];
+    const countedLogicalKeys = new Set();
     for (const item of result.items) {
       if (item.status !== "succeeded") continue;
       const source = refs.find(m=>MS().key(m)===MS().key(item.source));
       if (!source || !account(source.accountId) || (account(source.accountId).receiveEpoch ?? 1) !== source.receiveEpoch) continue;
       const current = findMsg(source);
       if (current && MS().key(current)!==MS().key(source)) continue;
-      const appliedValue = flagOperation ? mergeConfirmedFlags(source, { [action]: value }, item.flagsRevision, true)[action] : value;
+      const primaryRev = Number.isSafeInteger(item.flagsRevision)
+        ? item.flagsRevision
+        : (Number.isSafeInteger(item.folderRevisions?.[source.folder]) ? item.folderRevisions[source.folder] : undefined);
+      const appliedValue = flagOperation ? mergeConfirmedFlags(source, { [action]: value }, primaryRev, true)[action] : value;
       if (flagOperation && appliedValue !== value) item.superseded = true;
       if (!current) continue;
       successful.push(source);
+      const lk = logicalKey(current);
+      const shouldCountUnread = !lk || !countedLogicalKeys.has(lk);
+      if (lk) countedLogicalKeys.add(lk);
+      const capturedPrevInboxUnread = prevInboxUnreadByKey.get(MS().key(source));
       if (action === "seen" || action === "flagged") {
-        const changed = current[action] !== appliedValue;
-        patchMsg(source.accountId,source.folder,source.uid,{[action]:appliedValue},source);
-        if (action === "seen" && Number.isSafeInteger(item.flagsRevision) && S.live[source.accountId]) {
-          S.live[source.accountId].unreadRevision = Math.max(S.live[source.accountId].unreadRevision || 0, item.flagsRevision);
-        }
-        if (changed && action==="seen" && source.folder==="INBOX" && S.live[source.accountId]) S.live[source.accountId].unread=Math.max(0,S.live[source.accountId].unread+(appliedValue?-1:1));
+        applyEntityPatch(
+          { ...current, ...source },
+          { [action]: appliedValue },
+          {
+            source,
+            flagsRevision: primaryRev,
+            folderRevisions: item.folderRevisions || null,
+            acknowledgement: !item.superseded,
+            updateUnreadCount: action === "seen" && shouldCountUnread,
+            prevInboxUnread: capturedPrevInboxUnread,
+          },
+        );
       } else {
-        S.removed.add(messageKey(source));
-        dropMsg(source.accountId,source.folder,source.uid);
+        const gmId = current.gmMsgid;
+        const targetRole = target ? folderInfo(source.accountId, target)?.role : null;
+        const isDestructiveMove = action === "trash" || action === "junk" || targetRole === "trash" || targetRole === "junk";
+        const inboxRev = source.folder === "INBOX" && Number.isSafeInteger(primaryRev)
+          ? primaryRev
+          : (Number.isSafeInteger(item.folderRevisions?.INBOX) ? item.folderRevisions.INBOX : undefined);
+        dropEntity(
+          { ...current, ...source },
+          {
+            action,
+            targetFolder: target,
+            viewFolder: activeViewFolder,
+            prevInboxUnread: shouldCountUnread ? capturedPrevInboxUnread : false,
+            inboxRevision: inboxRev,
+          },
+        );
         const destination = operationDestination(source,target,action,item);
+        const allMailPath = folderByRole(source.accountId, "all")?.path;
         for (const folder of [destination,...window.MailBeaconViews.VIEWS.map(v=>v.key)].filter(Boolean)) {
           if (folder===source.folder || (folder===S.folder && window.MailBeaconViews.isVirtual(folder))) continue;
+          if (gmId && !isDestructiveMove && (folder === allMailPath || folder === "[Gmail]/All Mail" || folder === "__starred")) continue;
           const k=key(source.accountId,folder); S.lists.delete(k); S.loading.delete(k); S.exhausted.delete(k); S.listSeq.set(k,(S.listSeq.get(k)||0)+1);
         }
       }
       S.batch.delete(MS().key(source));
     }
-    if (!["seen","flagged"].includes(action) && selected && isSel(selected) && successful.some(m=>messageKey(m)===messageKey(selected))) {
+    if (!["seen","flagged"].includes(action) && selected && isSel(selected) && successful.some(m=>messageKey(m)===messageKey(selected))
+        && !currentListRaw().some(m=>messageKey(m)===messageKey(selected))) {
       const removed = new Set(successful.map(messageKey));
       const next = [...before.slice(selectedIndex+1),...before.slice(0,selectedIndex).reverse()].find(m=>!removed.has(messageKey(m)));
       if (next && !batchOperation && !S.batchMode) openMessage(selectionOf(next)); else { ++openSeq; S.sel=null; S.msg=null; }
     }
-    refreshOperationSources(refs,target,{action,results:result.items});
+    refreshOperationSources(items,target,{action,results:result.items,viewFolder:activeViewFolder});
     if (!quiet || !MO().summary(result).ok) { S.lastRequest=request; showOperationOutcome(result); }
     return MO().summary(result).ok;
   } catch(e) {
     fail(`操作结果未确认：${String(e)}。请刷新核对，勿重复操作`);
-    refreshOperationSources(refs,target,{action});
+    refreshOperationSources(items,target,{action,viewFolder:activeViewFolder});
     return false;
   } finally {
     for (const m of items) {
@@ -4709,7 +5555,13 @@ function showMoveMenu(anchor, source, point = null) {
   if (!source || !findMsg(source)) return;
   const sel = { ...MS().source({ ...findMsg(source), ...source }), localOnly: localReadOnly(source) };
   const moving = S.moving.has(messageKey(sel));
-  const folders = (S.folders[sel.accountId] || []).filter((f) => f.path !== sel.folder);
+  const activeRealFolder = typeof S.folder === "string" && S.folder && !S.folder.startsWith("__") && !S.activeSavedView ? S.folder : null;
+  const isProjected = activeRealFolder && activeRealFolder !== sel.folder && folderInfo(sel.accountId, sel.folder)?.role === "all";
+  const folders = (S.folders[sel.accountId] || []).filter((f) =>
+    f.path !== sel.folder
+    && f.role !== "starred"
+    && (!isProjected || (f.path !== activeRealFolder && f.role !== "all"))
+  );
   showMenu(anchor, [
     ...folders.map((f) => ({ label: f.name, icon: ROLE_ICON[f.role] || "folder", disabled: moving, run: () => moveCurrent("other", f.path, sel) })),
     ...(folders.length ? ["-"] : []),
@@ -6713,6 +7565,7 @@ function adoptRepairedAccount(next) {
       for (const k of [...set]) if (belongs(k)) set.delete(k);
     }
     for (const [id, arrived] of S.listArrivals) if (arrived.accountId === next.id) S.listArrivals.delete(id);
+    purgeAccountEntities(next.id);
     // __search 是跨账户快照；游标和覆盖统计必须跟随整个查询一起失效。
     clearTimeout(searchTimer); searchTimer = null;
     clearTimeout(searchRefreshTimer); searchRefreshTimer = null;
@@ -8209,6 +9062,7 @@ document.addEventListener("click", async (e) => {
         for (const k of [...set]) if (belongs(k)) set.delete(k);
       }
       for (const [id, arrived] of S.listArrivals) if (arrived.accountId === a.id) S.listArrivals.delete(id);
+      purgeAccountEntities(a.id);
       clearTimeout(searchTimer); searchTimer = null;
       clearTimeout(searchRefreshTimer); searchRefreshTimer = null;
       ++S.searchSeq;
@@ -9611,8 +10465,9 @@ document.addEventListener('visibilitychange',()=>{if(document.documentElement)do
   for (const [id, l] of Object.entries(snap.live)) {
     S.live[id] = { state: l.state || "connecting", detail: l.detail, unread: l.unread, receiveEpoch: account(id)?.receiveEpoch ?? 1 };
     if (l.inbox?.length) {
-      S.lists.set(key(id, "INBOX"), l.inbox);
-      loadPreviews(id, "INBOX", l.inbox);
+      const inbox = l.inbox.map((m) => internMessage(m, l.flagsRevision));
+      S.lists.set(key(id, "INBOX"), inbox);
+      loadPreviews(id, "INBOX", inbox);
     }
   }
   if (S.accounts.length === 1) S.acct = S.accounts[0].id;

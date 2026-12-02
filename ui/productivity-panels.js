@@ -15,9 +15,15 @@
     for(const row of incoming){const old=map.get(row.id);if(!old||Number(row.version||0)>=Number(old.version||0))map.set(row.id,row);}
     return [...map.values()];
   }
+  const sameSnoozeTarget=(r,m)=>{
+    if(!r?.source||!m)return false;
+    if(sourceKey(r.source)===sourceKey(m))return true;
+    return typeof m.gmMsgid==='string'&&m.gmMsgid.length>0&&typeof r.source.gmMsgid==='string'&&r.source.gmMsgid===m.gmMsgid
+      &&r.source.accountId===m.accountId&&(r.source.receiveEpoch??1)===(m.receiveEpoch??1);
+  };
   function snoozeFor(message,reminders,now=Date.now()) {
     if(!message?.receiveEpoch||!message.uidValidity)return null;
-    return reminders.find(r=>r.kind==='snooze'&&r.state==='scheduled'&&r.dueAt>now&&sourceKey(r.source)===sourceKey(message))||null;
+    return reminders.find(r=>r.kind==='snooze'&&r.state==='scheduled'&&r.dueAt>now&&sameSnoozeTarget(r,message))||null;
   }
   function hiddenBySnooze(message,reminders,view,now=Date.now()){
     if(view.search||String(view.folder).toUpperCase()!=='INBOX')return false;

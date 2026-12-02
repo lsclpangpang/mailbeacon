@@ -56,7 +56,16 @@ fn scoped_folders(
 ) -> Result<Vec<String>> {
     match scope {
         "folder" => {
-            if matches!(folder, "__unread" | "__starred") {
+            if folder == "__unread" {
+                return Ok(vec!["INBOX".into()]);
+            }
+            if folder == "__starred" {
+                if let Some(all_mail) = folders.iter().find(|f| f.role == "all") {
+                    return Ok(vec![all_mail.path.clone()]);
+                }
+                if let Some(starred) = folders.iter().find(|f| f.role == "starred") {
+                    return Ok(vec![starred.path.clone()]);
+                }
                 return Ok(vec!["INBOX".into()]);
             }
             if matches!(folder, "__sent" | "__drafts") {
@@ -303,10 +312,15 @@ pub async fn get_message_ref(
     let read_revision = flag_index
         .as_ref()
         .map(|index| index.flags_revision(&namespace, &source.folder));
-    let already_seen = flag_index
+    let existing_summary = flag_index
         .as_ref()
-        .and_then(|index| index.snapshot_summary(&source).ok())
+        .and_then(|index| index.snapshot_summary(&source).ok());
+    let already_seen = existing_summary
+        .as_ref()
         .is_some_and(|summary| summary.seen);
+    let known_gm_msgid = existing_summary
+        .and_then(|summary| summary.gm_msgid)
+        .filter(|s| !s.is_empty());
     let already_full = flag_index
         .as_ref()
         .and_then(|index| index.snapshot_reference(&source).ok())
@@ -315,49 +329,73 @@ pub async fn get_message_ref(
         .body_store()
         .map(|disk| disk.begin_write(&namespace, body_store::CacheOrigin::Interactive));
 
-    // 免锁快路径：本地内存/磁盘/归档已命中完整原文时直接返回已解析视图，
-    // 绝不排队等待 `with_reader` 或 `with_cmd`；全文索引与自动标已读异步投递到后台低优通道。
+    // 免锁快路径：本地内存/磁盘/归档（含同一 Gmail gm_msgid 的跨文件夹副本）已命中完整原文时
+    // 直接返回已解析视图，绝不排队等待 `with_reader` 或 `with_cmd`；本地已读立即落盘并通过后台合并队列同步。
     let local_key = (
         namespace.clone(),
         source.folder.clone(),
         source.uid_validity,
         source.uid,
     );
+    let mut local_hit = None;
     if let Some((raw, date)) = CACHE_WRITE_TICKET
         .scope(cache_ticket.clone(), cached_body(&state.bodies, &local_key))
         .await
     {
         if offline::validate_cached_body(&raw).is_ok() {
-            source
-                .validate_current(
-                    state
-                        .configured_account(&source.account_id)
-                        .map_err(err)?
-                        .receive_epoch,
-                    source.uid_validity,
-                )
-                .map_err(err)?;
-            state.remember_body_validity(&source.account_id, &source.folder, source.uid_validity);
-            let message = crate::parse_or_cached_view(
-                &state.bodies,
-                &local_key,
-                &raw,
-                date,
+            local_hit = Some((raw, date));
+        } else {
+            forget_corrupt_body(&state.bodies, &local_key, raw).await;
+        }
+    }
+    if local_hit.is_none()
+        && let Some(index) = &flag_index
+        && let Ok(siblings) = index.sibling_sources_by_gm_msgid(&source)
+    {
+        for sib in siblings {
+            let sib_key = (namespace.clone(), sib.folder, sib.uid_validity, sib.uid);
+            if let Some((raw, date)) = CACHE_WRITE_TICKET
+                .scope(cache_ticket.clone(), cached_body(&state.bodies, &sib_key))
+                .await
+                && offline::validate_cached_body(&raw).is_ok()
+            {
+                local_hit = Some((raw, date));
+                break;
+            }
+        }
+    }
+    if let Some((raw, date)) = local_hit {
+        source
+            .validate_current(
+                state
+                    .configured_account(&source.account_id)
+                    .map_err(err)?
+                    .receive_epoch,
                 source.uid_validity,
             )
             .map_err(err)?;
-            spawn_post_read_tasks(
-                &app,
-                flag_index,
-                source.clone(),
-                raw,
-                read_revision,
-                already_seen,
-                already_full,
-            );
-            return Ok(completed_read(message, source, Ok(true)));
-        }
-        forget_corrupt_body(&state.bodies, &local_key, raw).await;
+        state.remember_body_validity(&source.account_id, &source.folder, source.uid_validity);
+        let message =
+            crate::parse_or_cached_view(&state.bodies, &local_key, &raw, date, source.uid_validity)
+                .map_err(err)?;
+        let (marked, rev, gm_msgid) = commit_post_read(
+            &state,
+            &app,
+            flag_index,
+            &source,
+            raw,
+            read_revision,
+            already_seen,
+            already_full,
+            known_gm_msgid,
+        );
+        return Ok(completed_read_with_meta(
+            message,
+            source,
+            Ok(marked),
+            rev,
+            gm_msgid,
+        ));
     }
 
     let open = Opening {
@@ -439,27 +477,42 @@ pub async fn get_message_ref(
     let view_key = (namespace, source.folder.clone(), validity, source.uid);
     let message =
         crate::parse_or_cached_view(&state.bodies, &view_key, &raw, date, validity).map_err(err)?;
-    spawn_post_read_tasks(
+    let (marked, rev, gm_msgid) = commit_post_read(
+        &state,
         &app,
         flag_index,
-        source.clone(),
+        &source,
         raw,
         read_revision,
         already_seen,
         already_full,
+        known_gm_msgid,
     );
-    Ok(completed_read(message, source, Ok(true)))
+    Ok(completed_read_with_meta(
+        message,
+        source,
+        Ok(marked),
+        rev,
+        gm_msgid,
+    ))
 }
 
-fn spawn_post_read_tasks(
+const PENDING_RETRY_BACKOFF_MS: [i64; 4] = [5_000, 15_000, 60_000, 300_000];
+const MAX_PENDING_FLAG_ATTEMPTS: u32 = 10;
+const MAX_PENDING_STORE_CHUNK: usize = 250;
+
+#[allow(clippy::too_many_arguments)]
+fn commit_post_read(
+    state: &AppState,
     app: &AppHandle,
     flag_index: Option<Arc<search_index::SearchIndex>>,
-    source: MessageRef,
+    source: &MessageRef,
     raw: Arc<Vec<u8>>,
     read_revision: Option<u64>,
     already_seen: bool,
     already_full: bool,
-) {
+    known_gm_msgid: Option<String>,
+) -> (bool, Option<u64>, Option<String>) {
     if !already_full && let Some(index) = flag_index.clone() {
         let src = source.clone();
         tauri::async_runtime::spawn_blocking(move || {
@@ -467,8 +520,131 @@ fn spawn_post_read_tasks(
         });
     }
     if already_seen {
-        return;
+        return (false, None, known_gm_msgid);
     }
+    let Some(index) = flag_index else {
+        spawn_legacy_auto_read(app, source.clone(), read_revision);
+        return (true, None, known_gm_msgid);
+    };
+    match index.mark_auto_read_local(source) {
+        Ok((rev, updates)) => {
+            let did_mark = !updates.is_empty() || read_revision.is_none_or(|prev| rev > prev);
+            if !did_mark {
+                return (false, None, known_gm_msgid);
+            }
+            let gm_msgid = updates
+                .iter()
+                .find_map(|u| u.gm_msgid.clone())
+                .or(known_gm_msgid);
+            emit_propagated_auto_read(
+                state,
+                app,
+                &source.account_id,
+                &source.folder,
+                source.uid,
+                rev,
+                gm_msgid.as_deref(),
+                &updates,
+            );
+            state.pending_flag_flusher.wake(app, &source.account_id);
+            (true, Some(rev), gm_msgid)
+        }
+        Err(error) => {
+            eprintln!("本地记录自动已读失败：{error:#}");
+            spawn_legacy_auto_read(app, source.clone(), read_revision);
+            (true, None, known_gm_msgid)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_propagated_auto_read(
+    state: &AppState,
+    app: &AppHandle,
+    account_id: &str,
+    primary_folder: &str,
+    primary_uid: u32,
+    primary_rev: u64,
+    primary_gm_msgid: Option<&str>,
+    updates: &[search_index::PropagatedFlagUpdate],
+) {
+    let mut by_sibling_folder: std::collections::HashMap<
+        (String, u32),
+        (u64, u32, Vec<imap::FlagState>),
+    > = std::collections::HashMap::new();
+    let mut inbox_update: Option<(u32, Option<String>, u64)> = None;
+
+    for u in updates {
+        if u.folder.eq_ignore_ascii_case("INBOX") {
+            inbox_update = Some((u.uid, u.gm_msgid.clone(), u.flags_revision));
+        }
+        if u.folder != primary_folder {
+            let entry = by_sibling_folder
+                .entry((u.folder.clone(), u.uid_validity))
+                .or_insert_with(|| (u.flags_revision, u.uid, Vec::new()));
+            entry.0 = entry.0.max(u.flags_revision);
+            entry.1 = entry.1.min(u.uid);
+            entry.2.push(imap::FlagState {
+                uid: u.uid,
+                seen: u.seen,
+                flagged: u.flagged,
+                gm_msgid: u.gm_msgid.clone(),
+                gm_labels: u.gm_labels.clone(),
+            });
+        }
+    }
+    if inbox_update.is_none() && primary_folder.eq_ignore_ascii_case("INBOX") {
+        inbox_update = Some((
+            primary_uid,
+            primary_gm_msgid.map(str::to_string),
+            primary_rev,
+        ));
+    }
+
+    for ((sib_folder, sib_validity), (sib_rev, min_uid, items)) in by_sibling_folder {
+        sync::emit(
+            app,
+            sync::Event::Flags {
+                account_id,
+                folder: &sib_folder,
+                uid_validity: sib_validity,
+                flags_revision: Some(sib_rev),
+                min_uid,
+                items,
+                partial: true,
+            },
+        );
+    }
+
+    if let Some((inbox_uid, gm_msgid, inbox_rev)) = inbox_update {
+        let new_unread = {
+            let mut live_map = state.live.lock().unwrap();
+            if let Some(live) = live_map.get_mut(account_id) {
+                for m in &mut live.inbox {
+                    if m.uid == inbox_uid || (gm_msgid.is_some() && m.gm_msgid == gm_msgid) {
+                        m.seen = true;
+                    }
+                }
+                live.unread = live.unread.saturating_sub(1);
+                Some(live.unread)
+            } else {
+                None
+            }
+        };
+        if let Some(count) = new_unread {
+            sync::emit(
+                app,
+                sync::Event::Unread {
+                    account_id,
+                    count,
+                    flags_revision: Some(inbox_rev),
+                },
+            );
+        }
+    }
+}
+
+fn spawn_legacy_auto_read(app: &AppHandle, source: MessageRef, read_revision: Option<u64>) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let Some(state) = app.try_state::<AppState>() else {
@@ -485,7 +661,7 @@ fn spawn_post_read_tasks(
                         .map(|sel| sel.uid_validity);
                     let (marked, selected_validity) = automatic_read_selected(
                         &mut c.s,
-                        flag_index.as_deref(),
+                        None,
                         &source,
                         acct.receive_epoch,
                         read_revision,
@@ -504,6 +680,286 @@ fn spawn_post_read_tasks(
     });
 }
 
+/// 单账号合并后台标已读刷新器：把连续点击邮件产生的 `mail_pending_flags` 合并为批量 `UID STORE`，
+/// 彻底消除 `flags_revision` 互相取消、断网丢失与每封邮件单独派生后台任务的竞态。
+#[derive(Clone, Default)]
+pub(crate) struct PendingFlagFlusher(
+    Arc<Mutex<std::collections::HashMap<String, Arc<tokio::sync::Notify>>>>,
+);
+
+impl PendingFlagFlusher {
+    pub(crate) fn wake(&self, app: &AppHandle, account_id: &str) {
+        let notify = {
+            let mut map = self.0.lock().unwrap();
+            if let Some(existing) = map.get(account_id) {
+                existing.notify_one();
+                return;
+            }
+            let notify = Arc::new(tokio::sync::Notify::new());
+            notify.notify_one();
+            map.insert(account_id.to_string(), notify.clone());
+            notify
+        };
+        let flusher = self.clone();
+        let app = app.clone();
+        let account_id = account_id.to_string();
+        tauri::async_runtime::spawn(async move {
+            run_pending_flag_worker(flusher, app, account_id, notify).await;
+        });
+    }
+
+    pub(crate) fn stop(&self, account_id: &str) {
+        if let Some(notify) = self.0.lock().unwrap().remove(account_id) {
+            notify.notify_waiters();
+        }
+    }
+}
+
+async fn run_pending_flag_worker(
+    flusher: PendingFlagFlusher,
+    app: AppHandle,
+    account_id: String,
+    notify: Arc<tokio::sync::Notify>,
+) {
+    loop {
+        let is_active = flusher
+            .0
+            .lock()
+            .unwrap()
+            .get(&account_id)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &notify));
+        if !is_active {
+            return;
+        }
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
+        let Ok(acct) = state.configured_account(&account_id) else {
+            flusher.stop(&account_id);
+            return;
+        };
+        if acct.receive_protocol == config::ReceiveProtocol::Pop3 {
+            flusher.stop(&account_id);
+            return;
+        }
+        let Ok(index) = state.search_index().cloned() else {
+            flusher.stop(&account_id);
+            return;
+        };
+
+        // 短暂让出以合并连续点击产生的多条待写记录（单批即可发完）
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let due = index
+            .due_pending_flags(&account_id, acct.receive_epoch, now_ms)
+            .unwrap_or_default();
+        if !due.is_empty() {
+            flush_due_pending_flags(&state, &index, &account_id, acct.receive_epoch, due).await;
+            continue;
+        }
+
+        let next_at = index
+            .next_pending_flag_retry_at(&account_id, acct.receive_epoch)
+            .ok()
+            .flatten();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if let Some(ts) = next_at {
+            let delay = Duration::from_millis((ts - now_ms).max(20) as u64);
+            tokio::select! {
+                _ = notify.notified() => {}
+                _ = tokio::time::sleep(delay) => {}
+            }
+        } else {
+            notify.notified().await;
+        }
+    }
+}
+
+async fn flush_due_pending_flags(
+    state: &AppState,
+    index: &Arc<search_index::SearchIndex>,
+    account_id: &str,
+    epoch: u64,
+    due: Vec<search_index::PendingFlagRow>,
+) {
+    let mut group_order: Vec<(String, u32)> = Vec::new();
+    let mut groups: std::collections::HashMap<(String, u32), Vec<search_index::PendingFlagRow>> =
+        std::collections::HashMap::new();
+    for row in due {
+        let key = (row.folder.clone(), row.uid_validity);
+        if !groups.contains_key(&key) {
+            group_order.push(key.clone());
+        }
+        groups.entry(key).or_default().push(row);
+    }
+
+    for (folder, uid_validity) in group_order {
+        let Some(fallback_rows) = groups.remove(&(folder.clone(), uid_validity)) else {
+            continue;
+        };
+        let idx = index.clone();
+        let folder_for_lane = folder.clone();
+        let acct_id = account_id.to_string();
+        let res = state
+            .with_cmd_low(account_id, move |c, acct| {
+                Box::pin(async move {
+                    if acct.receive_epoch != epoch {
+                        return Ok(0usize);
+                    }
+                    // 在持有 cmd 锁内重新读取最新到期项：若高优显式操作（如“标为未读”）
+                    // 在等待队列期间已经执行并清理了 pending，则此处不会向服务器补发旧已读。
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let live_rows: Vec<_> = idx
+                        .due_pending_flags(&acct_id, epoch, now_ms)?
+                        .into_iter()
+                        .filter(|r| r.folder == folder_for_lane && r.uid_validity == uid_validity)
+                        .collect();
+                    if live_rows.is_empty() {
+                        return Ok(0usize);
+                    }
+                    let cached_selected = c
+                        .selected
+                        .as_ref()
+                        .filter(|sel| imap::mailbox_eq(&sel.folder, &folder_for_lane))
+                        .map(|sel| sel.uid_validity);
+                    let (flushed, selected_after) = flush_pending_group_with_session(
+                        &mut c.s,
+                        &idx,
+                        &acct_id,
+                        epoch,
+                        &folder_for_lane,
+                        uid_validity,
+                        &live_rows,
+                        cached_selected,
+                    )
+                    .await?;
+                    if let Some(v) = selected_after {
+                        c.set_selected(folder_for_lane, v);
+                    } else {
+                        c.clear_selected();
+                    }
+                    Ok(flushed)
+                })
+            })
+            .await;
+
+        if let Err(error) = res {
+            let max_attempts = fallback_rows.iter().map(|r| r.attempts).max().unwrap_or(0) as usize;
+            let backoff =
+                PENDING_RETRY_BACKOFF_MS[max_attempts.min(PENDING_RETRY_BACKOFF_MS.len() - 1)];
+            let uids: Vec<u32> = fallback_rows.iter().map(|r| r.uid).collect();
+            if max_attempts + 1 >= MAX_PENDING_FLAG_ATTEMPTS as usize {
+                eprintln!(
+                    "同步待写标记已达最大重试次数，放弃该批（{account_id}/{folder}）：{error:#}"
+                );
+            }
+            let _ = index.defer_pending_flags(
+                account_id,
+                epoch,
+                &folder,
+                uid_validity,
+                &uids,
+                backoff,
+                MAX_PENDING_FLAG_ATTEMPTS,
+            );
+        }
+    }
+}
+
+pub(crate) async fn flush_pending_group_with_session<T: crate::lanes::Stream>(
+    session: &mut async_imap::Session<T>,
+    index: &search_index::SearchIndex,
+    account_id: &str,
+    epoch: u64,
+    folder: &str,
+    uid_validity: u32,
+    rows: &[search_index::PendingFlagRow],
+    cached_selected_validity: Option<u32>,
+) -> Result<(usize, Option<u32>)> {
+    if rows.is_empty() {
+        return Ok((0, cached_selected_validity));
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let current_due = index.due_pending_flags(account_id, epoch, now_ms)?;
+    let active_rows: Vec<&search_index::PendingFlagRow> = rows
+        .iter()
+        .filter(|r| {
+            current_due.iter().any(|cur| {
+                cur.folder == r.folder
+                    && cur.uid_validity == r.uid_validity
+                    && cur.uid == r.uid
+                    && cur.intent_seq == r.intent_seq
+            })
+        })
+        .collect();
+    if active_rows.is_empty() {
+        return Ok((0, cached_selected_validity));
+    }
+
+    let actual_validity = match cached_selected_validity {
+        Some(v) if v == uid_validity => v,
+        _ => select_validity(session, folder).await?,
+    };
+    if actual_validity != uid_validity {
+        let _ = index.drop_stale_validity_pending_flags(account_id, epoch, folder, actual_validity);
+        return Ok((0, Some(actual_validity)));
+    }
+
+    let seen_true: Vec<(u32, u64)> = active_rows
+        .iter()
+        .filter(|r| r.seen == Some(true))
+        .map(|r| (r.uid, r.intent_seq))
+        .collect();
+    let seen_false: Vec<(u32, u64)> = active_rows
+        .iter()
+        .filter(|r| r.seen == Some(false))
+        .map(|r| (r.uid, r.intent_seq))
+        .collect();
+    let flagged_true: Vec<(u32, u64)> = active_rows
+        .iter()
+        .filter(|r| r.flagged == Some(true))
+        .map(|r| (r.uid, r.intent_seq))
+        .collect();
+    let flagged_false: Vec<(u32, u64)> = active_rows
+        .iter()
+        .filter(|r| r.flagged == Some(false))
+        .map(|r| (r.uid, r.intent_seq))
+        .collect();
+
+    let mut total_completed = 0usize;
+    for (pairs, store_spec, clear_seen, clear_flagged) in [
+        (&seen_true[..], "+FLAGS.SILENT (\\Seen)", true, false),
+        (&seen_false[..], "-FLAGS.SILENT (\\Seen)", true, false),
+        (&flagged_true[..], "+FLAGS.SILENT (\\Flagged)", false, true),
+        (&flagged_false[..], "-FLAGS.SILENT (\\Flagged)", false, true),
+    ] {
+        for chunk in pairs.chunks(MAX_PENDING_STORE_CHUNK) {
+            let uids: Vec<u32> = chunk.iter().map(|&(u, _)| u).collect();
+            let set = imap::uid_set(&uids);
+            timeout(
+                OP_TIMEOUT,
+                download_protocol::checked_command(
+                    session,
+                    &format!("UID STORE {set} {store_spec}"),
+                ),
+            )
+            .await??;
+            total_completed += index.complete_pending_flags(
+                account_id,
+                epoch,
+                folder,
+                uid_validity,
+                chunk,
+                clear_seen,
+                clear_flagged,
+            )?;
+        }
+    }
+
+    Ok((total_completed, Some(actual_validity)))
+}
+
 /// A deferred body is readable, but has neither a complete cache nor a read receipt.
 fn deferred_read(mut message: MessageView, source: MessageRef) -> offline::SnapshotMessage {
     message.partial = true;
@@ -516,6 +972,8 @@ fn deferred_read(mut message: MessageView, source: MessageRef) -> offline::Snaps
         read_marked: false,
         snapshot_at: None,
         sync_error: None,
+        flags_revision: None,
+        gm_msgid: None,
     }
 }
 
@@ -581,10 +1039,21 @@ async fn automatic_read_selected<T: crate::lanes::Stream>(
     Ok((true, Some(validity)))
 }
 
+#[cfg(test)]
 fn completed_read(
+    message: MessageView,
+    source: MessageRef,
+    seen: Result<bool>,
+) -> offline::SnapshotMessage {
+    completed_read_with_meta(message, source, seen, None, None)
+}
+
+fn completed_read_with_meta(
     mut message: MessageView,
     source: MessageRef,
     seen: Result<bool>,
+    flags_revision: Option<u64>,
+    gm_msgid: Option<String>,
 ) -> offline::SnapshotMessage {
     let read_marked = matches!(seen, Ok(true));
     let sync_error = seen.err().map(|error| format!("{error:#}"));
@@ -600,6 +1069,8 @@ fn completed_read(
         read_marked,
         snapshot_at: None,
         sync_error,
+        flags_revision: read_marked.then_some(flags_revision).flatten(),
+        gm_msgid,
     }
 }
 

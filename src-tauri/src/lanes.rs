@@ -63,6 +63,7 @@ pub enum CmdPriority {
 
 pub struct Conn<T: Stream> {
     pub s: Session<T>,
+    pub caps: imap::ServerCaps,
     pub selected: Option<SelectedMailbox>,
     pub last_wall: SystemTime,
     pub network_epoch: u64,
@@ -72,13 +73,24 @@ pub struct Conn<T: Stream> {
 
 impl<T: Stream> Conn<T> {
     #[cfg(test)]
+    #[allow(dead_code)]
     pub fn new(s: Session<T>) -> Self {
         Self::new_with_epoch(s, 1)
     }
 
+    #[allow(dead_code)]
     pub fn new_with_epoch(s: Session<T>, network_epoch: u64) -> Self {
+        Self::new_with_epoch_and_caps(s, network_epoch, imap::ServerCaps::default())
+    }
+
+    pub fn new_with_epoch_and_caps(
+        s: Session<T>,
+        network_epoch: u64,
+        caps: imap::ServerCaps,
+    ) -> Self {
         Self {
             s,
+            caps,
             selected: None,
             last_wall: SystemTime::now(),
             network_epoch,
@@ -370,7 +382,7 @@ async fn ensure_guard_connected<T, C, Fut>(
 where
     T: Stream,
     C: Fn() -> Fut,
-    Fut: Future<Output = Result<Session<T>>>,
+    Fut: Future<Output = Result<(Session<T>, imap::ServerCaps)>>,
 {
     if let Some(c) = guard.as_mut() {
         let (stale, epoch_changed) = needs_probe(c.last_wall, c.network_epoch, current_epoch);
@@ -390,7 +402,8 @@ where
             ),
             None => None,
         };
-        let mut conn = Conn::new_with_epoch(connect().await?, current_epoch);
+        let (session, caps) = connect().await?;
+        let mut conn = Conn::new_with_epoch_and_caps(session, current_epoch, caps);
         conn.bg_permit = permit;
         **guard = Some(conn);
     }
@@ -406,7 +419,7 @@ async fn connected<T, C, Fut>(
 where
     T: Stream,
     C: Fn() -> Fut,
-    Fut: Future<Output = Result<Session<T>>>,
+    Fut: Future<Output = Result<(Session<T>, imap::ServerCaps)>>,
 {
     let mut guard = slot.lock_owned().await;
     ensure_guard_connected(&mut guard, current_epoch, connect, None).await?;
@@ -517,6 +530,7 @@ impl<T: Stream> Lanes<T> {
     }
 
     /// 在该账号的命令连接上以高优先级（`Interactive`）执行一组操作。
+    #[allow(dead_code)]
     pub async fn with_cmd<X, R, C, Fut, F>(&self, id: &str, ctx: &X, connect: C, f: F) -> Result<R>
     where
         X: ?Sized,
@@ -524,11 +538,34 @@ impl<T: Stream> Lanes<T> {
         Fut: Future<Output = Result<Session<T>>>,
         F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
     {
-        self.with_cmd_priority(id, CmdPriority::Interactive, ctx, connect, f)
+        self.with_cmd_caps(
+            id,
+            ctx,
+            || async { Ok((connect().await?, imap::ServerCaps::default())) },
+            f,
+        )
+        .await
+    }
+
+    pub async fn with_cmd_caps<X, R, C, Fut, F>(
+        &self,
+        id: &str,
+        ctx: &X,
+        connect: C,
+        f: F,
+    ) -> Result<R>
+    where
+        X: ?Sized,
+        C: Fn() -> Fut,
+        Fut: Future<Output = Result<(Session<T>, imap::ServerCaps)>>,
+        F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
+    {
+        self.with_cmd_priority_caps(id, CmdPriority::Interactive, ctx, connect, f)
             .await
     }
 
     /// 在该账号的命令连接上以低优先级（`Low`）执行操作；排队中的高优交互会插队先行。
+    #[allow(dead_code)]
     pub async fn with_cmd_low<X, R, C, Fut, F>(
         &self,
         id: &str,
@@ -542,10 +579,33 @@ impl<T: Stream> Lanes<T> {
         Fut: Future<Output = Result<Session<T>>>,
         F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
     {
-        self.with_cmd_priority(id, CmdPriority::Low, ctx, connect, f)
+        self.with_cmd_low_caps(
+            id,
+            ctx,
+            || async { Ok((connect().await?, imap::ServerCaps::default())) },
+            f,
+        )
+        .await
+    }
+
+    pub async fn with_cmd_low_caps<X, R, C, Fut, F>(
+        &self,
+        id: &str,
+        ctx: &X,
+        connect: C,
+        f: F,
+    ) -> Result<R>
+    where
+        X: ?Sized,
+        C: Fn() -> Fut,
+        Fut: Future<Output = Result<(Session<T>, imap::ServerCaps)>>,
+        F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
+    {
+        self.with_cmd_priority_caps(id, CmdPriority::Low, ctx, connect, f)
             .await
     }
 
+    #[allow(dead_code)]
     pub async fn with_cmd_priority<X, R, C, Fut, F>(
         &self,
         id: &str,
@@ -560,6 +620,30 @@ impl<T: Stream> Lanes<T> {
         Fut: Future<Output = Result<Session<T>>>,
         F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
     {
+        self.with_cmd_priority_caps(
+            id,
+            priority,
+            ctx,
+            || async { Ok((connect().await?, imap::ServerCaps::default())) },
+            f,
+        )
+        .await
+    }
+
+    pub async fn with_cmd_priority_caps<X, R, C, Fut, F>(
+        &self,
+        id: &str,
+        priority: CmdPriority,
+        ctx: &X,
+        connect: C,
+        f: F,
+    ) -> Result<R>
+    where
+        X: ?Sized,
+        C: Fn() -> Fut,
+        Fut: Future<Output = Result<(Session<T>, imap::ServerCaps)>>,
+        F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
+    {
         let pslot = cmd_slot(&self.cmd, id);
         let mut guard = pslot.acquire(priority).await;
         let _turn = PriorityTurn { slot: &pslot };
@@ -568,6 +652,7 @@ impl<T: Stream> Lanes<T> {
     }
 
     /// 在该账号的读信连接上执行；读信连接开不出来时退回命令连接。
+    #[allow(dead_code)]
     pub async fn with_reader<X, R, C, Fut, F>(
         &self,
         id: &str,
@@ -582,8 +667,31 @@ impl<T: Stream> Lanes<T> {
         Fut: Future<Output = Result<Session<T>>>,
         F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
     {
+        self.with_reader_caps(
+            id,
+            ctx,
+            || async { Ok((connect().await?, imap::ServerCaps::default())) },
+            f,
+        )
+        .await
+    }
+
+    pub async fn with_reader_caps<X, R, C, Fut, F>(
+        &self,
+        id: &str,
+        ctx: &X,
+        connect: C,
+        f: F,
+    ) -> Result<R>
+    where
+        T: 'static,
+        X: ?Sized,
+        C: Fn() -> Fut,
+        Fut: Future<Output = Result<(Session<T>, imap::ServerCaps)>>,
+        F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
+    {
         if !self.reader_available(id) {
-            return self.with_cmd(id, ctx, connect, f).await;
+            return self.with_cmd_caps(id, ctx, connect, f).await;
         }
         let refused = match connected(slot(&self.reader, id), self.network_epoch(), &connect).await
         {
@@ -595,7 +703,7 @@ impl<T: Stream> Lanes<T> {
         };
         // 登录时被拒（很多服务器连接数超限也回 NO，看起来和密码错一样）：
         // 命令连接能用，说明只是不让多开，先退回去；命令连接也不行就照常报错。
-        let r = self.with_cmd(id, ctx, connect, f).await;
+        let r = self.with_cmd_caps(id, ctx, connect, f).await;
         if r.is_ok() {
             eprintln!("账号 {id} 的读信连接打不开，暂时改用命令连接：{refused:#}");
             let wait = if download_protocol::connection_problem(&refused) {
@@ -613,6 +721,7 @@ impl<T: Stream> Lanes<T> {
 
     /// 在该账号的共享后台连接上执行辅助任务（如侧栏计数等），受单账号后台预算限制，
     /// 空闲 `BG_IDLE_TIMEOUT`（30 秒）后自动发送 `LOGOUT` 释放连接槽位。
+    #[allow(dead_code)]
     pub async fn with_bg<X, R, C, Fut, F>(&self, id: &str, ctx: &X, connect: C, f: F) -> Result<R>
     where
         T: 'static,
@@ -621,10 +730,34 @@ impl<T: Stream> Lanes<T> {
         Fut: Future<Output = Result<Session<T>>>,
         F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
     {
-        self.with_bg_idle(id, BG_IDLE_TIMEOUT, ctx, connect, f)
+        self.with_bg_caps(
+            id,
+            ctx,
+            || async { Ok((connect().await?, imap::ServerCaps::default())) },
+            f,
+        )
+        .await
+    }
+
+    pub async fn with_bg_caps<X, R, C, Fut, F>(
+        &self,
+        id: &str,
+        ctx: &X,
+        connect: C,
+        f: F,
+    ) -> Result<R>
+    where
+        T: 'static,
+        X: ?Sized,
+        C: Fn() -> Fut,
+        Fut: Future<Output = Result<(Session<T>, imap::ServerCaps)>>,
+        F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
+    {
+        self.with_bg_idle_caps(id, BG_IDLE_TIMEOUT, ctx, connect, f)
             .await
     }
 
+    #[allow(dead_code)]
     pub async fn with_bg_idle<X, R, C, Fut, F>(
         &self,
         id: &str,
@@ -638,6 +771,31 @@ impl<T: Stream> Lanes<T> {
         X: ?Sized,
         C: Fn() -> Fut,
         Fut: Future<Output = Result<Session<T>>>,
+        F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
+    {
+        self.with_bg_idle_caps(
+            id,
+            idle_timeout,
+            ctx,
+            || async { Ok((connect().await?, imap::ServerCaps::default())) },
+            f,
+        )
+        .await
+    }
+
+    pub async fn with_bg_idle_caps<X, R, C, Fut, F>(
+        &self,
+        id: &str,
+        idle_timeout: Duration,
+        ctx: &X,
+        connect: C,
+        f: F,
+    ) -> Result<R>
+    where
+        T: 'static,
+        X: ?Sized,
+        C: Fn() -> Fut,
+        Fut: Future<Output = Result<(Session<T>, imap::ServerCaps)>>,
         F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
     {
         let bg_slot = slot(&self.bg, id);
