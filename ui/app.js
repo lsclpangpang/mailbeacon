@@ -3280,7 +3280,45 @@ function linkify(text) {
 function fitMailFrame(frame, doc) {
   // A mail using vh/% plus padding can otherwise grow its iframe on every
   // ResizeObserver notification. Long mail stays available via iframe scrolling.
-  const height = Math.min(8000, Math.max(120, doc.documentElement.scrollHeight));
+  const de = doc?.documentElement;
+  if (!de) return;
+  const outerW = frame.clientWidth || 0;
+  if (frame._fitDoc !== doc || frame._fitLastOuterW !== outerW) {
+    frame._fitDoc = doc;
+    frame._fitLastOuterW = outerW;
+    frame._fitOverflowLatched = false;
+  }
+  let scrollH = de.scrollHeight;
+  if (scrollH > 8000) frame._fitOverflowLatched = true;
+  let capped = !!frame._fitOverflowLatched;
+  if (de.style) {
+    const nextOverflowY = capped ? "auto" : "hidden";
+    if (de.style.overflowY !== nextOverflowY) {
+      de.style.overflowY = nextOverflowY;
+      scrollH = de.scrollHeight;
+      if (scrollH > 8000) {
+        frame._fitOverflowLatched = true;
+        capped = true;
+        de.style.overflowY = "auto";
+      }
+    }
+  }
+  let hbar = 0;
+  if (!capped) {
+    const winH = Number.isFinite(doc.defaultView?.innerHeight)
+      ? doc.defaultView.innerHeight
+      : Number.isFinite(frame.clientHeight)
+        ? frame.clientHeight
+        : parseFloat(frame.style?.height);
+    if (
+      Number.isFinite(winH)
+      && Number.isFinite(de.clientHeight)
+      && de.scrollWidth > de.clientWidth
+    ) {
+      hbar = Math.max(0, winH - de.clientHeight);
+    }
+  }
+  const height = Math.min(8000, Math.max(120, scrollH + hbar));
   const value = `${height}px`;
   if (frame.style.height !== value) frame.style.height = value;
 }

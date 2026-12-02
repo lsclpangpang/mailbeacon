@@ -641,3 +641,114 @@ test('hydrateRemoteImages suppresses false failure banner when WebView decodes i
     assert.match(api.remoteImageBarMarkup(msg, sel, true), /2 张图片加载失败/);
   }
 });
+
+for (const kind of ['reader', 'quote']) {
+  test(`${kind} fitMailFrame prevents WKWebView @media + scrollbar oscillation at critical widths while keeping >8000px scrolling`, () => {
+    const observers = [];
+    let outerW = 653;
+    let desktopScrollH = 1541;
+    let mobileScrollH = 1550;
+    const deStyle = { overflowY: '' };
+    const frame = {
+      style: { height: '200px' },
+      isConnected: true,
+      get clientWidth() { return outerW; },
+    };
+    // Simulate macOS WKWebView layout where a horizontal scrollbar (9px) reduces clientHeight,
+    // spawning a 9px vertical scrollbar unless overflowY === 'hidden', which in turn shrinks
+    // clientWidth across @media (max-width: 649px) (653 -> 644px).
+    const computeLayout = () => {
+      const winH = parseFloat(frame.style.height) || 200;
+      const desktopOverflowsX = 710 > outerW;
+      const hbarIfDesktop = desktopOverflowsX ? 9 : 0;
+      const spawnsSpuriousVbar = deStyle.overflowY !== 'hidden' && (winH - hbarIfDesktop < desktopScrollH);
+      const clientWidth = outerW - (spawnsSpuriousVbar ? 9 : 0);
+      const mqMobile = clientWidth <= 649;
+      const scrollWidth = mqMobile ? clientWidth : Math.max(clientWidth, 710);
+      const scrollHeight = mqMobile ? mobileScrollH : desktopScrollH;
+      const hbar = scrollWidth > clientWidth ? 9 : 0;
+      const clientHeight = winH - hbar;
+      return { winH, clientWidth, clientHeight, scrollWidth, scrollHeight, mqMobile };
+    };
+    const de = {
+      style: deStyle,
+      get clientWidth() { return computeLayout().clientWidth; },
+      get clientHeight() { return computeLayout().clientHeight; },
+      get scrollWidth() { return computeLayout().scrollWidth; },
+      get scrollHeight() { return computeLayout().scrollHeight; },
+    };
+    frame.contentDocument = {
+      body: {},
+      documentElement: de,
+      defaultView: { get innerHeight() { return parseFloat(frame.style.height) || 200; } },
+      addEventListener() {},
+      querySelectorAll: () => [],
+    };
+    const sheet = { querySelector: () => frame, _quotePreview: { html: '<p>Meta</p>' }, _quoteRemoteImages: false };
+    const source = fs.readFileSync(require.resolve('../ui/app.js'), 'utf8');
+    const context = vm.createContext({
+      window: {
+        MailBeaconSearch: require('../ui/mail-search.js'),
+        MailBeaconSelection: require('../ui/mail-selection.js'),
+        MailBeaconOperations: require('../ui/mail-operations.js'),
+        MailBeaconViews: require('../ui/views.js'),
+        MailBeaconPrefs: require('../ui/prefs.js'),
+        MailBeaconBodyCache: require('../ui/body-cache.js'),
+        MailBeaconRules: require('../ui/rules.js'),
+        MailBeaconThreads: require('../ui/threads.js'),
+        MailBeaconExtras: require('../ui/compose-extras.js'),
+        MailBeaconPlatform: require('../ui/platform.js').forPlatform('macos'),
+        __TAURI__: { core: { invoke: async () => {} }, event: { listen: async () => {} } },
+        MailPulseQuote: require('../ui/compose-quote.js'),
+      },
+      document: { querySelector: () => frame, addEventListener() {} },
+      ResizeObserver: class { constructor(cb) { observers.push(cb); } observe() {} disconnect() {} },
+      MutationObserver: class { observe() {} disconnect() {} },
+      setTimeout,
+      clearTimeout,
+      console,
+    });
+    vm.runInContext(
+      source.slice(0, source.indexOf('(async function boot()')) + '\nglobalThis.api = { S, mountFrame, mountComposeQuote };',
+      context
+    );
+
+    if (kind === 'quote') context.api.mountComposeQuote(sheet);
+    else context.api.mountFrame({ html: '<p>Meta</p>', from: { addr: 'meta@example.test' } }, { accountId: 'a', folder: 'INBOX', uid: 610 });
+    frame.onload();
+
+    // 1. At critical 653px width: locks overflowY='hidden', adds +9px horizontal scrollbar thickness (1541 + 9 = 1550px), and never oscillates
+    assert.equal(deStyle.overflowY, 'hidden', 'suppresses spurious inner vertical scrollbar below 8000px');
+    assert.equal(de.clientWidth, 653, 'preserves full 653px desktop clientWidth without flipping @media <=649px');
+    assert.equal(frame.style.height, '1550px', 'compensates +9px horizontal scrollbar height in 1 step');
+    assert.equal(de.clientHeight, 1541, 'unclipped content clientHeight equals desktop scrollHeight');
+    for (let i = 0; i < 20; i++) observers.at(-1)();
+    assert.equal(frame.style.height, '1550px', 'remains completely stable across repeated ResizeObserver ticks');
+    assert.equal(deStyle.overflowY, 'hidden');
+
+    // 2. Ultra-long >8000px email latches overflowY='auto' and caps at 8000px without boundary toggling
+    desktopScrollH = 12000;
+    mobileScrollH = 12400;
+    observers.at(-1)();
+    assert.equal(frame.style.height, '8000px');
+    assert.equal(deStyle.overflowY, 'auto', 'ultra-long >8000px mail keeps inner vertical scrolling');
+    desktopScrollH = 7996;
+    mobileScrollH = 7996;
+    observers.at(-1)();
+    assert.equal(deStyle.overflowY, 'auto', 'latched overflow does not toggle near the 8000px boundary at same width');
+
+    // 3. Resizing outer pane width resets the latch when content reflows below 8000px
+    outerW = 760;
+    desktopScrollH = 1400;
+    mobileScrollH = 1480;
+    observers.at(-1)();
+    assert.equal(deStyle.overflowY, 'hidden', 'resets latch on outer width resize');
+    assert.equal(frame.style.height, '1400px', 'no horizontal overflow at 760px -> exact scrollHeight');
+  });
+}
+
+test('reader and compose scroll containers reserve stable scrollbar-gutter', () => {
+  const css = fs.readFileSync(require.resolve('../ui/style.css'), 'utf8');
+  assert.match(css, /\.read-scroll\s*\{[^}]*scrollbar-gutter:\s*stable\b/, '.read-scroll must set scrollbar-gutter: stable');
+  assert.match(css, /\.compose-editor\s*\{[^}]*scrollbar-gutter:\s*stable\b/, '.compose-editor must set scrollbar-gutter: stable');
+});
