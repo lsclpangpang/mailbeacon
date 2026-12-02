@@ -3718,6 +3718,61 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
     });
   };
 
+  const hasDecodedRealImage = (img) => {
+    if (!(img?.complete && img.naturalWidth > 0)) return false;
+    const rawAttr = typeof img.getAttribute === "function" ? (img.getAttribute("src") || "") : "";
+    const cur = String(rawAttr || img.currentSrc || img.src || "").trim();
+    if (!cur || cur.startsWith("about:")) return false;
+    if (cur.startsWith("data:") && cur.length < 200 && !img.dataset?.mpHydrated) return false;
+    return true;
+  };
+
+  const recordBackendFailure = (img) => {
+    if (hasDecodedRealImage(img)) {
+      if (img.dataset) delete img.dataset.mpFailed;
+      return;
+    }
+    failedCount++;
+    if (img.dataset) img.dataset.mpFailed = "1";
+    const rawAttr = typeof img?.getAttribute === "function" ? (img.getAttribute("src") || "") : "";
+    const liveUrl = normalizeRemoteImageUrl(rawAttr || img?.src || "");
+    if (!liveUrl || img?.complete) return;
+    let settled = false;
+    const cleanup = () => {
+      directChecks.delete(checkLateLoad);
+      img?.removeEventListener?.("load", tryRecover);
+      img?.removeEventListener?.("error", stopWatch);
+    };
+    const stopWatch = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+    };
+    const tryRecover = () => {
+      if (settled || signal?.aborted) return;
+      if (!hasDecodedRealImage(img)) {
+        if (img?.complete) stopWatch();
+        return;
+      }
+      settled = true;
+      cleanup();
+      failedCount = Math.max(0, failedCount - 1);
+      if (img.dataset) delete img.dataset.mpFailed;
+      report();
+    };
+    const checkLateLoad = () => {
+      if (hasDecodedRealImage(img)) tryRecover();
+      else if (img?.complete) stopWatch();
+    };
+    directChecks.add(checkLateLoad);
+    signal?.addEventListener?.("abort", stopWatch, { once: true });
+    img?.addEventListener?.("load", tryRecover, { once: true });
+    img?.addEventListener?.("error", stopWatch, { once: true });
+    if (typeof img?.decode === "function") {
+      img.decode().then(tryRecover, stopWatch);
+    }
+  };
+
   let fetchRunning = 0;
   const fetchViaBackend = async (img, url, { shouldSkipApply = null } = {}) => {
     if (signal?.aborted || shouldSkipApply?.()) return;
@@ -3728,13 +3783,11 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
         img.src = res.dataUrl;
         if (img.dataset) { img.dataset.mpHydrated = "1"; delete img.dataset.mpFailed; }
       } else {
-        failedCount++;
-        if (img.dataset) img.dataset.mpFailed = "1";
+        recordBackendFailure(img);
       }
     } catch {
       if (signal?.aborted || shouldSkipApply?.()) return;
-      failedCount++;
-      if (img.dataset) img.dataset.mpFailed = "1";
+      recordBackendFailure(img);
     }
   };
 

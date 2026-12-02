@@ -483,3 +483,161 @@ test('reader strips 1x1 and webhook open-tracking pixels before mounting srcdoc 
   assert.notEqual(imgState?.state, 'error', 'must not record an image failure state for stripped tracking pixels');
   assert.equal(imgState?.failed ?? 0, 0, 'failed count must remain 0');
 });
+
+test('hydrateRemoteImages suppresses false failure banner when WebView decodes image before or after backend fetch error, while reporting genuine broken images', async () => {
+  function makeImg({ src, dataSrc = '', complete = false, naturalWidth = 0 }) {
+    const listeners = new Map();
+    return {
+      tagName: 'IMG',
+      complete,
+      naturalWidth,
+      src,
+      dataset: dataSrc ? { src: dataSrc } : {},
+      getAttribute(name) {
+        if (name === 'src') return this.src;
+        if (name === 'data-src') return dataSrc;
+        return '';
+      },
+      hasAttribute: () => false,
+      toggleAttribute() {},
+      addEventListener(type, fn) {
+        const list = listeners.get(type) || [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      removeEventListener(type, fn) {
+        const list = listeners.get(type);
+        if (!list) return;
+        listeners.set(type, list.filter((f) => f !== fn));
+      },
+      emit(type) {
+        for (const fn of [...(listeners.get(type) || [])]) fn({ target: this });
+      },
+    };
+  }
+
+  const source = fs.readFileSync(require.resolve('../ui/app.js'), 'utf8');
+  function bootReaderHarness(imgs) {
+    const hideTimers = [];
+    const frame = {
+      style: { height: '200px' },
+      isConnected: true,
+      contentDocument: {
+        body: {},
+        documentElement: { scrollHeight: 480 },
+        addEventListener() {},
+        querySelectorAll: (sel) => (sel === 'img' ? imgs : []),
+      },
+    };
+    const context = vm.createContext({
+      window: {
+        MailBeaconSearch: require('../ui/mail-search.js'),
+        MailBeaconSelection: require('../ui/mail-selection.js'),
+        MailBeaconOperations: require('../ui/mail-operations.js'),
+        MailBeaconViews: require('../ui/views.js'),
+        MailBeaconPrefs: require('../ui/prefs.js'),
+        MailBeaconBodyCache: require('../ui/body-cache.js'),
+        MailBeaconRules: require('../ui/rules.js'),
+        MailBeaconThreads: require('../ui/threads.js'),
+        MailBeaconExtras: require('../ui/compose-extras.js'),
+        __TAURI__: {
+          core: {
+            invoke: async (cmd) => {
+              if (cmd === 'fetch_mail_image') throw new Error('下载图片失败：HTTP 403 Forbidden');
+            },
+          },
+          event: { listen: async () => {} },
+        },
+        MailPulseQuote: require('../ui/compose-quote.js'),
+      },
+      document: { querySelector: (sel) => (sel === '#mail-frame' ? frame : null), addEventListener() {} },
+      ResizeObserver: class { observe() {} disconnect() {} },
+      MutationObserver: class { observe() {} disconnect() {} },
+      setTimeout: (fn, ms) => {
+        if (ms >= 500) {
+          hideTimers.push(fn);
+          return { unref() {} };
+        }
+        return setTimeout(fn, ms);
+      },
+      clearTimeout,
+      console,
+    });
+    context.window.MailBeaconPlatform = require('../ui/platform.js').forPlatform('macos');
+    vm.runInContext(
+      source.slice(0, source.indexOf('(async function boot()')) + '\nglobalThis.api = { S, mountFrame, remoteImageBarMarkup };',
+      context
+    );
+    vm.runInContext(
+      'S.accounts = [{ id: "g1", email: "me@gmail.com", proxy: { enabled: true, kind: "socks5", host: "127.0.0.1", port: 7897 } }]; S.showImages.add("from:support@racknerd.com");',
+      context
+    );
+    return { frame, api: context.api, flushHideTimers: () => { while (hideTimers.length) hideTimers.shift()(); } };
+  }
+
+  const msg = {
+    html: '<img src="https://my.racknerd.com/assets/img/logo.png" alt="RackNerd LLC">',
+    hasRemote: true,
+    from: { addr: 'support@racknerd.com' },
+  };
+  const sel = { accountId: 'g1', folder: 'INBOX', uid: 611 };
+
+  // (a) Already-decoded WebView image (complete && naturalWidth > 0) when fetch_mail_image fails -> 0 failed, no banner
+  {
+    const decodedLogo = makeImg({ src: 'https://my.racknerd.com/assets/img/logo.png', complete: true, naturalWidth: 290 });
+    const { frame, api, flushHideTimers } = bootReaderHarness([decodedLogo]);
+    api.mountFrame(msg, sel);
+    frame.onload();
+    await new Promise((r) => setTimeout(r, 20));
+
+    const st = api.S.remoteImageStates.get('g1|INBOX|611');
+    assert.notEqual(st?.state, 'error', 'already-decoded image must not enter error state');
+    assert.equal(st?.failed ?? 0, 0, 'failedCount must stay 0');
+    assert.equal(decodedLogo.dataset.mpFailed, undefined, 'must not mark mpFailed on decoded image');
+    assert.doesNotMatch(api.remoteImageBarMarkup(msg, sel, true), /图片加载失败/, 'must never render failure banner');
+    flushHideTimers();
+    assert.equal(api.remoteImageBarMarkup(msg, sel, true), '', 'loading bar hides cleanly after debounce');
+  }
+
+  // (b) fetch_mail_image fails first while WebView is still loading, then native <img> load succeeds -> banner clears to 0 failed
+  {
+    const inflightLogo = makeImg({ src: 'https://my.racknerd.com/assets/img/logo.png', complete: false, naturalWidth: 0 });
+    const { frame, api } = bootReaderHarness([inflightLogo]);
+    api.mountFrame(msg, sel);
+    frame.onload();
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(api.S.remoteImageStates.get('g1|INBOX|611')?.failed, 1, 'initially records 1 failed while WebView has not decoded yet');
+    assert.match(api.remoteImageBarMarkup(msg, sel, true), /1 张图片加载失败/);
+
+    inflightLogo.complete = true;
+    inflightLogo.naturalWidth = 290;
+    inflightLogo.emit('load');
+
+    const cleared = api.S.remoteImageStates.get('g1|INBOX|611');
+    assert.notEqual(cleared?.state, 'error', 'late native load clears error state');
+    assert.equal(cleared?.failed ?? 0, 0, 'failedCount decrements back to 0');
+    assert.equal(inflightLogo.dataset.mpFailed, undefined, 'clears mpFailed dataset flag');
+    assert.equal(api.remoteImageBarMarkup(msg, sel, true), '', 'failure banner disappears once image decodes');
+  }
+
+  // (c) Genuine broken image (naturalWidth === 0 + fetch_mail_image fails, plus tiny lazy placeholder) -> accurately reports failure
+  {
+    const brokenImg = makeImg({ src: 'https://my.racknerd.com/assets/img/missing.png', complete: true, naturalWidth: 0 });
+    const lazyPlaceholder = makeImg({
+      src: 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7',
+      dataSrc: 'https://my.racknerd.com/assets/img/lazy.png',
+      complete: true,
+      naturalWidth: 1,
+    });
+    const { frame, api } = bootReaderHarness([brokenImg, lazyPlaceholder]);
+    api.mountFrame(msg, sel);
+    frame.onload();
+    await new Promise((r) => setTimeout(r, 20));
+
+    const st = api.S.remoteImageStates.get('g1|INBOX|611');
+    assert.equal(st?.state, 'error');
+    assert.equal(st?.failed, 2, 'broken image and unhydrated 1x1 lazy placeholder both count as failed');
+    assert.match(api.remoteImageBarMarkup(msg, sel, true), /2 张图片加载失败/);
+  }
+});
