@@ -158,3 +158,210 @@ test('rich reply HTML is used as the HTML body, with or without a quote', () => 
   assert.match(withPlain.htmlBody, /纯文本 &lt;原文&gt;/, '纯文本引用在 HTML 里必须转义');
   assert.doesNotMatch(withPlain.htmlBody, /<原文>/);
 });
+
+test('canonical tracker URL normalization and endpoint rules match Rust parity and guardrails', () => {
+  const {
+    normalizeRemoteImageUrl,
+    isKnownOpenTrackerUrl,
+  } = require('../ui/compose-quote.js');
+
+  // normalizeRemoteImageUrl: /// rejection, empty/template host rejection, spaces in path/query, userinfo & IPv6
+  assert.equal(normalizeRemoteImageUrl('///evil.example/a.gif'), '');
+  assert.equal(normalizeRemoteImageUrl('//'), '');
+  assert.equal(normalizeRemoteImageUrl('https://'), '');
+  assert.equal(normalizeRemoteImageUrl('https:///foo/bar.png'), '');
+  assert.equal(normalizeRemoteImageUrl('https://{{domain}}/pixel.gif'), '');
+  assert.equal(normalizeRemoteImageUrl('https://%7bhost%7d/pixel.gif'), '');
+  assert.equal(normalizeRemoteImageUrl('//a.co/x.png'), 'https://a.co/x.png');
+  assert.equal(normalizeRemoteImageUrl('https://cdn.example.com/my photo.jpg?a=1 2'), 'https://cdn.example.com/my photo.jpg?a=1 2');
+  assert.equal(
+    normalizeRemoteImageUrl('https://wx.mail.qq.com/info/report?func=1&items={{xmuin}}'),
+    'https://wx.mail.qq.com/info/report?func=1&items={{xmuin}}'
+  );
+
+  // Known open trackers (existing apex+subdomains, userinfo/IPv6, raw space, and all corpus-verified endpoints)
+  const trackers = [
+    'https://emltrk.com/v2/abc',
+    'https://s3.emltrk.com/v2/abc?f=1&i=2',
+    'https://awstrack.me/I0/123',
+    'https://user:pass@t.awstrack.me/I0/123',
+    'https://[::1]/track/open?id=1',
+    'https://cdn.example.com/track/open?name=my email',
+    'https://eoapxl.com/p/1',
+    'https://mmstat.com/g.gif',
+    'https://ac.mmstat.com/g.gif',
+    'https://abc.open.kit-mail2.com/123',
+    'https://suredeliverses.com/api/webhook?upn=1',
+    'https://sub.qcloudmail.com/api/webhook?id=1',
+    'https://wx.mail.qq.com/info/report?func=1&items={{xmuin}}',
+    'https://mail.qq.com/cgi-bin/do?action=read&kv=123',
+    'https://mail.qq.com/cgi-bin/do?ACTION=open',
+    'https://mail.qq.com/cgi-bin/get_buss_card?kvstring=abc',
+    'https://rl.mail.qq.com/cgi-bin/getinvestigate?kvclick=1',
+    'https://work.weixin.qq.com/wework_admin/report?q=1&type=2',
+    'https://outsideapple.apple.com/img/APPLE_EMAIL_LINK/spacer4.gif?a=1',
+    'https://c.apple.com/img/APPLE_EMAIL_LINK/spacer2.gif?v=2',
+    'https://xp.apple.com/report/2/its_mail',
+    'https://notifications.google.com/g/img/TOKEN.gif',
+    'https://notifications.google.com/g/proof/img/TOKEN.gif',
+    'https://notifications.googleapis.com/email/t/abc',
+    'https://rover.ebay.com/roveropen/0/123/456',
+    'https://suite4-cn.emarsys.net/img/TOKEN.gif',
+    'https://track.smtp2go.net/open/TOKEN/1.gif',
+    'https://email.ambushdesign.com/pub/as?_ei_=abc&_ri_=def',
+    'https://kbas1.cgbchina.com.cn/s.html?uid=1',
+    'https://kcart.alipay.com/web/bi.do?BIProfile=1',
+    'https://t.myvisualiq.net/impression_pixel?id=1',
+    'https://tapestry.tapad.com/tapestry/1?x=1',
+    'https://ping.mm.taou.com/maimai/recall/email.jpg?m=1',
+  ];
+  for (const url of trackers) {
+    assert.equal(isKnownOpenTrackerUrl(url), true, `expected tracker: ${url}`);
+  }
+
+  // Legitimate non-tracker URLs MUST NOT match
+  const legitimate = [
+    'https://rescdn.qqmail.com/qqmail/images/emailDownloadErweima.png',
+    'https://mail.qq.com/cgi-bin/getqqicon?uin=123',
+    'https://mail.qq.com/cgi-bin/do?other=1',
+    'https://exmail.qq.com/cgi-bin/setting_qrcode_card',
+    'https://appleseedcdn.apple.com/sp/assets/open/notices/banner.png',
+    'https://giffgaffltd-mid-prod2-res.adobe-campaign.com/res/tracking/abc.png',
+    'https://fakeawstrack.me/logo.png',
+    'https://emarsys.net/img/logo.png',
+    'https://email.example.com/pub/as?_ei_=onlyone',
+    'https://ris.res-x.com/image.aspx?id=1',
+    'https://nnfp.jss.com.cn/allow/service/getEwmImg.do?id=1',
+  ];
+  for (const url of legitimate) {
+    assert.equal(isKnownOpenTrackerUrl(url), false, `must not flag legit URL: ${url}`);
+  }
+});
+
+test('tracking pixel HTML/DOM rules strip QQ countKv, off-screen CSS, srcset trackers, Webpower, .html, Litmus CSS and unhooked hidden ancestors while preserving responsive/dark-mode images', () => {
+  const {
+    stripRemoteTrackingPixelsHtml,
+    isRemoteTrackingPixelImg,
+    sanitizeCss,
+  } = require('../ui/compose-quote.js');
+
+  // 1. QQ Mail countKv + bottomErweima + dark-mode logo + Litmus CSS beacon
+  const qqHtml = [
+    '<style>@media print { #_t { background-image: url("https://abc123.emltrk.com/v2/abc?f=1&i=2"); } } .keep { background: url("https://cdn.example.com/bg.png"); content: "url(https://abc123.emltrk.com/v2/keep-str)"; }</style>',
+    '<img class="countKv" style="position:absolute; left:-10000px; top:-10000px;" src="https://wx.mail.qq.com/info/report?func=1&amp;items={{xmuin}}">',
+    '<img class="countKv" style="position:absolute; left:-10000px; top:-10000px;" src="https://unknown.example.com/beacon.gif">',
+    '<img class="bottomErweima" style="width:100%; display:none;" src="https://rescdn.qqmail.com/qqmail/images/emailDownloadErweima.png" alt="">',
+    '<img class="dark-mode-show" width="36" height="36" alt="GitHub" style="display:none" src="https://cdn.mcauto-images-production.sendgrid.net/logo.png">',
+  ].join('');
+
+  const cleaned = stripRemoteTrackingPixelsHtml(qqHtml);
+  assert.doesNotMatch(cleaned, /wx\.mail\.qq\.com\/info\/report/);
+  assert.doesNotMatch(cleaned, /unknown\.example\.com\/beacon\.gif/);
+  assert.match(cleaned, /background-image:\s*none/, 'Litmus CSS beacon replaced with none');
+  assert.match(cleaned, /cdn\.example\.com\/bg\.png/, 'legitimate CSS background preserved');
+  assert.match(cleaned, /abc123\.emltrk\.com\/v2\/keep-str/, 'quoted CSS content string untouched');
+  assert.match(cleaned, /emailDownloadErweima\.png/, 'bottomErweima preserved');
+  assert.match(cleaned, /dark-mode-show/, 'dark-mode logo preserved');
+
+  // sanitizeCss strips Litmus CSS beacons in both rules and inline declarations
+  const quoteCss = sanitizeCss('@media print { #_t { background-image: url(\'https://abc.emltrk.com/v2/abc\'); } } .bg { background: url("//cdn.example.com/hero.png"); }');
+  assert.doesNotMatch(quoteCss, /emltrk\.com/);
+  assert.match(quoteCss, /background-image:\s*none/);
+  assert.match(quoteCss, /https:\/\/cdn\.example\.com\/hero\.png/);
+  assert.equal(sanitizeCss('background-image: url("https://abc.emltrk.com/v2/abc")', true), 'background-image: none');
+
+  // 2. Off-screen variants, ! important whitespace, min-width vs width declaration order, visibility:collapse, opacity:0%, srcset, HTML entities
+  const edgeHtml = [
+    '<img class="x" style="margin-left: -9999px ! important" src="https://t.example/mleft.gif">',
+    '<img class="x" style="margin-top: -600px" src="https://t.example/mtop.gif">',
+    '<img class="x" style="text-indent: -9999px" src="https://t.example/tindent.gif">',
+    '<img class="x" style="clip: rect(0, 0, 0, 0)" src="https://t.example/clip.gif">',
+    '<img class="x" style="clip-path: inset(50%)" src="https://t.example/clippath.gif">',
+    '<img style="position:fixed; right:6000px" src="https://t.example/fixedright.gif">',
+    '<img style="width: 1px ! important; height: 1px ! important;" src="https://t.example/imp.gif">',
+    '<img style="visibility: collapse" src="https://t.example/collapse.gif">',
+    '<img style="opacity: 0%" src="https://t.example/op0.gif">',
+    '<img src="https://cdn.example/ok.png" srcset="https://cdn.example/1x.png 1x, https://s1.awstrack.me/I0/123 2x">',
+    '<img src="https&#58;//mail.qq.com/cgi-bin/do?action=open&#x26;kv=1">',
+    '<img style="border:0; height:1;" src="https://unknown.example/single-axis.gif">',
+    '<img src="http://edm.nike.com.cn/x/p/?opaque123" width="5" height="5" alt="">',
+    '<img src="https://unknown.example/open.html?id=1">',
+    // Must KEEP:
+    '<img style="min-width:100px; width:1px; height:1px" src="https://cdn.example/minw-wins.png">',
+    '<img style="position:absolute; left:-10000px" alt="Accessible Banner" src="https://cdn.example/offscreen-alt.png">',
+    '<a href="https://example.com"><img style="position:absolute; left:-10000px" src="https://cdn.example/offscreen-linked.png"></a>',
+    '<img width="1" height="45" src="https://cdn.example/spacer-1x45.gif">',
+    '<img width="700" height="1" src="https://cdn.example/divider-700x1.png">',
+    '<img width="5" height="5" src="https://cdn.apple.com/corner-5x5.png" alt="">',
+    '<img src="https://ris.res-x.com/image.aspx?id=42">',
+    '<img src="https://nnfp.jss.com.cn/allow/service/getEwmImg.do?id=42">',
+    '<a href="https://example.com"><img height="1" src="https://cdn.example/linked-1px.png"></a>',
+  ].join('');
+  const cleanedEdge = stripRemoteTrackingPixelsHtml(edgeHtml);
+  for (const dropped of [
+    'mleft.gif', 'mtop.gif', 'tindent.gif', 'clip.gif', 'clippath.gif', 'fixedright.gif',
+    'imp.gif', 'collapse.gif', 'op0.gif', 'awstrack.me', 'mail.qq.com/cgi-bin/do',
+    'single-axis.gif', 'edm.nike.com.cn/x/p/', 'open.html',
+  ]) {
+    assert.ok(!cleanedEdge.includes(dropped), `expected stripped: ${dropped}`);
+  }
+  for (const kept of [
+    'minw-wins.png', 'offscreen-alt.png', 'offscreen-linked.png',
+    'spacer-1x45.gif', 'divider-700x1.png', 'corner-5x5.png',
+    'image.aspx', 'getEwmImg.do', 'linked-1px.png',
+  ]) {
+    assert.ok(cleanedEdge.includes(kept), `expected preserved: ${kept}`);
+  }
+
+  // 3. DOM ancestor checks: unhooked hidden single-img wrapper vs hooked responsive / font-size:0 / td height:0
+  const makeNode = (tagName, attrs = {}, children = [], text = '') => {
+    const node = {
+      tagName: tagName.toUpperCase(),
+      localName: tagName.toLowerCase(),
+      attributes: attrs,
+      children,
+      parentElement: null,
+      textContent: text,
+      getAttribute: (k) => (k in attrs ? attrs[k] : null),
+      hasAttribute: (k) => k in attrs,
+    };
+    for (const c of children) c.parentElement = node;
+    return node;
+  };
+
+  // Unhooked hidden div + single img -> stripped
+  const imgHiddenUnhooked = makeNode('img', { src: 'https://unknown.example/p.gif' });
+  makeNode('div', { style: 'visibility:hidden;' }, [imgHiddenUnhooked]);
+  assert.equal(isRemoteTrackingPixelImg(imgHiddenUnhooked), true);
+
+  // Unhooked overflow:hidden;height:0 + 3x1 img -> stripped
+  const img3x1 = makeNode('img', { src: 'https://unknown.example/g.gif', width: '3', height: '1', alt: '' });
+  makeNode('div', { style: 'width:auto;line-height:0;font-size:0;height:0;overflow:hidden' }, [img3x1]);
+  assert.equal(isRemoteTrackingPixelImg(img3x1), true);
+
+  // Off-screen ancestor -> stripped
+  const imgOffAnc = makeNode('img', { src: 'https://unknown.example/off.gif' });
+  makeNode('div', { class: 'wrap', style: 'position:absolute;left:-10000px' }, [imgOffAnc]);
+  assert.equal(isRemoteTrackingPixelImg(imgOffAnc), true);
+
+  // Hooked responsive container -> PRESERVED
+  const imgResponsive = makeNode('img', { src: 'https://gnv.apple.com/photo.jpg' });
+  makeNode('div', { class: 'm-container', style: 'display:none' }, [imgResponsive]);
+  assert.equal(isRemoteTrackingPixelImg(imgResponsive), false, 'hooked responsive container must be preserved');
+
+  // font-size:0 container -> PRESERVED
+  const imgFontZero = makeNode('img', { src: 'https://cdn.example.com/photo.jpg' });
+  makeNode('td', { style: 'font-size:0;line-height:0;' }, [imgFontZero]);
+  assert.equal(isRemoteTrackingPixelImg(imgFontZero), false, 'font-size:0 container must never be treated as hidden');
+
+  // Bare td height:0 without overflow:hidden -> PRESERVED
+  const imgTdHeightZero = makeNode('img', { src: 'https://cdn.example.com/photo.jpg' });
+  makeNode('td', { height: '0', style: 'height:0;' }, [imgTdHeightZero]);
+  assert.equal(isRemoteTrackingPixelImg(imgTdHeightZero), false, 'bare td height:0 without overflow:hidden must be preserved');
+
+  // Multi-image unhooked hidden container -> PRESERVED
+  const imgMulti1 = makeNode('img', { src: 'https://cdn.example.com/1.jpg' });
+  const imgMulti2 = makeNode('img', { src: 'https://cdn.example.com/2.jpg' });
+  makeNode('div', { style: 'display:none' }, [imgMulti1, imgMulti2]);
+  assert.equal(isRemoteTrackingPixelImg(imgMulti1), false, 'multi-img hidden container must be preserved');
+});

@@ -752,3 +752,513 @@ test('reader and compose scroll containers reserve stable scrollbar-gutter', () 
   assert.match(css, /\.read-scroll\s*\{[^}]*scrollbar-gutter:\s*stable\b/, '.read-scroll must set scrollbar-gutter: stable');
   assert.match(css, /\.compose-editor\s*\{[^}]*scrollbar-gutter:\s*stable\b/, '.compose-editor must set scrollbar-gutter: stable');
 });
+
+test('app.js tracker fallback (without MailPulseQuote or URL global) maintains 1:1 parity with compose-quote.js', () => {
+  const source = fs.readFileSync(require.resolve('../ui/app.js'), 'utf8');
+  const quote = require('../ui/compose-quote.js');
+  const context = vm.createContext({
+    window: {
+      __TAURI__: { core: { invoke: async () => {} }, event: { listen: async () => {} } },
+    },
+    document: { querySelector: () => null, addEventListener() {} },
+    console, setTimeout, clearTimeout,
+  });
+  vm.runInContext(
+    source.slice(0, source.indexOf('(async function boot()'))
+      + '\nglobalThis.api = { normalizeRemoteImageUrl, isKnownOpenTrackerUrl, isRemoteTrackingPixelByAttrs, isRemoteTrackingPixelImg, stripRemoteTrackingPixelsHtml };',
+    context
+  );
+  const fb = context.api;
+
+  const urlSamples = [
+    '///evil.example/a.gif',
+    'https://',
+    'https:///foo',
+    'https://{{domain}}/x',
+    'https://wx.mail.qq.com/info/report?func=1&items={{xmuin}}',
+    'https://user:pass@t.awstrack.me/I0/123',
+    'https://[::1]/track/open',
+    'https://cdn.example.com/my photo.jpg',
+    'https://mail.qq.com/cgi-bin/do?kv=123',
+    'https://mail.qq.com/cgi-bin/getqqicon?uin=123',
+    'https://outsideapple.apple.com/img/APPLE_EMAIL_LINK/spacer4.gif?a=1',
+    'https://notifications.google.com/g/img/TOK.gif',
+    'https://rover.ebay.com/roveropen/0/1/2',
+    'https://suite4-cn.emarsys.net/img/t.gif',
+    'https://track.smtp2go.net/open/t/1.gif',
+    'https://email.ambushdesign.com/pub/as?_ei_=1&_ri_=2',
+    'https://kbas1.cgbchina.com.cn/s.html?u=1',
+    'https://kcart.alipay.com/web/bi.do?x=1',
+    'https://t.myvisualiq.net/impression_pixel?x=1',
+    'https://tapestry.tapad.com/tapestry/1',
+    'https://ping.mm.taou.com/maimai/recall/e.jpg',
+    'https://rescdn.qqmail.com/qqmail/images/emailDownloadErweima.png',
+  ];
+  for (const u of urlSamples) {
+    assert.equal(fb.normalizeRemoteImageUrl(u), quote.normalizeRemoteImageUrl(u), `normalize parity: ${u}`);
+    assert.equal(fb.isKnownOpenTrackerUrl(u), quote.isKnownOpenTrackerUrl(u), `tracker parity: ${u}`);
+  }
+
+  const html = [
+    '<style>#_t{background-image:url("https://abc.emltrk.com/v2/abc")}</style>',
+    '<img class="countKv" style="position:absolute; left:-10000px; top:-10000px;" src="https://wx.mail.qq.com/info/report?func=1&amp;items={{xmuin}}">',
+    '<img class="bottomErweima" style="width:100%; display:none;" src="https://rescdn.qqmail.com/qqmail/images/emailDownloadErweima.png" alt="">',
+    '<img style="min-width:100px; width:1px; height:1px" src="https://cdn.example/keep.png">',
+    '<img style="width: 1px ! important; height: 1px ! important" src="https://cdn.example/drop.gif">',
+    '<img src="https://cdn.example/ok.png" srcset="https://cdn.example/1x.png 1x, https://t.awstrack.me/I0/1 2x">',
+    '<img src="http://edm.nike.com.cn/x/p/?opaque" width="5" height="5" alt="">',
+    '<img width="5" height="5" src="https://cdn.apple.com/corner.png">',
+  ].join('');
+  assert.equal(fb.stripRemoteTrackingPixelsHtml(html), quote.stripRemoteTrackingPixelsHtml(html));
+});
+
+test('hydrateRemoteImages skips CSS-hidden/off-screen images while still reporting visible broken alt="" images, clears loading=lazy, and strips srcset', async () => {
+  const source = fs.readFileSync(require.resolve('../ui/app.js'), 'utf8');
+  const calls = [];
+  const context = vm.createContext({
+    window: {
+      MailBeaconSearch: require('../ui/mail-search.js'),
+      MailBeaconSelection: require('../ui/mail-selection.js'),
+      MailBeaconOperations: require('../ui/mail-operations.js'),
+      MailBeaconViews: require('../ui/views.js'),
+      MailBeaconPrefs: require('../ui/prefs.js'),
+      MailBeaconBodyCache: require('../ui/body-cache.js'),
+      MailBeaconRules: require('../ui/rules.js'),
+      MailBeaconThreads: require('../ui/threads.js'),
+      MailBeaconExtras: require('../ui/compose-extras.js'),
+      MailBeaconPlatform: require('../ui/platform.js').forPlatform('macos'),
+      MailPulseQuote: require('../ui/compose-quote.js'),
+      __TAURI__: {
+        core: {
+          invoke: async (cmd, input) => {
+            calls.push({ cmd, input });
+            if (cmd === 'fetch_mail_image') {
+              if (input.url.includes('broken.png')) throw new Error('HTTP 404');
+              return { dataUrl: 'data:image/png;base64,iVBORw0KGgo=', mime: 'image/png' };
+            }
+          },
+        },
+        event: { listen: async () => {} },
+      },
+    },
+    document: { querySelector: () => null, addEventListener() {} },
+    console, setTimeout, clearTimeout, URL,
+  });
+  vm.runInContext(
+    source.slice(0, source.indexOf('(async function boot()'))
+      + '\nglobalThis.api = { S, hydrateRemoteImages, isHiddenInLayout, collectFrameImages, remoteImageBarMarkup };',
+    context
+  );
+  context.api.S.accounts = [{ id: 'p1', email: 'me@test', proxy: { enabled: true } }];
+
+  const styles = new WeakMap();
+  const makeEl = (tag, attrs = {}, computed = {}, parent = null) => {
+    const map = { ...attrs };
+    const el = {
+      tagName: tag.toUpperCase(),
+      localName: tag.toLowerCase(),
+      parentElement: parent,
+      dataset: {},
+      complete: true,
+      naturalWidth: 0,
+      get src() { return map.src || ''; },
+      set src(v) { map.src = v; },
+      get alt() { return map.alt || ''; },
+      getAttribute: (k) => (k in map ? map[k] : null),
+      hasAttribute: (k) => k in map,
+      removeAttribute: (k) => { delete map[k]; },
+      getBoundingClientRect: () => ({ width: 0, height: 0 }),
+    };
+    styles.set(el, {
+      display: 'inline',
+      visibility: 'visible',
+      opacity: '1',
+      overflow: 'visible',
+      overflowX: 'visible',
+      overflowY: 'visible',
+      width: 'auto',
+      height: 'auto',
+      maxWidth: 'none',
+      maxHeight: 'none',
+      position: 'static',
+      ...computed,
+    });
+    return el;
+  };
+
+  const body = makeEl('body', {}, { display: 'block' });
+  const hiddenAncestor = makeEl('div', { class: 'mobile-only' }, { display: 'none' }, body);
+  const hiddenByClass = makeEl('img', { class: 'bottomErweima', src: 'https://rescdn.qqmail.com/hidden-erweima.png', loading: 'lazy' }, { display: 'none' }, body);
+  const hiddenByAncestor = makeEl('img', { src: 'https://cdn.example.com/in-hidden-div.png' }, {}, hiddenAncestor);
+  const hiddenByClip = makeEl('img', { class: 'sr', src: 'https://cdn.example.com/clipped.png' }, { clip: 'rect(0px, 0px, 0px, 0px)' }, body);
+  const hiddenByCollapse = makeEl('img', { class: 'vis', src: 'https://cdn.example.com/collapse.png' }, { visibility: 'collapse' }, body);
+  const hiddenByOpacity = makeEl('img', { class: 'op', src: 'https://cdn.example.com/op0.png' }, { opacity: '0' }, body);
+  const hiddenByOverflow = makeEl('div', { class: 'pre' }, { overflow: 'hidden', maxHeight: '0px' }, body);
+  const hiddenInsideOverflow = makeEl('img', { src: 'https://cdn.example.com/in-overflow.png' }, {}, hiddenByOverflow);
+
+  // Visible broken <img alt=""> simulating WKWebView UA `overflow: clip` + collapsed 0x0 rect & used dims!
+  const visibleBroken = makeEl(
+    'img',
+    { src: 'https://cdn.example.com/broken.png', alt: '', loading: 'lazy' },
+    { overflow: 'clip', overflowX: 'clip', overflowY: 'clip', width: '0px', height: '0px', maxWidth: 'none', maxHeight: 'none' },
+    body
+  );
+  // Visible lazy image with srcset that succeeds via backend
+  const visibleLazy = makeEl(
+    'img',
+    { src: 'https://cdn.example.com/hero.png', srcset: 'https://cdn.example.com/hero@2x.png 2x', loading: 'lazy', alt: 'Hero' },
+    { width: '600px', height: '300px' },
+    body
+  );
+
+  const allImgs = [
+    hiddenByClass, hiddenByAncestor, hiddenByClip, hiddenByCollapse,
+    hiddenByOpacity, hiddenInsideOverflow, visibleBroken, visibleLazy,
+  ];
+  const doc = {
+    body,
+    defaultView: { getComputedStyle: (el) => styles.get(el) || {} },
+    querySelectorAll: (sel) => (sel === 'img' ? allImgs : []),
+  };
+
+  // collectFrameImages must skip all hidden images and keep only visible ones
+  const collected = context.api.collectFrameImages(doc);
+  assert.deepEqual(
+    Array.from(collected, (i) => i.src),
+    ['https://cdn.example.com/broken.png', 'https://cdn.example.com/hero.png'],
+    'collectFrameImages skips hidden/dark-mode/off-screen images'
+  );
+
+  const statuses = [];
+  await context.api.hydrateRemoteImages(doc, 'p1', null, { onStatus: (st) => statuses.push(st) });
+
+  const fetched = calls.filter((c) => c.cmd === 'fetch_mail_image').map((c) => c.input.url);
+  assert.deepEqual(
+    fetched,
+    ['https://cdn.example.com/broken.png', 'https://cdn.example.com/hero.png'],
+    'hidden images are never queued to fetch_mail_image'
+  );
+  assert.equal(hiddenByClass.hasAttribute('loading'), true, 'hidden image left untouched');
+  assert.equal(visibleBroken.hasAttribute('loading'), false, 'loading=lazy removed from visible remote image');
+  assert.equal(visibleLazy.hasAttribute('loading'), false, 'loading=lazy removed from visible remote image');
+  assert.equal(visibleLazy.hasAttribute('srcset'), false, 'fetchViaBackend clears srcset when applying dataUrl');
+  assert.match(visibleLazy.src, /^data:image\/png;base64,/);
+
+  const finalStatus = statuses.at(-1);
+  assert.equal(finalStatus.state, 'error');
+  assert.equal(finalStatus.failed, 1, 'visible broken <img alt=""> MUST still report 1 failed image');
+
+  // Verify hidden image failing alone yields loaded with failed === 0 (zero false banner)
+  calls.length = 0;
+  const hiddenOnlyDoc = {
+    body,
+    defaultView: { getComputedStyle: (el) => styles.get(el) || {} },
+    querySelectorAll: (sel) => (sel === 'img' ? [hiddenByClass, hiddenByAncestor, hiddenByClip] : []),
+  };
+  const hiddenStatuses = [];
+  await context.api.hydrateRemoteImages(hiddenOnlyDoc, 'p1', null, { onStatus: (st) => hiddenStatuses.push(st) });
+  assert.equal(calls.length, 0, 'no backend fetch for hidden-only images');
+  assert.deepEqual({ ...hiddenStatuses.at(-1) }, { state: 'loaded', failed: 0, pending: 0 });
+});
+
+test('hydrateRemoteImages: recordBackendFailure recovers via polling even after early decode() rejection; fallbackToBackend uses bounded 6-way pump; forceRetry skips decoded images', async () => {
+  const source = fs.readFileSync(require.resolve('../ui/app.js'), 'utf8');
+  let active = 0;
+  let maxConcurrent = 0;
+  let failUrl = 'https://cdn.example.com/late-recover.png';
+  const fetchedUrls = [];
+  const context = vm.createContext({
+    window: {
+      MailBeaconSearch: require('../ui/mail-search.js'),
+      MailBeaconSelection: require('../ui/mail-selection.js'),
+      MailBeaconOperations: require('../ui/mail-operations.js'),
+      MailBeaconViews: require('../ui/views.js'),
+      MailBeaconPrefs: require('../ui/prefs.js'),
+      MailBeaconBodyCache: require('../ui/body-cache.js'),
+      MailBeaconRules: require('../ui/rules.js'),
+      MailBeaconThreads: require('../ui/threads.js'),
+      MailBeaconExtras: require('../ui/compose-extras.js'),
+      MailBeaconPlatform: require('../ui/platform.js').forPlatform('macos'),
+      MailPulseQuote: require('../ui/compose-quote.js'),
+      __TAURI__: {
+        core: {
+          invoke: async (cmd, input) => {
+            if (cmd !== 'fetch_mail_image') return;
+            fetchedUrls.push(input.url);
+            active++;
+            maxConcurrent = Math.max(maxConcurrent, active);
+            await new Promise((r) => setTimeout(r, 15));
+            active--;
+            if (input.url === failUrl) throw new Error('HTTP 502');
+            return { dataUrl: 'data:image/png;base64,iVBORw0KGgo=', mime: 'image/png' };
+          },
+        },
+        event: { listen: async () => {} },
+      },
+    },
+    document: { querySelector: () => null, addEventListener() {} },
+    console, setTimeout, clearTimeout, URL,
+  });
+  vm.runInContext(
+    source.slice(0, source.indexOf('(async function boot()'))
+      + '\nglobalThis.api = { S, hydrateRemoteImages };',
+    context
+  );
+  context.api.S.accounts = [
+    { id: 'd1', email: 'direct@test' },
+    { id: 'p1', email: 'proxy@test', proxy: { enabled: true } },
+  ];
+
+  const makeDirectImg = (src, { complete = false, naturalWidth = 0, earlyRejectDecode = false } = {}) => {
+    const listeners = new Map();
+    const attrs = { src };
+    return {
+      tagName: 'IMG',
+      complete,
+      naturalWidth,
+      dataset: {},
+      get src() { return attrs.src || ''; },
+      set src(v) { attrs.src = v; },
+      getAttribute: (k) => (k in attrs ? attrs[k] : null),
+      hasAttribute: (k) => k in attrs,
+      removeAttribute: (k) => { delete attrs[k]; },
+      addEventListener(type, fn) { (listeners.get(type) || listeners.set(type, []).get(type)).push(fn); },
+      removeEventListener(type, fn) {
+        const arr = listeners.get(type);
+        if (arr) listeners.set(type, arr.filter((f) => f !== fn));
+      },
+      emit(type) { for (const fn of [...(listeners.get(type) || [])]) fn({ target: this }); },
+      decode: earlyRejectDecode ? () => Promise.reject(new Error('not ready')) : undefined,
+    };
+  };
+
+  // (1) recordBackendFailure: decode() rejects while complete === false, then silent completion recovers via ensureDirectPoll!
+  {
+    const img = makeDirectImg('https://cdn.example.com/late-recover.png', { complete: false, naturalWidth: 0, earlyRejectDecode: true });
+    const statuses = [];
+    const doc = { querySelectorAll: (sel) => (sel === 'img' ? [img] : []) };
+    // Proxy account so no directChecks existed beforehand — recordBackendFailure MUST start ensureDirectPoll itself!
+    await context.api.hydrateRemoteImages(doc, 'p1', null, { onStatus: (st) => statuses.push(st) });
+    assert.equal(statuses.at(-1).state, 'error');
+    assert.equal(statuses.at(-1).failed, 1);
+
+    // Wait a tick for early decode() rejection to settle (complete is still false!)
+    await new Promise((r) => setTimeout(r, 15));
+    // Now simulate WebKit decoding silently without emitting 'load'
+    img.complete = true;
+    img.naturalWidth = 320;
+    await new Promise((r) => setTimeout(r, 150));
+
+    assert.equal(statuses.at(-1).state, 'loaded', 'ensureDirectPoll recovers late decode even without load event or after early decode() rejection');
+    assert.equal(statuses.at(-1).failed, 0);
+    assert.equal(img.dataset.mpFailed, undefined);
+  }
+
+  // (2) fallbackToBackend: 10 direct HTTPS images fail simultaneously + 1 staggered later -> bounded <= 6 concurrency & clean settlement!
+  {
+    active = 0;
+    maxConcurrent = 0;
+    fetchedUrls.length = 0;
+    const directImgs = Array.from({ length: 11 }, (_, i) => makeDirectImg(`https://cdn.example.com/fb-${i}.png`));
+    const statuses = [];
+    const doc = { querySelectorAll: (sel) => (sel === 'img' ? directImgs : []) };
+    // Initial call has empty fetchQueue (all 11 are direct HTTPS), returns immediately while waiting on direct events
+    await context.api.hydrateRemoteImages(doc, 'd1', null, { onStatus: (st) => statuses.push(st) });
+    assert.equal(statuses.at(-1).state, 'loading');
+    assert.equal(statuses.at(-1).pending, 11);
+
+    // Fire 10 simultaneous direct errors -> must be capped at 6 concurrent backend fetches!
+    for (let i = 0; i < 10; i++) directImgs[i].emit('error');
+    await new Promise((r) => setTimeout(r, 90));
+    assert.ok(maxConcurrent <= 6 && maxConcurrent >= 2, `fallbackToBackend concurrency must be capped at 6 (saw ${maxConcurrent})`);
+    assert.equal(statuses.at(-1).state, 'loading', '11th direct image is still pending');
+    assert.equal(statuses.at(-1).pending, 1);
+
+    // Now workers have exited (activeWorkers === 0); 11th direct image fails later -> fresh worker MUST pump it and settle!
+    directImgs[10].emit('error');
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(fetchedUrls.length, 11, 'all 11 fallback images including staggered late one were pumped');
+    assert.deepEqual({ ...statuses.at(-1) }, { state: 'loaded', failed: 0, pending: 0 });
+  }
+
+  // (3) forceRetry: skips already-decoded images unless mpFailed === "1", clearing mpFailed AFTER checking
+  {
+    fetchedUrls.length = 0;
+    failUrl = '';
+    const decodedOk = makeDirectImg('https://cdn.example.com/already-ok.png', { complete: true, naturalWidth: 400 });
+    const failedMarked = makeDirectImg('https://cdn.example.com/was-failed.png', { complete: true, naturalWidth: 10 });
+    failedMarked.dataset.mpFailed = '1';
+    const brokenImg = makeDirectImg('https://cdn.example.com/still-broken.png', { complete: true, naturalWidth: 0 });
+    brokenImg.dataset.mpFailed = '1';
+    const doc = { querySelectorAll: (sel) => (sel === 'img' ? [decodedOk, failedMarked, brokenImg] : []) };
+    const statuses = [];
+    await context.api.hydrateRemoteImages(doc, 'd1', null, { forceRetry: true, onStatus: (st) => statuses.push(st) });
+
+    assert.deepEqual(
+      fetchedUrls,
+      ['https://cdn.example.com/was-failed.png', 'https://cdn.example.com/still-broken.png'],
+      'forceRetry skips already-decoded images without mpFailed, and retries mpFailed images'
+    );
+    assert.equal(failedMarked.dataset.mpFailed, undefined);
+    assert.equal(brokenImg.dataset.mpFailed, undefined);
+    assert.deepEqual({ ...statuses.at(-1) }, { state: 'loaded', failed: 0, pending: 0 });
+  }
+});
+
+test('hydrateRemoteImages: synchronous worker skip never hits TDZ or hangs; visible overflow:hidden card containers with collapsed 0px used height are NOT treated as hidden', async () => {
+  const source = fs.readFileSync(require.resolve('../ui/app.js'), 'utf8');
+  const fetchedUrls = [];
+  const context = vm.createContext({
+    window: {
+      MailBeaconSearch: require('../ui/mail-search.js'),
+      MailBeaconSelection: require('../ui/mail-selection.js'),
+      MailBeaconOperations: require('../ui/mail-operations.js'),
+      MailBeaconViews: require('../ui/views.js'),
+      MailBeaconPrefs: require('../ui/prefs.js'),
+      MailBeaconBodyCache: require('../ui/body-cache.js'),
+      MailBeaconRules: require('../ui/rules.js'),
+      MailBeaconThreads: require('../ui/threads.js'),
+      MailBeaconExtras: require('../ui/compose-extras.js'),
+      MailBeaconPlatform: require('../ui/platform.js').forPlatform('macos'),
+      MailPulseQuote: require('../ui/compose-quote.js'),
+      __TAURI__: {
+        core: {
+          invoke: async (cmd, input) => {
+            if (cmd !== 'fetch_mail_image') return;
+            fetchedUrls.push(input.url);
+            throw new Error('HTTP 404');
+          },
+        },
+        event: { listen: async () => {} },
+      },
+    },
+    document: { querySelector: () => null, addEventListener() {} },
+    console, setTimeout, clearTimeout, URL,
+  });
+  vm.runInContext(
+    source.slice(0, source.indexOf('(async function boot()'))
+      + '\nglobalThis.api = { S, hydrateRemoteImages, isHiddenInLayout };',
+    context
+  );
+  context.api.S.accounts = [{ id: 'p1', email: 'proxy@test', proxy: { enabled: true } }];
+
+  // (1) Synchronous worker skip: image is visible during collection, then becomes hidden before worker pops it.
+  // Must resolve cleanly with zero ReferenceError (TDZ) and zero workerPromises hang!
+  {
+    let csCalls = 0;
+    const flipImg = {
+      tagName: 'IMG',
+      localName: 'img',
+      complete: true,
+      naturalWidth: 0,
+      dataset: {},
+      src: 'https://cdn.example.com/flips-hidden.png',
+      getAttribute: (k) => (k === 'src' ? 'https://cdn.example.com/flips-hidden.png' : null),
+      hasAttribute: () => false,
+    };
+    const doc = {
+      body: { tagName: 'BODY', localName: 'body' },
+      defaultView: {
+        getComputedStyle: () => {
+          csCalls++;
+          // First call (during collection): visible; second call (inside pumpFetchQueue worker): display:none
+          return csCalls === 1 ? { display: 'inline' } : { display: 'none' };
+        },
+      },
+      querySelectorAll: (sel) => (sel === 'img' ? [flipImg] : []),
+    };
+    const statuses = [];
+    await context.api.hydrateRemoteImages(doc, 'p1', null, { onStatus: (st) => statuses.push(st) });
+    assert.equal(fetchedUrls.length, 0, 'synchronously skipped worker must not call fetch_mail_image');
+    assert.deepEqual({ ...statuses.at(-1) }, { state: 'loaded', failed: 0, pending: 0 });
+  }
+
+  // (2) Visible overflow:hidden card container & rounded <img> with collapsed 0px used height MUST NOT be hidden,
+  // while maxHeight: 0px and explicit inline overflow:hidden;height:0 MUST remain hidden.
+  {
+    fetchedUrls.length = 0;
+    const styles = new WeakMap();
+    const makeEl = (tag, attrs = {}, computed = {}, parent = null) => {
+      const map = { ...attrs };
+      const el = {
+        tagName: tag.toUpperCase(),
+        localName: tag.toLowerCase(),
+        parentElement: parent,
+        dataset: {},
+        complete: true,
+        naturalWidth: 0,
+        get src() { return map.src || ''; },
+        set src(v) { map.src = v; },
+        getAttribute: (k) => (k in map ? map[k] : null),
+        hasAttribute: (k) => k in map,
+        removeAttribute: (k) => { delete map[k]; },
+      };
+      styles.set(el, {
+        display: 'block',
+        visibility: 'visible',
+        opacity: '1',
+        overflow: 'visible',
+        width: '600px',
+        height: 'auto',
+        maxWidth: 'none',
+        maxHeight: 'none',
+        position: 'static',
+        ...computed,
+      });
+      return el;
+    };
+
+    const body = makeEl('body', {}, { display: 'block' });
+    // Visible card wrapper whose used height collapsed to 0px while child <img alt=""> is broken/pending
+    const cardDiv = makeEl(
+      'div',
+      { style: 'overflow:hidden; border-radius:8px; line-height:0; font-size:0;' },
+      { overflow: 'hidden', height: '0px', maxHeight: 'none' },
+      body
+    );
+    const cardBrokenImg = makeEl(
+      'img',
+      { src: 'https://cdn.example.com/card-broken.png', alt: '' },
+      { display: 'inline', overflow: 'clip', width: '0px', height: '0px', maxHeight: 'none', maxWidth: 'none' },
+      cardDiv
+    );
+    // Visible rounded <img> with inline overflow:hidden (no authored height:0) whose used height collapsed to 0px
+    const roundedBrokenImg = makeEl(
+      'img',
+      { style: 'overflow:hidden; border-radius:8px;', src: 'https://cdn.example.com/rounded-broken.png', alt: '' },
+      { display: 'inline', overflow: 'hidden', width: '0px', height: '0px', maxHeight: 'none', maxWidth: 'none' },
+      body
+    );
+    // Explicitly hidden via CSS max-height: 0px + overflow: hidden
+    const maxZeroDiv = makeEl('div', { class: 'pre' }, { overflow: 'hidden', maxHeight: '0px', height: '0px' }, body);
+    const hiddenByMaxH = makeEl('img', { src: 'https://cdn.example.com/hidden-maxh.png' }, { display: 'inline' }, maxZeroDiv);
+    // Explicitly hidden via inline overflow: hidden; height: 0
+    const inlineZeroDiv = makeEl(
+      'div',
+      { class: 'wrap', style: 'overflow:hidden; height:0;' },
+      { overflow: 'hidden', height: '0px', maxHeight: 'none' },
+      body
+    );
+    const hiddenByInlineH = makeEl('img', { src: 'https://cdn.example.com/hidden-inlineh.png' }, { display: 'inline' }, inlineZeroDiv);
+
+    const doc = {
+      body,
+      defaultView: { getComputedStyle: (el) => styles.get(el) || {} },
+      querySelectorAll: (sel) => (sel === 'img' ? [cardBrokenImg, roundedBrokenImg, hiddenByMaxH, hiddenByInlineH] : []),
+    };
+
+    assert.equal(context.api.isHiddenInLayout(cardBrokenImg, doc), false, 'visible overflow:hidden card container with collapsed used 0px height must NOT be hidden');
+    assert.equal(context.api.isHiddenInLayout(roundedBrokenImg, doc), false, 'visible overflow:hidden rounded img with collapsed used 0px height must NOT be hidden');
+    assert.equal(context.api.isHiddenInLayout(hiddenByMaxH, doc), true, 'max-height:0px + overflow:hidden must remain hidden');
+    assert.equal(context.api.isHiddenInLayout(hiddenByInlineH, doc), true, 'explicit inline height:0 + overflow:hidden must remain hidden');
+
+    const statuses = [];
+    await context.api.hydrateRemoteImages(doc, 'p1', null, { onStatus: (st) => statuses.push(st) });
+    assert.deepEqual(
+      fetchedUrls,
+      ['https://cdn.example.com/card-broken.png', 'https://cdn.example.com/rounded-broken.png'],
+      'visible card and rounded images are hydrated while genuinely hidden ones are skipped'
+    );
+    assert.deepEqual({ ...statuses.at(-1) }, { state: 'error', failed: 2, pending: 0 });
+  }
+});

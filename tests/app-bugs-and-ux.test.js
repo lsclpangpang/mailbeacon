@@ -242,6 +242,12 @@ function createHarness(customInvoke = null, extraWindow = {}) {
       }
     }
     hasAttribute(name) { return name in this.attributes; }
+    toggleAttribute(name, force) {
+      const on = force ?? !this.hasAttribute(name);
+      if (on) this.setAttribute(name, '');
+      else this.removeAttribute(name);
+      return on;
+    }
     removeAttribute(name) {
       delete this.attributes[name];
       if (name.startsWith('data-')) {
@@ -423,6 +429,8 @@ function createHarness(customInvoke = null, extraWindow = {}) {
     console,
     URL,
     AbortController,
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
     CSS: { escape: (s) => String(s) },
     navigator: { clipboard: { writeText: async (text) => { calls.push({ cmd: 'clipboard', text }); } } },
     localStorage: {
@@ -1031,4 +1039,125 @@ test('UX-11 & UX-12: smart recipient paste & invalid chip warning, attachment de
 
   await h.$('[data-action="settings-discard-close"]', h.overlay).click();
   assert.equal(h.overlay.innerHTML, '', 'confirming discard closes settings');
+});
+
+test('IMG-TRACKER & VISIBILITY: QQ countKv stripped in srcdoc, hidden bottomErweima skipped by hydration/lightbox, and retry-images skips already-decoded visible images', async () => {
+  const lightboxCalls = [];
+  let brokenShouldFail = true;
+  const h = createHarness(
+    async (cmd, args) => {
+      if (cmd === 'fetch_mail_image') {
+        if (args.url.includes('broken-visible.png') && brokenShouldFail) {
+          throw new Error('HTTP 500');
+        }
+        return { dataUrl: 'data:image/png;base64,iVBORw0KGgo=', mime: 'image/png' };
+      }
+      return undefined;
+    },
+    {
+      MailImageLightbox: {
+        open: (opts) => lightboxCalls.push(opts),
+        close: () => {},
+        isOpen: () => false,
+      },
+    }
+  );
+
+  const m = { accountId: 'a2', receiveEpoch: 1, folder: 'INBOX', uid: 77, uidValidity: 1, subject: 'QQ 通知', fromName: 'QQ', fromAddr: 'notify@qq.com', date: 3000, seen: true };
+  h.S.acct = 'a2';
+  h.S.lists.set('a2|INBOX', [m]);
+  h.S.sel = { accountId: 'a2', folder: 'INBOX', uid: 77 };
+  h.S.showImages.add('a2|INBOX|77');
+  h.S.msg = {
+    subject: 'QQ 通知',
+    uidValidity: 1,
+    from: { name: 'QQ', addr: 'notify@qq.com' },
+    to: [],
+    cc: [],
+    date: 3000,
+    hasRemote: true,
+    html: [
+      '<img class="countKv" style="position:absolute; left:-10000px; top:-10000px;" src="https://wx.mail.qq.com/info/report?func=1&amp;items={{xmuin}}">',
+      '<img class="bottomErweima" style="width:100%; display:none;" src="https://rescdn.qqmail.com/qqmail/images/emailDownloadErweima.png" alt="">',
+      '<img src="https://rescdn.qqmail.com/qqmail/images/header.png" alt="Header">',
+      '<img src="https://rescdn.qqmail.com/qqmail/images/broken-visible.png" alt="">',
+    ].join(''),
+  };
+  h.renderReader();
+
+  const frame = h.$('#mail-frame', h.reader);
+  assert.doesNotMatch(frame.srcdoc, /wx\.mail\.qq\.com\/info\/report/, 'QQ countKv stripped before srcdoc');
+  assert.match(frame.srcdoc, /emailDownloadErweima\.png/, 'bottomErweima preserved in HTML');
+
+  // Build iframe DOM with visible + hidden images and trigger frame.onload
+  const body = new h.Element('body', {});
+  const hiddenErweima = new h.Element('img', {
+    class: 'bottomErweima',
+    style: 'width:100%; display:none;',
+    src: 'https://rescdn.qqmail.com/qqmail/images/emailDownloadErweima.png',
+    alt: '',
+  });
+  hiddenErweima.complete = true;
+  hiddenErweima.naturalWidth = 0;
+
+  const decodedHeader = new h.Element('img', {
+    src: 'https://rescdn.qqmail.com/qqmail/images/header.png',
+    alt: 'Header',
+  });
+  decodedHeader.complete = true;
+  decodedHeader.naturalWidth = 400;
+
+  const brokenVisible = new h.Element('img', {
+    src: 'https://rescdn.qqmail.com/qqmail/images/broken-visible.png',
+    alt: '',
+  });
+  brokenVisible.complete = true;
+  brokenVisible.naturalWidth = 0;
+
+  body.append(hiddenErweima, decodedHeader, brokenVisible);
+  const frameDoc = {
+    body,
+    documentElement: { scrollHeight: 400, style: {} },
+    querySelectorAll: (sel) => body.querySelectorAll(sel),
+    addEventListener: (name, fn) => body.addEventListener(name, fn),
+  };
+  frame.contentDocument = frameDoc;
+  frame.onload();
+  await new Promise((r) => trackedSetTimeout(r, 30));
+
+  const firstFetches = h.calls.filter((c) => c.cmd === 'fetch_mail_image').map((c) => c.args.url);
+  assert.deepEqual(
+    firstFetches,
+    [
+      'https://rescdn.qqmail.com/qqmail/images/header.png',
+      'https://rescdn.qqmail.com/qqmail/images/broken-visible.png',
+    ],
+    'hidden bottomErweima is skipped by hydration'
+  );
+  const imgBar = h.$('[data-remote-img-bar]', h.reader);
+  assert.ok(imgBar, 'error image bar inserted into reader');
+  assert.match(imgBar.textContent, /1 张图片加载失败/, 'only the visible broken image triggers failure banner');
+
+  // Clicking visible image opens lightbox without including hidden bottomErweima
+  body.dispatch('click', { target: decodedHeader, detail: 1 });
+  assert.equal(lightboxCalls.length, 1);
+  assert.equal(
+    lightboxCalls[0].images.some((item) => item.src.includes('emailDownloadErweima.png')),
+    false,
+    'lightbox gallery excludes hidden bottomErweima'
+  );
+
+  // Clicking retry-images skips already-decoded header.png and only retries broken-visible.png
+  const beforeRetryCount = h.calls.filter((c) => c.cmd === 'fetch_mail_image').length;
+  brokenShouldFail = false;
+  await h.$('[data-action="retry-images"]', h.reader).click();
+  await new Promise((r) => trackedSetTimeout(r, 30));
+
+  const retryFetches = h.calls.filter((c) => c.cmd === 'fetch_mail_image').slice(beforeRetryCount).map((c) => c.args.url);
+  assert.deepEqual(
+    retryFetches,
+    ['https://rescdn.qqmail.com/qqmail/images/broken-visible.png'],
+    'retry-images skips already-decoded header.png and retries only the failed visible image'
+  );
+  assert.equal(h.S.remoteImageStates.get('a2|INBOX|77')?.failed, 0);
 });
