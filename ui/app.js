@@ -3415,6 +3415,7 @@ function collectFrameImages(doc) {
   const out = [];
   for (const img of doc?.querySelectorAll?.("img") || []) {
     if (isRemoteTrackingPixelImg(img)) continue;
+    if (isHiddenInLayout(img, doc)) continue;
     const src = String(img.currentSrc || img.src || "").trim();
     if (!src || /^cid:/i.test(src)) continue;
     out.push({ el: img, src, alt: img.alt || "", name: img.alt || suggestedImageName(src) });
@@ -3452,105 +3453,408 @@ function openMailImage(e, doc = null, accountId = null, returnFocusEl = null) {
   openImageViewer(img, doc || img.ownerDocument, accountId, returnFocusEl);
 }
 
-function normalizeRemoteImageUrl(raw) {
+const Q = () => window.MailBeaconQuote || window.MailPulseQuote;
+
+function parseRemoteHttpUrlFallback(raw) {
   const s = String(raw || "").trim();
-  if (!s) return "";
-  if (s.startsWith("//") && s.length > 4) return `https:${s}`;
-  if (/^https?:\/\//i.test(s)) return s;
-  return "";
+  if (!s) return null;
+  let candidate = "";
+  if (s.startsWith("//")) {
+    if (s.startsWith("///") || s.length <= 2) return null;
+    candidate = `https:${s}`;
+  } else if (/^https?:\/\//i.test(s)) {
+    candidate = s;
+  } else {
+    return null;
+  }
+  if (/[\u0000-\u001f\u007f]/.test(candidate)) return null;
+  const authMatch = /^https?:\/\/([^/?#\\]*)/i.exec(candidate);
+  const authority = authMatch ? authMatch[1] : "";
+  if (!authority) return null;
+  const atIdx = authority.lastIndexOf("@");
+  const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+  if (!hostPort || /[{}<>\\"\s]|%7[bd]/i.test(hostPort)) return null;
+  const rawHost = hostPort.startsWith("[")
+    ? (hostPort.indexOf("]") > 1 ? hostPort.slice(0, hostPort.indexOf("]") + 1) : "")
+    : hostPort.split(":")[0];
+  if (!rawHost) return null;
+
+  const encoded = candidate.replace(/ /g, "%20");
+  if (typeof URL === "function") {
+    try {
+      const parsed = new URL(encoded);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+      const host = String(parsed.hostname || "").toLowerCase();
+      if (!host || /[{}]|%7[bd]/i.test(host)) return null;
+      return {
+        url: candidate,
+        host,
+        path: String(parsed.pathname || "/").toLowerCase(),
+        query: String(parsed.search || "").replace(/^\?/, "").toLowerCase(),
+      };
+    } catch {
+      return null;
+    }
+  }
+  const m = /^https?:\/\/(?:[^/?#@\\]*@)?(\[[^\]]+\]|[^/?#:[\]{}\s\\]+)(?::\d+)?(?=[/?#]|$)(\/[^?#]*)?(?:\?([^#]*))?/i.exec(encoded);
+  if (!m) return null;
+  const host = m[1].toLowerCase();
+  if (!host || /[{}]|%7[bd]/i.test(host)) return null;
+  return {
+    url: candidate,
+    host,
+    path: (m[2] || "/").toLowerCase(),
+    query: (m[3] || "").toLowerCase(),
+  };
 }
 
-function parseHtmlPixelBound(raw) {
+function hostMatchesFallback(host, domain) {
+  return host === domain || host.endsWith("." + domain);
+}
+
+function stripCssImportantLocal(raw) {
+  return String(raw ?? "").trim().toLowerCase().replace(/!\s*important\s*$/i, "").trim();
+}
+
+function parseHtmlDimLocal(raw) {
   const s = String(raw ?? "").trim().toLowerCase();
   if (!s || s === "auto") return null;
   if (s.endsWith("%")) {
     const n = Number(s.slice(0, -1).trim());
-    return Number.isFinite(n) ? (n <= 0 ? 0 : 2) : null;
+    if (!Number.isFinite(n)) return null;
+    return n <= 0 ? { bound: 0, px: 0 } : { bound: 2, px: null };
   }
   const n = Number(s.endsWith("px") ? s.slice(0, -2).trim() : s);
   if (!Number.isFinite(n)) return null;
-  return n <= 0 ? 0 : n <= 1 ? 1 : 2;
+  if (n <= 0) return { bound: 0, px: 0 };
+  return n <= 1 ? { bound: 1, px: n } : { bound: 2, px: n };
 }
 
-function parseCssPixelBound(raw) {
-  const s = String(raw ?? "").trim().toLowerCase().replace(/!important\s*$/, "").trim();
+function parseCssDimLocal(raw) {
+  const s = stripCssImportantLocal(raw);
   if (!s || /^(?:auto|none|initial|inherit|unset)$/.test(s)) return null;
-  const m = /^([+-]?(?:\d+\.?\d*|\.\d+))\s*(px|pt|pc|cm|mm|in|em|rem|vw|vh|%)?$/.exec(s);
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+))\s*(px|pt|pc|cm|mm|in|rem|em|vw|vh|%)?$/.exec(s);
+  if (!m) return null;
+  const val = Number(m[1]), unit = m[2] || "";
+  if (!Number.isFinite(val)) return null;
+  if (val <= 0) return { bound: 0, px: 0 };
+  if (!unit || unit === "px") return val <= 1 ? { bound: 1, px: val } : { bound: 2, px: val };
+  return { bound: 2, px: null };
+}
+
+function parseCssOffsetPxLocal(raw) {
+  const s = stripCssImportantLocal(raw);
+  if (!s) return null;
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+))\s*(px)?$/.exec(s);
   if (!m) return null;
   const val = Number(m[1]);
-  const unit = m[2] || "";
-  if (!Number.isFinite(val)) return null;
-  if (val <= 0) return 0;
-  return (!unit || unit === "px") && val <= 1 ? 1 : 2;
+  return Number.isFinite(val) ? val : null;
 }
 
-function isKnownOpenTrackerUrl(raw) {
-  const url = normalizeRemoteImageUrl(raw);
-  if (!url) return false;
-  const m = /^https?:\/\/([^/?#:]+)(?::\d+)?(\/[^?#]*)?/i.exec(url);
+function isClipRectZeroLocal(val) {
+  const m = /^rect\(([^)]*)\)$/i.exec(val);
   if (!m) return false;
-  const host = m[1].toLowerCase();
-  const path = (m[2] || "/").toLowerCase();
-  if (host.endsWith(".emltrk.com") || host.endsWith(".eoapxl.com") || host.endsWith(".awstrack.me")
-    || host === "ac.mmstat.com" || host.endsWith(".mmstat.com") || host.includes(".open.kit-mail")) {
-    return true;
-  }
-  if ((host.endsWith(".suredeliverses.com") || host.endsWith(".qcloudmail.com")) && path.includes("/api/webhook")) {
-    return true;
-  }
-  return path.includes("/wf/open") || path.includes("/track/open")
-    || path.includes("/notifications/beacon/") || path.includes("/email_open_log_pic")
-    || path.includes("/registeremailopened") || path.includes("/trace/v1/report");
+  const parts = m[1].split(/[\s,]+/).filter(Boolean);
+  if (parts.length !== 4) return false;
+  return parts.every((part) => {
+    const num = part.endsWith("px") ? part.slice(0, -2) : part;
+    const n = Number(num);
+    return num !== "" && Number.isFinite(n) && n === 0;
+  });
 }
 
-function isRemoteTrackingPixelByAttrs(getAttr, hasAttr) {
-  let primaryUrl = "";
-  for (const name of ["src", "data-mp-remote-src", "data-src", "data-original"]) {
-    const u = normalizeRemoteImageUrl(getAttr(name));
-    if (u) { primaryUrl = u; break; }
+function isClipPathHiddenLocal(val) {
+  const m = /^inset\(([^)]*)\)$/i.exec(val);
+  if (!m) return false;
+  const insetPart = m[1].split(/\bround\b/i)[0].trim();
+  const tokens = insetPart.split(/\s+/).filter(Boolean);
+  if (!tokens.length || tokens.length > 4) return false;
+  const pct = (tok) => {
+    if (!tok.endsWith("%")) return null;
+    const n = Number(tok.slice(0, -1).trim());
+    return Number.isFinite(n) ? n : null;
+  };
+  const pairHidden = (a, b) => {
+    const pa = pct(a), pb = pct(b);
+    if (pa != null && pb != null) return pa + pb >= 100;
+    if (pa != null) return pa >= 100;
+    if (pb != null) return pb >= 100;
+    return false;
+  };
+  if (tokens.length === 1) { const a = pct(tokens[0]); return a != null && a >= 50; }
+  if (tokens.length === 2) {
+    const tb = pct(tokens[0]), lr = pct(tokens[1]);
+    return (tb != null && tb >= 50) || (lr != null && lr >= 50);
   }
-  if (!primaryUrl) {
-    const srcset = String(getAttr("srcset") || "");
-    for (const part of srcset.split(",")) {
-      const u = normalizeRemoteImageUrl(part.trim().split(/\s+/)[0] || "");
-      if (u) { primaryUrl = u; break; }
+  if (tokens.length === 3) {
+    const lr = pct(tokens[1]);
+    return pairHidden(tokens[0], tokens[2]) || (lr != null && lr >= 50);
+  }
+  return pairHidden(tokens[0], tokens[2]) || pairHidden(tokens[1], tokens[3]);
+}
+
+function resolveAxisDimLocal(raw, min, max) {
+  let eff = raw || null;
+  if (max) {
+    if (max.bound === 0) eff = max;
+    else if (max.bound === 1) {
+      if (eff?.bound !== 0) eff = max;
+    } else if (eff && max.px != null && eff.px != null && max.px < eff.px) {
+      eff = { bound: eff.bound, px: max.px };
     }
   }
-  if (!primaryUrl) return false;
-  if (hasAttr("data-tracking") || isKnownOpenTrackerUrl(primaryUrl)) return true;
+  if (min && min.bound === 2) {
+    if (eff && min.px != null && eff.px != null && eff.px >= min.px) {
+      eff = { bound: 2, px: eff.px };
+    } else {
+      eff = min;
+    }
+  }
+  return eff;
+}
 
-  let effW = parseHtmlPixelBound(getAttr("width"));
-  let effH = parseHtmlPixelBound(getAttr("height"));
-  let cssHidden = false;
-  const style = String(getAttr("style") || "").replace(/\/\*[\s\S]*?\*\//g, "");
-  for (const decl of style.split(";")) {
+function splitCssDeclsLocal(source) {
+  const parts = [];
+  let start = 0, quote = "", round = 0;
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i];
+    if (c === "\\") { i++; continue; }
+    if (quote) { if (c === quote) quote = ""; continue; }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === "(") round++;
+    else if (c === ")" && round > 0) round--;
+    else if (c === ";" && !round) { parts.push(source.slice(start, i)); start = i + 1; }
+  }
+  parts.push(source.slice(start));
+  return parts;
+}
+
+function inspectInlineStyleLocal(styleStr) {
+  const stripped = String(styleStr || "").replace(/\/\*[\s\S]*?\*\//g, "");
+  let rawW = null, maxW = null, minW = null;
+  let rawH = null, maxH = null, minH = null;
+  let display = "", visibility = "", opacity = null;
+  let position = "";
+  const offsets = { left: null, top: null, right: null, bottom: null };
+  let marginLeft = null, marginTop = null, textIndent = null;
+  let clipHidden = false, clipPathHidden = false;
+  let overflowX = "", overflowY = "";
+
+  for (const decl of splitCssDeclsLocal(stripped)) {
     const idx = decl.indexOf(":");
     if (idx < 1) continue;
     const prop = decl.slice(0, idx).trim().toLowerCase();
     const rawVal = decl.slice(idx + 1);
-    const val = rawVal.trim().toLowerCase().replace(/!important\s*$/, "").trim();
-    if (prop === "width") { const d = parseCssPixelBound(rawVal); if (d != null) effW = d; }
-    else if (prop === "height") { const d = parseCssPixelBound(rawVal); if (d != null) effH = d; }
-    else if (prop === "max-width") { const d = parseCssPixelBound(rawVal); if ((d === 0 || d === 1) && effW !== 0) effW = d; }
-    else if (prop === "max-height") { const d = parseCssPixelBound(rawVal); if ((d === 0 || d === 1) && effH !== 0) effH = d; }
-    else if (prop === "min-width") { if (parseCssPixelBound(rawVal) === 2) effW = 2; }
-    else if (prop === "min-height") { if (parseCssPixelBound(rawVal) === 2) effH = 2; }
-    else if (prop === "display" && val === "none") cssHidden = true;
-    else if (prop === "visibility" && val === "hidden") cssHidden = true;
-    else if (prop === "opacity" && val !== "" && Number(val) <= 0) cssHidden = true;
+    const val = stripCssImportantLocal(rawVal);
+    if (prop === "width") { const d = parseCssDimLocal(rawVal); if (d) rawW = d; }
+    else if (prop === "height") { const d = parseCssDimLocal(rawVal); if (d) rawH = d; }
+    else if (prop === "max-width") { const d = parseCssDimLocal(rawVal); if (d) maxW = d; }
+    else if (prop === "max-height") { const d = parseCssDimLocal(rawVal); if (d) maxH = d; }
+    else if (prop === "min-width") { const d = parseCssDimLocal(rawVal); if (d) minW = d; }
+    else if (prop === "min-height") { const d = parseCssDimLocal(rawVal); if (d) minH = d; }
+    else if (prop === "display") display = val;
+    else if (prop === "visibility") visibility = val;
+    else if (prop === "opacity" && val !== "") {
+      const op = val.endsWith("%") ? Number(val.slice(0, -1).trim()) : Number(val);
+      if (Number.isFinite(op)) opacity = op;
+    } else if (prop === "position") position = val;
+    else if (prop === "left" || prop === "top" || prop === "right" || prop === "bottom") {
+      offsets[prop] = parseCssOffsetPxLocal(rawVal);
+    } else if (prop === "margin-left") marginLeft = parseCssOffsetPxLocal(rawVal);
+    else if (prop === "margin-top") marginTop = parseCssOffsetPxLocal(rawVal);
+    else if (prop === "text-indent") textIndent = parseCssOffsetPxLocal(rawVal);
+    else if (prop === "clip") clipHidden = isClipRectZeroLocal(val);
+    else if (prop === "clip-path") clipPathHidden = isClipPathHiddenLocal(val);
+    else if (prop === "overflow") {
+      const parts = val.split(/\s+/).filter(Boolean);
+      if (parts.length) { overflowX = parts[0]; overflowY = parts[1] || parts[0]; }
+    } else if (prop === "overflow-x") overflowX = val;
+    else if (prop === "overflow-y") overflowY = val;
   }
 
+  const hidden = display === "none"
+    || visibility === "hidden"
+    || visibility === "collapse"
+    || (opacity != null && opacity <= 0);
+  const posOffscreen = (position === "absolute" || position === "fixed")
+    && Object.values(offsets).some((n) => n != null && (n <= -500 || n >= 5000));
+  const negFlowOffscreen = (marginLeft != null && marginLeft <= -500)
+    || (marginTop != null && marginTop <= -500)
+    || (textIndent != null && textIndent <= -500);
+  const hasClipOverflow = overflowX === "hidden" || overflowX === "clip" || overflowY === "hidden" || overflowY === "clip";
+
+  return {
+    rawW, maxW, minW, rawH, maxH, minH,
+    hidden,
+    offscreen: posOffscreen || negFlowOffscreen || clipHidden || clipPathHidden,
+    hasClipOverflow,
+  };
+}
+
+function normalizeRemoteImageUrl(raw) {
+  const q = Q();
+  if (q?.normalizeRemoteImageUrl) return q.normalizeRemoteImageUrl(raw);
+  const parsed = parseRemoteHttpUrlFallback(raw);
+  return parsed ? parsed.url : "";
+}
+
+function isKnownOpenTrackerUrl(raw) {
+  const q = Q();
+  if (q?.isKnownOpenTrackerUrl) return q.isKnownOpenTrackerUrl(raw);
+  const parsed = parseRemoteHttpUrlFallback(raw);
+  if (!parsed) return false;
+  const { host, path, query } = parsed;
+  if (
+    hostMatchesFallback(host, "emltrk.com")
+    || hostMatchesFallback(host, "eoapxl.com")
+    || hostMatchesFallback(host, "awstrack.me")
+    || hostMatchesFallback(host, "mmstat.com")
+    || host.includes(".open.kit-mail")
+  ) {
+    return true;
+  }
+  if ((hostMatchesFallback(host, "suredeliverses.com") || hostMatchesFallback(host, "qcloudmail.com")) && path.includes("/api/webhook")) {
+    return true;
+  }
+  if (
+    path.includes("/wf/open")
+    || path.includes("/track/open")
+    || path.includes("/notifications/beacon/")
+    || path.includes("/email_open_log_pic")
+    || path.includes("/registeremailopened")
+    || path.includes("/trace/v1/report")
+  ) {
+    return true;
+  }
+  if (hostMatchesFallback(host, "mail.qq.com") && path === "/info/report") return true;
+  if (hostMatchesFallback(host, "mail.qq.com") && path === "/cgi-bin/do" && (query.includes("kv=") || query.includes("action="))) return true;
+  if (hostMatchesFallback(host, "mail.qq.com") && path === "/cgi-bin/get_buss_card" && query.includes("kvstring=")) return true;
+  if (hostMatchesFallback(host, "rl.mail.qq.com") && path === "/cgi-bin/getinvestigate") return true;
+  if (host === "work.weixin.qq.com" && path === "/wework_admin/report") return true;
+  if ((host === "outsideapple.apple.com" || host === "c.apple.com") && path.startsWith("/img/apple_email_link/spacer")) return true;
+  if (host === "xp.apple.com" && path.startsWith("/report/")) return true;
+  if (host === "notifications.google.com" && (path.startsWith("/g/img/") || path.startsWith("/g/proof/img/"))) return true;
+  if (host === "notifications.googleapis.com" && path.startsWith("/email/t/")) return true;
+  if (host === "rover.ebay.com" && path.startsWith("/roveropen/")) return true;
+  if (hostMatchesFallback(host, "emarsys.net") && path.startsWith("/img/") && path.endsWith(".gif")) return true;
+  if (host === "track.smtp2go.net" && path.startsWith("/open/")) return true;
+  if (path === "/pub/as" && query.includes("_ei_=") && query.includes("_ri_=")) return true;
+  if (hostMatchesFallback(host, "cgbchina.com.cn") && path === "/s.html") return true;
+  if (host === "kcart.alipay.com" && path === "/web/bi.do") return true;
+  if (host === "t.myvisualiq.net" && path.startsWith("/impression_pixel")) return true;
+  if (host === "tapestry.tapad.com" && path.startsWith("/tapestry/")) return true;
+  if (host === "ping.mm.taou.com" && path.startsWith("/maimai/recall/")) return true;
+  return false;
+}
+
+function collectRemoteCandidatesFallback(getAttr) {
+  const candidates = [];
+  for (const name of ["src", "data-mp-remote-src", "data-src", "data-original"]) {
+    const parsed = parseRemoteHttpUrlFallback(getAttr(name));
+    if (parsed) candidates.push(parsed);
+  }
+  const srcset = String(getAttr("srcset") || "");
+  if (srcset) {
+    for (const part of srcset.split(",")) {
+      const token = part.trim().split(/\s+/)[0] || "";
+      const parsed = parseRemoteHttpUrlFallback(token);
+      if (parsed) candidates.push(parsed);
+    }
+  }
+  return candidates;
+}
+
+function countDescendantImgsLocal(el) {
+  if (!el) return 0;
+  if (typeof el.querySelectorAll === "function") return el.querySelectorAll("img").length;
+  if (!Array.isArray(el.children)) return 2;
+  let count = 0;
+  const stack = [...el.children];
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node) continue;
+    if (String(node.localName || node.tagName || "").toLowerCase() === "img") count++;
+    if (Array.isArray(node.children)) for (const c of node.children) stack.push(c);
+  }
+  return count;
+}
+
+function inspectElementAncestorsLocal(img) {
+  let insideLink = false;
+  let offscreenAncestor = false;
+  let unhookedHiddenSingleImgAncestor = false;
+  let cur = img?.parentElement || img?.parentNode || null;
+  let depth = 0;
+  while (cur && depth < 64) {
+    depth++;
+    const tag = String(cur.localName || cur.tagName || "").toLowerCase();
+    if (!tag || tag === "#document" || tag === "#document-fragment" || tag === "body" || tag === "html" || tag === "mailpulse-body") {
+      break;
+    }
+    if (tag === "a") insideLink = true;
+    const getAncAttr = (name) => (typeof cur.getAttribute === "function" ? (cur.getAttribute(name) || "") : (cur.attributes?.[name] || ""));
+    const styleAttr = getAncAttr("style");
+    if (styleAttr) {
+      const st = inspectInlineStyleLocal(styleAttr);
+      const ancEffW = resolveAxisDimLocal(st.rawW, st.minW, st.maxW);
+      const ancEffH = resolveAxisDimLocal(st.rawH, st.minH, st.maxH);
+      const ancCollapsed = st.hasClipOverflow && (ancEffW?.bound === 0 || ancEffH?.bound === 0);
+      if (st.offscreen) offscreenAncestor = true;
+      if (!unhookedHiddenSingleImgAncestor && (st.hidden || ancCollapsed)) {
+        const ancHasHook = Boolean(String(getAncAttr("class") || cur.className || "").trim() || String(getAncAttr("id") || cur.id || "").trim());
+        if (!ancHasHook) {
+          const hasText = Boolean(String(cur.textContent || "").trim());
+          if (!hasText && countDescendantImgsLocal(cur) === 1) {
+            unhookedHiddenSingleImgAncestor = true;
+          }
+        }
+      }
+    }
+    cur = cur.parentElement || cur.parentNode || null;
+  }
+  return { insideLink, offscreenAncestor, unhookedHiddenSingleImgAncestor };
+}
+
+function isRemoteTrackingPixelByAttrs(getAttr, hasAttr, ctx = null) {
+  const q = Q();
+  if (q?.isRemoteTrackingPixelByAttrs) return q.isRemoteTrackingPixelByAttrs(getAttr, hasAttr, ctx);
+  const candidates = collectRemoteCandidatesFallback(getAttr);
+  if (!candidates.length) return false;
+  if (hasAttr("data-tracking") || candidates.some((c) => isKnownOpenTrackerUrl(c.url))) return true;
+
+  const st = inspectInlineStyleLocal(getAttr("style"));
+  const effWDim = resolveAxisDimLocal(st.rawW || parseHtmlDimLocal(getAttr("width")), st.minW, st.maxW);
+  const effHDim = resolveAxisDimLocal(st.rawH || parseHtmlDimLocal(getAttr("height")), st.minH, st.maxH);
+  const effW = effWDim ? effWDim.bound : null;
+  const effH = effHDim ? effHDim.bound : null;
+  const hasLarge = effW === 2 || effH === 2;
+  const hasHook = Boolean(String(getAttr("class") || "").trim() || String(getAttr("id") || "").trim());
+  const hasAlt = Boolean(String(getAttr("alt") || "").trim());
+  const insideLink = Boolean(ctx?.insideLink);
+
   if ((effW === 0 || effW === 1) && (effH === 0 || effH === 1)) return true;
-  if (cssHidden || effW === 0 || effH === 0) {
-    const hasLarge = effW === 2 || effH === 2;
-    const hasHook = Boolean(String(getAttr("class") || "").trim() || String(getAttr("id") || "").trim());
-    const hasAlt = Boolean(String(getAttr("alt") || "").trim());
-    if (!hasLarge && !hasHook && !hasAlt) return true;
+  if (st.offscreen && !hasLarge && !hasAlt && !insideLink) return true;
+  if ((st.hidden || effW === 0 || effH === 0) && !hasLarge && !hasHook && !hasAlt) return true;
+  if (((effW === 1 && effH === null) || (effH === 1 && effW === null)) && !hasHook && !hasAlt && !insideLink) return true;
+  const isWebpower = candidates.some((c) => (c.path === "/x/p" || c.path === "/x/p/") && c.query.trim().length > 0);
+  const dimsUnsetOrLe5 = (!effWDim || (effWDim.px != null && effWDim.px <= 5))
+    && (!effHDim || (effHDim.px != null && effHDim.px <= 5));
+  if (isWebpower && dimsUnsetOrLe5 && !hasAlt && !insideLink) return true;
+  const primaryPath = candidates[0].path;
+  if ((primaryPath.endsWith(".html") || primaryPath.endsWith(".htm")) && !hasLarge && !hasHook && !hasAlt && !insideLink) return true;
+  if (ctx?.offscreenAncestor && !hasLarge && !hasAlt && !insideLink) return true;
+  if (ctx?.unhookedHiddenSingleImgAncestor && !hasHook && !hasAlt && !insideLink) {
+    const isTiny3x1 = effWDim?.px != null && effHDim?.px != null
+      && effWDim.px <= 3 && effHDim.px <= 3
+      && (effWDim.px <= 1 || effHDim.px <= 1);
+    if (!hasLarge || isTiny3x1) return true;
   }
   return false;
 }
 
 function isRemoteTrackingPixelImg(img) {
+  const q = Q();
+  if (q?.isRemoteTrackingPixelImg) return q.isRemoteTrackingPixelImg(img);
   if (!img) return false;
   const getAttr = (name) => {
     if (typeof img.getAttribute === "function") {
@@ -3558,35 +3862,229 @@ function isRemoteTrackingPixelImg(img) {
       if (v != null && v !== "") return v;
     }
     if (name === "src") return img.src || "";
+    if (name === "srcset") return img.srcset || "";
     if (name === "data-mp-remote-src") return img.dataset?.mpRemoteSrc || "";
     if (name === "data-src") return img.dataset?.src || "";
     if (name === "data-original") return img.dataset?.original || "";
+    if (name === "alt") return img.alt || "";
+    if (name === "class") return img.className || "";
+    if (name === "id") return img.id || "";
     return "";
   };
   const hasAttr = (name) => typeof img.hasAttribute === "function"
     ? img.hasAttribute(name)
     : (name === "data-tracking" && img.dataset?.tracking !== undefined);
-  return isRemoteTrackingPixelByAttrs(getAttr, hasAttr);
+  return isRemoteTrackingPixelByAttrs(getAttr, hasAttr, inspectElementAncestorsLocal(img));
+}
+
+function decodeHtmlEntitiesFallback(str) {
+  return String(str || "").replace(/&(?:#x([0-9a-f]+)|#(\d+)|(amp|quot|apos|lt|gt));/gi, (m, hex, dec, named) => {
+    if (hex) {
+      const cp = parseInt(hex, 16);
+      return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    }
+    if (dec) {
+      const cp = parseInt(dec, 10);
+      return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    }
+    switch (named.toLowerCase()) {
+      case "amp": return "&";
+      case "quot": return '"';
+      case "apos": return "'";
+      case "lt": return "<";
+      case "gt": return ">";
+      default: return m;
+    }
+  });
+}
+
+function stripCssTrackerUrlsFallback(source) {
+  const input = String(source || "");
+  if (!input || !/url|\\75|\\55|\\72|\\52|\\6c|\\4c/i.test(input)) return input;
+  const decodeCssSimple = (v) => v.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\\([0-9a-f]{1,6})(?:\r\n|[\t\n\r\f ])?|\\([^\r\n\f])/gi, (_, hex, ch) => {
+    const pt = hex ? parseInt(hex, 16) : 0;
+    return hex ? (pt > 0 && pt <= 0x10ffff ? String.fromCodePoint(pt) : "\ufffd") : ch;
+  });
+  let out = "", quote = "", i = 0;
+  while (i < input.length) {
+    const ch = input[i];
+    if (!quote && ch === "/" && input[i + 1] === "*") {
+      const end = input.indexOf("*/", i + 2);
+      const next = end >= 0 ? end + 2 : input.length;
+      out += input.slice(i, next);
+      i = next;
+      continue;
+    }
+    if (quote) {
+      if (ch === "\\" && i + 1 < input.length) { out += input.slice(i, i + 2); i += 2; continue; }
+      if (ch === quote) quote = "";
+      out += ch; i++; continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; out += ch; i++; continue; }
+    if (!i || !/[a-z0-9_-]/i.test(input[i - 1])) {
+      const fnMatch = /^((?:[a-z_-]|\\[0-9a-f]{1,6}(?:\r\n|[\t\n\r\f ])?|\\[^\r\n\f])+)\s*\(/i.exec(input.slice(i));
+      if (fnMatch && decodeCssSimple(fnMatch[1]).toLowerCase() === "url") {
+        const rest = input.slice(i + fnMatch[0].length);
+        const argMatch = /^\s*(?:"((?:\\.|[^"\\\r\n])*)"|'((?:\\.|[^'\\\r\n])*)'|([^)'"\s]*))\s*\)/.exec(rest);
+        if (argMatch) {
+          const decodedInner = decodeCssSimple(argMatch[1] ?? argMatch[2] ?? argMatch[3] ?? "").trim();
+          const fullLen = fnMatch[0].length + argMatch[0].length;
+          out += isKnownOpenTrackerUrl(decodedInner) ? "none" : input.slice(i, i + fullLen);
+          i += fullLen;
+          continue;
+        }
+      }
+    }
+    out += ch; i++;
+  }
+  return out;
 }
 
 function stripRemoteTrackingPixelsHtml(html) {
+  const q = Q();
+  if (q?.stripRemoteTrackingPixelsHtml) return q.stripRemoteTrackingPixelsHtml(html);
   const source = String(html || "");
-  if (!source || !/<img\b/i.test(source)) return source;
-  return source.replace(/<img\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, (tag) => {
-    const attrs = new Map();
-    const present = new Set();
-    const re = /([a-zA-Z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
-    let m;
-    let first = true;
-    while ((m = re.exec(tag)) !== null) {
-      if (first) { first = false; continue; }
-      const key = m[1].toLowerCase();
-      present.add(key);
-      const val = (m[2] ?? m[3] ?? m[4] ?? "").replace(/&amp;/gi, "&").replace(/&quot;/gi, '"').replace(/&#39;/g, "'");
-      if (!attrs.has(key)) attrs.set(key, val);
+  if (!source || (!/<img\b/i.test(source) && !/<style\b/i.test(source))) return source;
+  let anchorDepth = 0;
+  return source.replace(
+    /<!--[\s\S]*?(?:-->|$)|(<style\b(?:[^>"']|"[^"]*"|'[^']*')*>)([\s\S]*?)(<\/style\s*>)|<(\/?)a(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>|<img\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi,
+    (match, styleOpen, styleBody, styleClose, aClose) => {
+      if (match.startsWith("<!--")) return match;
+      if (styleOpen) return styleOpen + stripCssTrackerUrlsFallback(styleBody) + styleClose;
+      if (aClose !== undefined) {
+        if (aClose === "/") anchorDepth = Math.max(0, anchorDepth - 1);
+        else if (!match.endsWith("/>")) anchorDepth++;
+        return match;
+      }
+      const attrs = new Map();
+      const present = new Set();
+      const re = /([a-zA-Z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+      let m;
+      let first = true;
+      while ((m = re.exec(match)) !== null) {
+        if (first) { first = false; continue; }
+        const key = m[1].toLowerCase();
+        present.add(key);
+        const val = decodeHtmlEntitiesFallback(m[2] ?? m[3] ?? m[4] ?? "");
+        if (!attrs.has(key)) attrs.set(key, val);
+      }
+      return isRemoteTrackingPixelByAttrs((k) => attrs.get(k) || "", (k) => present.has(k), { insideLink: anchorDepth > 0 }) ? "" : match;
     }
-    return isRemoteTrackingPixelByAttrs((k) => attrs.get(k) || "", (k) => present.has(k)) ? "" : tag;
-  });
+  );
+}
+
+function parseZeroPxCss(val) {
+  const s = String(val ?? "").trim().toLowerCase();
+  if (!s || s === "none" || s === "auto" || s === "initial" || s === "inherit" || s === "unset") return false;
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+))\s*(px|%|em|rem|pt|vh|vw)?$/.exec(s);
+  if (!m) return false;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n <= 0;
+}
+
+function explicitZeroAxes(el) {
+  const rawStyle = typeof el?.getAttribute === "function" ? (el.getAttribute("style") || "") : (el?.attributes?.style || "");
+  const st = rawStyle ? inspectInlineStyleLocal(rawStyle) : null;
+  const htmlW = parseHtmlDimLocal(typeof el?.getAttribute === "function" ? el.getAttribute("width") : el?.attributes?.width);
+  const htmlH = parseHtmlDimLocal(typeof el?.getAttribute === "function" ? el.getAttribute("height") : el?.attributes?.height);
+  const effW = resolveAxisDimLocal(st?.rawW || htmlW, st?.minW || null, st?.maxW || null);
+  const effH = resolveAxisDimLocal(st?.rawH || htmlH, st?.minH || null, st?.maxH || null);
+  const s = el?.style && typeof el.style === "object" ? el.style : null;
+  return {
+    zeroW: effW?.bound === 0 || (s ? (parseZeroPxCss(s.width) || parseZeroPxCss(s.maxWidth)) : false),
+    zeroH: effH?.bound === 0 || (s ? (parseZeroPxCss(s.height) || parseZeroPxCss(s.maxHeight)) : false),
+  };
+}
+
+function isHiddenByComputedStyle(cs, el) {
+  if (!cs) return false;
+  const display = String(cs.display || "").trim().toLowerCase();
+  if (display === "none") return true;
+  const visibility = String(cs.visibility || "").trim().toLowerCase();
+  if (visibility === "hidden" || visibility === "collapse") return true;
+  const rawOpacity = String(cs.opacity ?? "").trim().toLowerCase();
+  if (rawOpacity !== "") {
+    const op = rawOpacity.endsWith("%") ? parseFloat(rawOpacity.slice(0, -1)) : parseFloat(rawOpacity);
+    if (Number.isFinite(op) && op <= 0) return true;
+  }
+
+  const ovTokens = `${cs.overflow || ""} ${cs.overflowX || ""} ${cs.overflowY || ""}`.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const hasClipOv = ovTokens.includes("hidden") || ovTokens.includes("clip");
+  if (hasClipOv) {
+    if (parseZeroPxCss(cs.maxHeight) || parseZeroPxCss(cs.maxWidth)) return true;
+    const usedZeroW = parseZeroPxCss(cs.width);
+    const usedZeroH = parseZeroPxCss(cs.height);
+    if (usedZeroW || usedZeroH) {
+      // Used `height: 0px` / `width: 0px` occurs naturally on visible `overflow: hidden`
+      // card wrappers and UA `img { overflow: clip }` while an un-dimensioned image is
+      // pending or broken. Require an explicitly authored zero dimension on that axis.
+      const { zeroW, zeroH } = explicitZeroAxes(el);
+      if ((usedZeroW && zeroW) || (usedZeroH && zeroH)) return true;
+    }
+  }
+
+  const pos = String(cs.position || "").trim().toLowerCase();
+  if (pos === "absolute" || pos === "fixed") {
+    for (const prop of ["left", "top", "right", "bottom"]) {
+      const n = parseCssOffsetPxLocal(cs[prop]);
+      if (n != null && (n <= -500 || n >= 5000)) return true;
+    }
+  }
+  for (const prop of ["marginLeft", "marginTop", "textIndent"]) {
+    const n = parseCssOffsetPxLocal(cs[prop]);
+    if (n != null && n <= -500) return true;
+  }
+  const clip = String(cs.clip || "").trim().toLowerCase();
+  if (clip && isClipRectZeroLocal(clip)) return true;
+  const clipPath = String(cs.clipPath || "").trim().toLowerCase();
+  if (clipPath && isClipPathHiddenLocal(clipPath)) return true;
+  return false;
+}
+
+function isHiddenByInlineStyle(el) {
+  if (!el) return false;
+  const rawStyle = typeof el.getAttribute === "function" ? (el.getAttribute("style") || "") : (el.attributes?.style || "");
+  if (rawStyle) {
+    const st = inspectInlineStyleLocal(rawStyle);
+    if (st.hidden || st.offscreen) return true;
+    if (st.hasClipOverflow) {
+      const effW = resolveAxisDimLocal(st.rawW, st.minW, st.maxW);
+      const effH = resolveAxisDimLocal(st.rawH, st.minH, st.maxH);
+      if (effW?.bound === 0 || effH?.bound === 0) return true;
+    }
+  }
+  const s = el.style;
+  if (s && typeof s === "object") {
+    if (isHiddenByComputedStyle(s, el)) return true;
+  }
+  return false;
+}
+
+function isHiddenInLayout(img, doc) {
+  if (!img) return false;
+  const view = doc?.defaultView || img?.ownerDocument?.defaultView || null;
+  const getCS = typeof view?.getComputedStyle === "function" ? view.getComputedStyle.bind(view) : null;
+  const body = doc?.body || img?.ownerDocument?.body || null;
+  let el = img;
+  let depth = 0;
+  while (el && depth < 64) {
+    depth++;
+    const tag = String(el.localName || el.tagName || "").toLowerCase();
+    if (tag === "html" || tag === "#document") break;
+    if (getCS) {
+      try {
+        const cs = getCS(el);
+        if (isHiddenByComputedStyle(cs, el)) return true;
+      } catch {
+        if (isHiddenByInlineStyle(el)) return true;
+      }
+    } else {
+      if (isHiddenByInlineStyle(el)) return true;
+    }
+    if (el === body || tag === "body") break;
+    el = el.parentElement || el.parentNode || null;
+  }
+  return false;
 }
 
 const DIRECT_IMAGE_STALL_MS = 8000;
@@ -3686,30 +4184,42 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
   if (!doc?.querySelectorAll) return;
   const imgs = [...(doc.querySelectorAll("img") || [])];
   const useProxy = !!account(accountId)?.proxy?.enabled;
+  const hasDecodedRealImage = (img) => {
+    if (!(img?.complete && img.naturalWidth > 0)) return false;
+    const rawAttr = typeof img.getAttribute === "function" ? (img.getAttribute("src") || "") : "";
+    const cur = String(rawAttr || img.currentSrc || img.src || "").trim();
+    if (!cur || cur.startsWith("about:")) return false;
+    if (cur.startsWith("data:") && cur.length < 200 && !img.dataset?.mpHydrated) return false;
+    return true;
+  };
   const remoteEntries = [];
   for (const img of imgs) {
     if (isRemoteTrackingPixelImg(img)) {
       img.remove?.();
       continue;
     }
+    if (isHiddenInLayout(img, doc)) continue;
     const getAttr = (name) => typeof img.getAttribute === "function" ? (img.getAttribute(name) || "") : "";
     const curSrc = String(getAttr("src") || img.src || "").trim();
     const lazyCandidate = normalizeRemoteImageUrl(
       img.dataset?.mpOriginalSrc || getAttr("data-mp-remote-src") || getAttr("data-src") || getAttr("data-original")
     );
     let url = normalizeRemoteImageUrl(curSrc);
-    if (!url && lazyCandidate && (!curSrc || curSrc.startsWith("about:") || (curSrc.startsWith("data:") && curSrc.length < 200))) {
+    const willAssignLazy = !url && lazyCandidate && (!curSrc || curSrc.startsWith("about:") || (curSrc.startsWith("data:") && curSrc.length < 200));
+    if (willAssignLazy) {
       url = lazyCandidate;
-      if (!useProxy && !/^http:\/\//i.test(url) && !forceRetry) {
-        try { img.src = url; } catch {}
-      }
     } else if (curSrc.startsWith("//")) {
       url = normalizeRemoteImageUrl(curSrc);
-      if (url && !useProxy && !forceRetry) {
-        try { img.src = url; } catch {}
-      }
     }
     if (!url) continue;
+    const wasFailed = img.dataset?.mpFailed === "1";
+    if (forceRetry && hasDecodedRealImage(img) && !wasFailed) continue;
+    if (String(getAttr("loading") || img.loading || "").trim().toLowerCase() === "lazy") {
+      img.removeAttribute?.("loading");
+    }
+    if ((willAssignLazy || curSrc.startsWith("//")) && !useProxy && !/^http:\/\//i.test(url) && !forceRetry) {
+      try { img.src = url; } catch {}
+    }
     if (img.dataset) {
       img.dataset.mpOriginalSrc ||= url;
       if (forceRetry) delete img.dataset.mpFailed;
@@ -3721,9 +4231,13 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
     return;
   }
 
+  const MAX_FETCH_CONCURRENCY = 6;
   let pendingDirect = 0;
   let failedCount = 0;
+  let fetchRunning = 0;
+  let activeWorkers = 0;
   const fetchQueue = [];
+  const workerPromises = new Set();
   const directChecks = new Set();
   let directPollTimer = null;
   const stopDirectPoll = () => {
@@ -3732,7 +4246,13 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
       directPollTimer = null;
     }
   };
-  signal?.addEventListener?.("abort", stopDirectPoll, { once: true });
+  signal?.addEventListener?.("abort", () => {
+    stopDirectPoll();
+    while (fetchQueue.length) {
+      const item = fetchQueue.shift();
+      item?.onDone?.();
+    }
+  }, { once: true });
   const sweepDirect = () => {
     for (const check of [...directChecks]) check();
   };
@@ -3756,18 +4276,9 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
     });
   };
 
-  const hasDecodedRealImage = (img) => {
-    if (!(img?.complete && img.naturalWidth > 0)) return false;
-    const rawAttr = typeof img.getAttribute === "function" ? (img.getAttribute("src") || "") : "";
-    const cur = String(rawAttr || img.currentSrc || img.src || "").trim();
-    if (!cur || cur.startsWith("about:")) return false;
-    if (cur.startsWith("data:") && cur.length < 200 && !img.dataset?.mpHydrated) return false;
-    return true;
-  };
-
   const recordBackendFailure = (img) => {
-    if (hasDecodedRealImage(img)) {
-      if (img.dataset) delete img.dataset.mpFailed;
+    if (hasDecodedRealImage(img) || isHiddenInLayout(img, doc)) {
+      if (img?.dataset) delete img.dataset.mpFailed;
       return;
     }
     failedCount++;
@@ -3803,21 +4314,22 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
       else if (img?.complete) stopWatch();
     };
     directChecks.add(checkLateLoad);
+    ensureDirectPoll();
     signal?.addEventListener?.("abort", stopWatch, { once: true });
     img?.addEventListener?.("load", tryRecover, { once: true });
     img?.addEventListener?.("error", stopWatch, { once: true });
     if (typeof img?.decode === "function") {
-      img.decode().then(tryRecover, stopWatch);
+      img.decode().then(tryRecover, () => { if (img?.complete) stopWatch(); });
     }
   };
 
-  let fetchRunning = 0;
   const fetchViaBackend = async (img, url, { shouldSkipApply = null } = {}) => {
     if (signal?.aborted || shouldSkipApply?.()) return;
     try {
       const res = await invoke("fetch_mail_image", { accountId: accountId || null, url });
       if (signal?.aborted || shouldSkipApply?.()) return;
       if (res?.dataUrl) {
+        img.removeAttribute?.("srcset");
         img.src = res.dataUrl;
         if (img.dataset) { img.dataset.mpHydrated = "1"; delete img.dataset.mpFailed; }
       } else {
@@ -3827,6 +4339,52 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
       if (signal?.aborted || shouldSkipApply?.()) return;
       recordBackendFailure(img);
     }
+  };
+
+  const pumpFetchQueue = () => {
+    while (activeWorkers < MAX_FETCH_CONCURRENCY && fetchQueue.length > 0 && !signal?.aborted) {
+      activeWorkers++;
+      let worker = null;
+      let done = false;
+      worker = (async () => {
+        try {
+          while (fetchQueue.length > 0 && !signal?.aborted) {
+            const next = fetchQueue.shift();
+            if (!next) break;
+            if (next.shouldSkipApply?.() || isHiddenInLayout(next.img, doc)) {
+              next.onDone?.();
+              report();
+              continue;
+            }
+            fetchRunning++;
+            report();
+            try {
+              await fetchViaBackend(next.img, next.url, { shouldSkipApply: next.shouldSkipApply || null });
+            } finally {
+              next.onDone?.();
+              fetchRunning = Math.max(0, fetchRunning - 1);
+              report();
+            }
+          }
+        } finally {
+          done = true;
+          activeWorkers = Math.max(0, activeWorkers - 1);
+          if (worker) workerPromises.delete(worker);
+          if (fetchQueue.length > 0 && !signal?.aborted) pumpFetchQueue();
+        }
+      })();
+      if (!done) workerPromises.add(worker);
+    }
+  };
+
+  const enqueueBackendFetch = (item) => {
+    if (signal?.aborted) {
+      item?.onDone?.();
+      return;
+    }
+    fetchQueue.push(item);
+    report();
+    pumpFetchQueue();
   };
 
   registerFrameLoad?.(sweepDirect);
@@ -3852,19 +4410,20 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
       const fallbackToBackend = () => {
         if (!finishDirect()) return;
         if (signal?.aborted) return;
-        fetchRunning++;
-        report();
+        if (hasDecodedRealImage(img) || isHiddenInLayout(img, doc)) {
+          report();
+          return;
+        }
         let directLoadedWhileFetching = false;
         const onLateLoad = () => {
           if (img.naturalWidth > 0) directLoadedWhileFetching = true;
         };
         img.addEventListener?.("load", onLateLoad, { once: true });
-        fetchViaBackend(img, url, {
-          shouldSkipApply: () => directLoadedWhileFetching || (img.complete && img.naturalWidth > 0),
-        }).finally(() => {
-          img.removeEventListener?.("load", onLateLoad);
-          fetchRunning = Math.max(0, fetchRunning - 1);
-          report();
+        enqueueBackendFetch({
+          img,
+          url,
+          shouldSkipApply: () => directLoadedWhileFetching || hasDecodedRealImage(img),
+          onDone: () => { img.removeEventListener?.("load", onLateLoad); },
         });
       };
       const onLoad = () => {
@@ -3903,22 +4462,10 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
 
   report();
   if (!fetchQueue.length) return;
-  const concurrency = Math.min(6, fetchQueue.length);
-  const workers = Array.from({ length: concurrency }, async () => {
-    while (fetchQueue.length && !signal?.aborted) {
-      const next = fetchQueue.shift();
-      if (!next) break;
-      fetchRunning++;
-      report();
-      try {
-        await fetchViaBackend(next.img, next.url);
-      } finally {
-        fetchRunning = Math.max(0, fetchRunning - 1);
-        report();
-      }
-    }
-  });
-  await Promise.all(workers);
+  pumpFetchQueue();
+  while (workerPromises.size > 0 && !signal?.aborted) {
+    await Promise.all([...workerPromises]);
+  }
 }
 
 function attachFrameLinkAndImageHandlers(frame, doc, accountId, { isReader = false, v = null } = {}) {
