@@ -5,7 +5,7 @@ use std::{
     collections::VecDeque,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tokio::{
@@ -553,18 +553,20 @@ impl Drop for BridgeGuard {
     }
 }
 
+type BridgeErrors = Arc<Mutex<std::collections::HashMap<String, (Instant, String)>>>;
+
 async fn spawn_local_bridge(
     proxy: Option<(ProxyConfig, Option<String>)>,
     enforce_ssrf: bool,
-) -> Result<(SocketAddr, Arc<Mutex<Option<String>>>, BridgeGuard), String> {
+) -> Result<(SocketAddr, BridgeErrors, BridgeGuard), String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("初始化图片网络通道失败：{e}"))?;
     let addr = listener
         .local_addr()
         .map_err(|e| format!("初始化图片网络通道失败：{e}"))?;
-    let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let err_slot = first_err.clone();
+    let bridge_errs: BridgeErrors = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let err_map = bridge_errs.clone();
 
     let handle = tokio::spawn(async move {
         loop {
@@ -572,8 +574,9 @@ async fn spawn_local_bridge(
                 break;
             };
             let proxy_clone = proxy.clone();
-            let err_slot = err_slot.clone();
+            let err_map = err_map.clone();
             tokio::spawn(async move {
+                let mut err_key: Option<String> = None;
                 let outcome: Result<(), String> = async {
                     let (head, leftover) = read_http_header_block(&mut client).await?;
                     let mut lines = head.split("\r\n");
@@ -587,6 +590,7 @@ async fn spawn_local_bridge(
 
                     if method.eq_ignore_ascii_case("CONNECT") {
                         let (host, port) = parse_connect_authority(target)?;
+                        err_key = Some(format!("{}:{}", host.to_ascii_lowercase(), port));
                         let mut upstream =
                             dial_upstream(proxy_ref, &host, port, enforce_ssrf).await?;
                         client
@@ -653,23 +657,144 @@ async fn spawn_local_bridge(
                 .await;
 
                 if let Err(err) = outcome {
-                    {
-                        let mut guard = err_slot.lock().unwrap();
-                        if guard.is_none() {
-                            *guard = Some(err);
-                        }
+                    if let Some(key) = err_key {
+                        let mut guard = err_map.lock().unwrap();
+                        guard.retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(5));
+                        guard.insert(key, (Instant::now(), err.clone()));
                     }
-                    let _ = client
-                        .write_all(
-                            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        )
-                        .await;
+                    use base64::Engine as _;
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(err.as_bytes());
+                    let resp = format!(
+                        "HTTP/1.1 502 Bad Gateway\r\nX-Bridge-Error: {encoded}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = client.write_all(resp.as_bytes()).await;
                 }
             });
         }
     });
 
-    Ok((addr, first_err, BridgeGuard { handle }))
+    Ok((addr, bridge_errs, BridgeGuard { handle }))
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ImageClientKey {
+    runtime_id: tokio::runtime::Id,
+    proxy_scope: String,
+    proxy_password_hash: Option<[u8; 32]>,
+    enforce_ssrf: bool,
+}
+
+struct PooledImageClient {
+    client: reqwest::Client,
+    bridge_errs: BridgeErrors,
+    guard: Arc<BridgeGuard>,
+    last_used: Instant,
+}
+
+fn hash_proxy_password(pass: Option<&str>) -> Option<[u8; 32]> {
+    pass.map(|p| {
+        let digest = ring::digest::digest(&ring::digest::SHA256, p.as_bytes());
+        let mut out = [0u8; 32];
+        out.copy_from_slice(digest.as_ref());
+        out
+    })
+}
+
+fn image_client_pool()
+-> &'static tokio::sync::Mutex<std::collections::HashMap<ImageClientKey, PooledImageClient>> {
+    static POOL: OnceLock<
+        tokio::sync::Mutex<std::collections::HashMap<ImageClientKey, PooledImageClient>>,
+    > = OnceLock::new();
+    POOL.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn cached_extra_ca_certs() -> Vec<reqwest::Certificate> {
+    static CERTS: OnceLock<Vec<reqwest::Certificate>> = OnceLock::new();
+    CERTS
+        .get_or_init(|| {
+            let Some(pem) = crate::imap::extra_ca_pem() else {
+                return Vec::new();
+            };
+            if let Ok(certs) = reqwest::Certificate::from_pem_bundle(&pem) {
+                certs
+            } else if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
+                vec![cert]
+            } else {
+                Vec::new()
+            }
+        })
+        .clone()
+}
+
+async fn get_or_build_image_client(
+    proxy_scope: &str,
+    owned_proxy: Option<(ProxyConfig, Option<String>)>,
+    enforce_ssrf: bool,
+) -> Result<(reqwest::Client, BridgeErrors, Arc<BridgeGuard>), String> {
+    let key = ImageClientKey {
+        runtime_id: tokio::runtime::Handle::current().id(),
+        proxy_scope: proxy_scope.to_string(),
+        proxy_password_hash: hash_proxy_password(
+            owned_proxy.as_ref().and_then(|(_, p)| p.as_deref()),
+        ),
+        enforce_ssrf,
+    };
+    let mut pool = image_client_pool().lock().await;
+    if let Some(existing) = pool.get_mut(&key) {
+        if !existing.guard.handle.is_finished() {
+            existing.last_used = Instant::now();
+            return Ok((
+                existing.client.clone(),
+                existing.bridge_errs.clone(),
+                existing.guard.clone(),
+            ));
+        }
+        pool.remove(&key);
+    }
+    let (bridge_addr, bridge_errs, guard) = spawn_local_bridge(owned_proxy, enforce_ssrf).await?;
+    let guard = Arc::new(guard);
+    let mut builder = reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .user_agent(BROWSER_USER_AGENT)
+        .referer(false)
+        .no_proxy()
+        .proxy(
+            reqwest::Proxy::all(format!("http://{bridge_addr}"))
+                .map_err(|e| format!("配置图片网络通道失败：{e}"))?,
+        )
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= MAX_REDIRECTS {
+                return attempt.error("图片跳转次数过多");
+            }
+            if let Err(reason) = validate_url(attempt.url(), enforce_ssrf) {
+                return attempt.error(reason);
+            }
+            attempt.follow()
+        }));
+    for cert in cached_extra_ca_certs() {
+        builder = builder.add_root_certificate(cert);
+    }
+    let client = builder.build().map_err(|e| format!("下载图片失败：{e}"))?;
+    if pool.len() >= 16 {
+        if let Some(oldest_key) = pool
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(k, _)| k.clone())
+        {
+            pool.remove(&oldest_key);
+        }
+    }
+    pool.insert(
+        key,
+        PooledImageClient {
+            client: client.clone(),
+            bridge_errs: bridge_errs.clone(),
+            guard: guard.clone(),
+            last_used: Instant::now(),
+        },
+    );
+    Ok((client, bridge_errs, guard))
 }
 
 async fn fetch_image_inner(
@@ -700,40 +825,24 @@ async fn fetch_image_inner(
     let owned_proxy = proxy
         .filter(|(cfg, _)| cfg.enabled)
         .map(|(cfg, pass)| (cfg.clone(), pass.map(str::to_string)));
-    let (bridge_addr, bridge_err, _guard) = spawn_local_bridge(owned_proxy, enforce_ssrf).await?;
-
-    let mut builder = reqwest::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .connect_timeout(CONNECT_TIMEOUT)
-        .user_agent(BROWSER_USER_AGENT)
-        .referer(false)
-        .no_proxy()
-        .proxy(
-            reqwest::Proxy::all(format!("http://{bridge_addr}"))
-                .map_err(|e| format!("配置图片网络通道失败：{e}"))?,
+    let (client, bridge_errs, _bridge_guard) =
+        get_or_build_image_client(&cache_key.proxy_scope, owned_proxy, enforce_ssrf).await?;
+    let host_key = parsed.host_str().map(|h| {
+        format!(
+            "{}:{}",
+            h.trim_matches(|c| c == '[' || c == ']')
+                .to_ascii_lowercase(),
+            parsed.port_or_known_default().unwrap_or(80)
         )
-        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= MAX_REDIRECTS {
-                return attempt.error("图片跳转次数过多");
-            }
-            if let Err(reason) = validate_url(attempt.url(), enforce_ssrf) {
-                return attempt.error(reason);
-            }
-            attempt.follow()
-        }));
-
-    if let Some(pem) = crate::imap::extra_ca_pem() {
-        if let Ok(certs) = reqwest::Certificate::from_pem_bundle(&pem) {
-            for cert in certs {
-                builder = builder.add_root_certificate(cert);
-            }
-        } else if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
-            builder = builder.add_root_certificate(cert);
-        }
-    }
-
-    let client = builder.build().map_err(|e| format!("下载图片失败：{e}"))?;
-    let take_bridge_err = || bridge_err.lock().unwrap().take();
+    });
+    let take_bridge_err = || {
+        let key = host_key.as_deref()?;
+        let mut guard = bridge_errs.lock().unwrap();
+        guard
+            .remove(key)
+            .filter(|(ts, _)| ts.elapsed() < Duration::from_secs(5))
+            .map(|(_, msg)| msg)
+    };
 
     let response = client
         .get(parsed.clone())
@@ -747,6 +856,20 @@ async fn fetch_image_inner(
 
     if !response.status().is_success() {
         if response.status() == reqwest::StatusCode::BAD_GATEWAY {
+            if let Some(val) = response
+                .headers()
+                .get("x-bridge-error")
+                .and_then(|v| v.to_str().ok())
+            {
+                use base64::Engine as _;
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(val) {
+                    if let Ok(msg) = String::from_utf8(bytes) {
+                        if !msg.is_empty() {
+                            return Err(msg);
+                        }
+                    }
+                }
+            }
             if let Some(err) = take_bridge_err() {
                 return Err(err);
             }

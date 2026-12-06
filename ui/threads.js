@@ -31,14 +31,19 @@
       }
       if (m.messageId && byRoot.has(k(m, m.messageId))) union(i, byRoot.get(k(m, m.messageId)));
     });
-    // 没有会话信息的回复：挂到同一账号里同主题、更早的最近一封
-    items.forEach((m, i) => {
-      if (m.inReplyTo || m.references?.length || !isReply(m.subject)) return;
+    // 没有会话信息的回复：倒序 O(N) 扫描，挂到同一账号里同主题、更早的最近一封
+    const nextOlderBySubject = new Map();
+    for (let i = items.length - 1; i >= 0; i--) {
+      const m = items[i];
       const subject = normalizeSubject(m.subject);
-      if (!subject) return;
-      const j = items.findIndex((x, n) => n > i && x.accountId === m.accountId && normalizeSubject(x.subject) === subject);
-      if (j >= 0) union(i, j);
-    });
+      if (!subject) continue;
+      const sk = `${m.accountId}|${subject}`;
+      if (!m.inReplyTo && !m.references?.length && isReply(m.subject)) {
+        const j = nextOlderBySubject.get(sk);
+        if (j !== undefined) union(i, j);
+      }
+      nextOlderBySubject.set(sk, i);
+    }
     const groups = new Map();
     items.forEach((m, i) => {
       const r = find(i);
@@ -70,9 +75,18 @@
    * object so read/star changes stay in sync.
    */
   function mergeConversation(server, listed) {
-    const out = (server || []).map((m) => listed.find((x) => same(x, m)) || m);
+    const listedByKey = new Map();
+    for (const x of listed) listedByKey.set(`${x.accountId}|${x.folder}|${x.uid}`, x);
+    const out = (server || []).map((m) => listedByKey.get(`${m.accountId}|${m.folder}|${m.uid}`) || m);
+    const seenKeys = new Set(out.map((x) => `${x.accountId}|${x.folder}|${x.uid}`));
+    const seenMsgIds = new Set(out.map((x) => x.messageId).filter(Boolean));
     for (const m of listed) {
-      if (!out.some((x) => same(x, m) || (m.messageId && x.messageId === m.messageId))) out.push(m);
+      const k = `${m.accountId}|${m.folder}|${m.uid}`;
+      if (!seenKeys.has(k) && !(m.messageId && seenMsgIds.has(m.messageId))) {
+        out.push(m);
+        seenKeys.add(k);
+        if (m.messageId) seenMsgIds.add(m.messageId);
+      }
     }
     return out.sort((a, b) => a.date - b.date || a.uid - b.uid);
   }

@@ -297,6 +297,23 @@ pub(crate) fn parse_or_cached_view(
     Ok(parsed)
 }
 
+pub(crate) async fn parse_or_cached_view_async(
+    cache: Arc<Mutex<BodyCache>>,
+    key: MsgKey,
+    raw: Arc<Vec<u8>>,
+    date: i64,
+    validity: u32,
+) -> Result<MessageView> {
+    if let Some(view) = cache.lock().unwrap().get_view(&key) {
+        let mut cloned = (*view).clone();
+        cloned.uid_validity = Some(validity);
+        return Ok(cloned);
+    }
+    tokio::task::spawn_blocking(move || parse_or_cached_view(&cache, &key, &raw, date, validity))
+        .await
+        .map_err(|e| anyhow!("解析邮件线程异常：{e}"))?
+}
+
 /// 界面启动时一次性拿到的当前状态；之后靠 "mail" 事件增量更新。
 #[derive(Default, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -989,6 +1006,7 @@ impl AppState {
         tauri::async_runtime::spawn(async move {
             let result = async {
                 let _serial = budget.index_serial.lock().await;
+                let _long_permit = budget.long_tasks.acquire().await?;
                 let _conn_permit = budget.connections.acquire().await?;
                 let connect = move || {
                     let (acct, secrets) = (acct.clone(), secrets.clone());
@@ -1337,19 +1355,15 @@ impl AppState {
                 let mut reached = 0;
                 loop {
                     let result = async {
-                        let permit = if let Some(state) = app.try_state::<AppState>() {
-                            Some(
-                                state
-                                    .lanes
-                                    .bg_budget(&id)
-                                    .connections
-                                    .clone()
-                                    .acquire_owned()
-                                    .await?,
-                            )
-                        } else {
-                            None
-                        };
+                        let (_long_permit, permit) =
+                            if let Some(state) = app.try_state::<AppState>() {
+                                let budget = state.lanes.bg_budget(&id);
+                                let lp = budget.long_tasks.clone().acquire_owned().await?;
+                                let cp = budget.connections.clone().acquire_owned().await?;
+                                (Some(lp), Some(cp))
+                            } else {
+                                (None, None)
+                            };
                         let mut session = imap::login_with_proxy(
                             &acct,
                             &secrets.password,
@@ -1493,6 +1507,9 @@ impl AppState {
         let task_initial = initial.clone();
         tauri::async_runtime::spawn(async move {
             let _serial = budget.index_serial.lock().await;
+            let Ok(_long_permit) = budget.long_tasks.acquire().await else {
+                return;
+            };
             let Ok(_permit) = SEARCH_NETWORK.acquire().await else {
                 return;
             };
@@ -3164,9 +3181,24 @@ async fn list_messages(
         before.is_none() && !flagged_only && !unread_only,
     );
     let storage = state.receive_namespace(&account_id).map_err(err)?;
-    let cached = state.search_index().and_then(|index| {
-        index.list_request_snapshot_with_revision(&storage, &folder, before, force_refresh)
-    });
+    let cached = match state.search_index().cloned() {
+        Ok(index) => {
+            let storage_for_list = storage.clone();
+            let folder_for_list = folder.clone();
+            tokio::task::spawn_blocking(move || {
+                index.list_request_snapshot_with_revision(
+                    &storage_for_list,
+                    &folder_for_list,
+                    before,
+                    force_refresh,
+                )
+            })
+            .await
+            .map_err(|e| anyhow!("读取列表索引线程异常：{e}"))
+            .and_then(|r| r)
+        }
+        Err(e) => Err(e),
+    };
     if force_refresh {
         if let Err(error) = &cached {
             eprintln!("主动刷新时失效本地索引失败：{error:#}");
@@ -4937,6 +4969,11 @@ async fn prefetch_message_view(
         source.uid_validity,
         source.uid,
     );
+    if let Some(view) = state.bodies.lock().unwrap().get_view(&key) {
+        let mut cloned = (*view).clone();
+        cloned.uid_validity = Some(source.uid_validity);
+        return Ok(Some(cloned));
+    }
     if let Some((raw, date)) = cached_body_inner(
         &state.bodies,
         &key,
@@ -4946,9 +4983,16 @@ async fn prefetch_message_view(
     .await
         && offline::validate_cached_body(&raw).is_ok()
     {
-        return parse_or_cached_view(&state.bodies, &key, &raw, date, source.uid_validity)
-            .map(Some)
-            .map_err(err);
+        return parse_or_cached_view_async(
+            state.bodies.clone(),
+            key,
+            raw,
+            date,
+            source.uid_validity,
+        )
+        .await
+        .map(Some)
+        .map_err(err);
     }
     let turn = state.turns.current(&source.account_id);
     if let Some(disk) = state.body_store()
@@ -4972,9 +5016,16 @@ async fn prefetch_message_view(
                 .lock()
                 .unwrap()
                 .insert(key.clone(), raw.clone(), date);
-            return parse_or_cached_view(&state.bodies, &key, &raw, date, source.uid_validity)
-                .map(Some)
-                .map_err(err);
+            return parse_or_cached_view_async(
+                state.bodies.clone(),
+                key,
+                raw,
+                date,
+                source.uid_validity,
+            )
+            .await
+            .map(Some)
+            .map_err(err);
         }
         return Ok(None);
     }
@@ -5042,9 +5093,16 @@ async fn prefetch_message_view(
     .await
         && offline::validate_cached_body(&raw).is_ok()
     {
-        return parse_or_cached_view(&state.bodies, &key, &raw, date, source.uid_validity)
-            .map(Some)
-            .map_err(err);
+        return parse_or_cached_view_async(
+            state.bodies.clone(),
+            key,
+            raw,
+            date,
+            source.uid_validity,
+        )
+        .await
+        .map(Some)
+        .map_err(err);
     }
     Ok(None)
 }
@@ -5127,7 +5185,9 @@ async fn get_message(
             .scope(cache_ticket.clone(), cached_body(&cache, &key))
             .await
         {
-            let view = parse_or_cached_view(&cache, &key, &raw, date, validity).map_err(err)?;
+            let view = parse_or_cached_view_async(cache.clone(), key, raw, date, validity)
+                .await
+                .map_err(err)?;
             // 请求已读回执的邮件先不查服务器的 $MDNSent（那要再连一次）；用户
             // 点了「发送回执」也会再确认一次，不会因为缓存路径重复发送。
             state.record_sender(&account_id, &folder, uid, &view.from.name, &view.from.addr);
@@ -5194,8 +5254,9 @@ async fn get_message(
     };
     state.remember_body_validity(&account_id, &folder, validity);
     let view_key = (storage, folder.clone(), validity, uid);
-    let mut view =
-        parse_or_cached_view(&state.bodies, &view_key, &raw, date, validity).map_err(err)?;
+    let mut view = parse_or_cached_view_async(state.bodies.clone(), view_key, raw, date, validity)
+        .await
+        .map_err(err)?;
     state.record_sender(&account_id, &folder, uid, &view.from.name, &view.from.addr);
     // 请求了已读回执的邮件：看看是不是已经回过（别的客户端也会打 $MDNSent 标记）
     if view.receipt_to.is_some() {
@@ -5331,11 +5392,13 @@ async fn schedule_mail(
 }
 
 #[tauri::command]
-fn outbox_list(
-    state: State<'_, AppState>,
-    account_id: Option<String>,
-) -> CmdResult<Vec<outbox::Item>> {
-    Ok(pending_outbox(&state, account_id.as_deref()))
+async fn outbox_list(app: AppHandle, account_id: Option<String>) -> CmdResult<Vec<outbox::Item>> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        Ok(pending_outbox(&state, account_id.as_deref()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 还没发出的定时邮件（发出但本地副本没删掉的不算）。
@@ -5846,31 +5909,48 @@ async fn move_messages(
     if state.is_pop3(&account_id).map_err(err)? {
         return Err("POP3 只有收件箱，不支持移动或删除邮件".into());
     }
-    // 用服务器的最新可选列表校验目标，避免使用已被其他客户端删除的缓存路径。
-    let folders = state
-        .with_cmd(&account_id, |c, _| {
-            Box::pin(async move { imap::list_folders(&mut c.s).await })
-        })
-        .await
-        .map_err(err)?;
-    state
-        .folders
-        .lock()
-        .unwrap()
-        .insert(account_id.clone(), folders.clone());
-    let target = resolve_move_target(&folders, &folder, &role, target.as_deref()).map_err(err)?;
+    // 优先使用已缓存的文件夹列表解析目标，减少每次移动多一次 LIST 往返；缓存缺失或未找到目标时再刷新。
+    let cached_folders = state.folders.lock().unwrap().get(&account_id).cloned();
+    let (target, used_cache) = match cached_folders
+        .as_deref()
+        .and_then(|f| resolve_move_target(f, &folder, &role, target.as_deref()).ok())
+    {
+        Some(resolved) => (resolved, true),
+        None => {
+            let folders = state
+                .with_cmd(&account_id, |c, _| {
+                    Box::pin(async move { imap::list_folders(&mut c.s).await })
+                })
+                .await
+                .map_err(err)?;
+            state
+                .folders
+                .lock()
+                .unwrap()
+                .insert(account_id.clone(), folders.clone());
+            (
+                resolve_move_target(&folders, &folder, &role, target.as_deref()).map_err(err)?,
+                false,
+            )
+        }
+    };
     let source = folder.clone();
     let destination = target.clone();
     let set = imap::uid_set(&uids);
-    state
+    let move_result = state
         .with_cmd(&account_id, |c, _| {
             Box::pin(async move {
                 c.select(&source).await?;
                 imap::move_uids(&mut c.s, &set, destination.as_deref()).await
             })
         })
-        .await
-        .map_err(err)?;
+        .await;
+    if let Err(e) = move_result {
+        if used_cache {
+            state.folders.lock().unwrap().remove(&account_id);
+        }
+        return Err(err(e));
+    }
     // 本地索引里的列表立即去掉移走的邮件（目标文件夹不一定已经建过索引）
     state.index_remove(&account_id, &folder, &uids);
 
@@ -7356,12 +7436,16 @@ async fn draft_attachments(
 /// 清理放进编辑器的 HTML，只保留常见排版。粘贴时保留远程图片（用户自己选择粘贴的）；
 /// 重新打开草稿时 `block_remote`，避免一打开就加载追踪像素。
 #[tauri::command]
-fn clean_html(html: String, block_remote: Option<bool>) -> String {
-    if block_remote == Some(true) {
-        html_mail::clean_blocking_remote(&html)
-    } else {
-        html_mail::clean(&html)
-    }
+async fn clean_html(html: String, block_remote: Option<bool>) -> CmdResult<String> {
+    tokio::task::spawn_blocking(move || {
+        if block_remote == Some(true) {
+            html_mail::clean_blocking_remote(&html)
+        } else {
+            html_mail::clean(&html)
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// 选一张本地图片插入正文，返回 data URL；取消时为空。
@@ -7398,11 +7482,13 @@ async fn pick_inline_image() -> CmdResult<Option<String>> {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-fn contacts_suggest(
-    state: State<'_, AppState>,
-    query: String,
-) -> CmdResult<Vec<contacts::Suggestion>> {
-    state.db().map_err(err)?.suggest(&query, 8).map_err(err)
+async fn contacts_suggest(app: AppHandle, query: String) -> CmdResult<Vec<contacts::Suggestion>> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.db().map_err(err)?.suggest(&query, 8).map_err(err)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

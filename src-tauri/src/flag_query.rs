@@ -277,13 +277,14 @@ impl SearchIndex {
         {
             for &uid in uids {
                 let stored: Option<(String, u32, String)> = tx
-                    .query_row(
+                    .prepare_cached(
                         "SELECT summary, uid_validity, gm_msgid FROM mail_index
                          WHERE account_id = ?1 AND folder = ?2 AND uid = ?3
                            AND (?4 IS NULL OR uid_validity = ?4)",
-                        params![account_id, folder, uid, validity],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    )
+                    )?
+                    .query_row(params![account_id, folder, uid, validity], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })
                     .optional()?;
                 let Some((json, row_validity, col_gm_msgid)) = stored else {
                     missing.push(uid);
@@ -336,7 +337,7 @@ impl SearchIndex {
                     summary.seen = next_seen;
                     summary.flagged = next_flagged;
                     let labels_col = serialize_gm_labels(&summary.gm_labels);
-                    tx.execute(
+                    tx.prepare_cached(
                         "UPDATE mail_index SET
                              summary = ?4,
                              seen = ?5,
@@ -344,17 +345,17 @@ impl SearchIndex {
                              gm_msgid = CASE WHEN ?7 != '' THEN ?7 ELSE gm_msgid END,
                              gm_labels = ?8
                          WHERE account_id = ?1 AND folder = ?2 AND uid = ?3",
-                        params![
-                            account_id,
-                            folder,
-                            uid,
-                            serde_json::to_string(&summary)?,
-                            i64::from(next_seen),
-                            i64::from(next_flagged),
-                            gm_msgid,
-                            labels_col,
-                        ],
-                    )?;
+                    )?
+                    .execute(params![
+                        account_id,
+                        folder,
+                        uid,
+                        serde_json::to_string(&summary)?,
+                        i64::from(next_seen),
+                        i64::from(next_flagged),
+                        gm_msgid,
+                        labels_col,
+                    ])?;
                 }
                 staged.push(StagedRowUpdate {
                     folder: folder.to_string(),
@@ -368,7 +369,7 @@ impl SearchIndex {
 
                 if !gm_msgid.is_empty() {
                     let siblings: Vec<(String, u32, u32, String)> = {
-                        let mut sib_stmt = tx.prepare(
+                        let mut sib_stmt = tx.prepare_cached(
                             "SELECT folder, uid_validity, uid, summary FROM mail_index
                              WHERE account_id = ?1 AND gm_msgid = ?2
                                AND NOT (folder = ?3 AND uid = ?4)",
@@ -396,23 +397,23 @@ impl SearchIndex {
                             sib_summary.seen = sib_seen;
                             sib_summary.flagged = sib_flagged;
                             let sib_labels_col = serialize_gm_labels(&sib_summary.gm_labels);
-                            tx.execute(
+                            tx.prepare_cached(
                                 "UPDATE mail_index SET
                                      summary = ?4,
                                      seen = ?5,
                                      flagged = ?6,
                                      gm_labels = ?7
                                  WHERE account_id = ?1 AND folder = ?2 AND uid = ?3",
-                                params![
-                                    account_id,
-                                    sib_folder,
-                                    sib_uid,
-                                    serde_json::to_string(&sib_summary)?,
-                                    i64::from(sib_seen),
-                                    i64::from(sib_flagged),
-                                    sib_labels_col,
-                                ],
-                            )?;
+                            )?
+                            .execute(params![
+                                account_id,
+                                sib_folder,
+                                sib_uid,
+                                serde_json::to_string(&sib_summary)?,
+                                i64::from(sib_seen),
+                                i64::from(sib_flagged),
+                                sib_labels_col,
+                            ])?;
                             sibling_folders.insert(sib_folder.clone());
                             staged.push(StagedRowUpdate {
                                 folder: sib_folder,
@@ -1299,12 +1300,13 @@ impl SearchIndex {
 
         for item in flags {
             let stored: Option<(String, String)> = tx
-                .query_row(
+                .prepare_cached(
                     "SELECT summary, gm_msgid FROM mail_index
                      WHERE account_id=?1 AND folder=?2 AND uid_validity=?3 AND uid=?4",
-                    params![account, folder, validity, item.uid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
+                )?
+                .query_row(params![account, folder, validity, item.uid], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
                 .optional()?;
             let incoming_gm = item.gm_msgid.as_deref().unwrap_or("");
             let Some((json, col_gm)) = stored else {
@@ -1358,24 +1360,24 @@ impl SearchIndex {
                 summary.flagged = next_flagged;
                 summary.gm_labels = next_labels.clone();
                 let labels_col = serialize_gm_labels(&summary.gm_labels);
-                tx.execute(
+                tx.prepare_cached(
                     "UPDATE mail_index SET
                          summary=?5, seen=?6, flagged=?7,
                          gm_msgid=CASE WHEN ?8 != '' THEN ?8 ELSE gm_msgid END,
                          gm_labels=?9
                      WHERE account_id=?1 AND folder=?2 AND uid_validity=?3 AND uid=?4",
-                    params![
-                        account,
-                        folder,
-                        validity,
-                        item.uid,
-                        serde_json::to_string(&summary)?,
-                        i64::from(next_seen),
-                        i64::from(next_flagged),
-                        gm_msgid,
-                        labels_col,
-                    ],
-                )?;
+                )?
+                .execute(params![
+                    account,
+                    folder,
+                    validity,
+                    item.uid,
+                    serde_json::to_string(&summary)?,
+                    i64::from(next_seen),
+                    i64::from(next_flagged),
+                    gm_msgid,
+                    labels_col,
+                ])?;
                 staged.push(StagedRowUpdate {
                     folder: folder.to_string(),
                     uid_validity: validity,

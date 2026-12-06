@@ -253,6 +253,8 @@ pub fn emit(app: &AppHandle, ev: Event) {
             }
             _ => {}
         }
+        // 校验与状态记账完成后立即释放配置锁，避免在锁内做大 JSON 序列化和 IPC 派发。
+        drop(store);
         let mut payload = serde_json::to_value(&ev).unwrap_or_default();
         if let Some((_, revision, epoch)) = &context {
             payload["connectionRevision"] = (*revision).into();

@@ -677,25 +677,30 @@ pub(crate) struct ReadRecord {
     truncated: bool,
 }
 #[tauri::command]
-pub(crate) fn read_send_record(
-    state: State<'_, AppState>,
-    send_id: String,
-) -> CmdResult<ReadRecord> {
-    let store = state.sending().map_err(err)?;
-    let record = store.get(&send_id).map_err(err)?.ok_or("发送记录不存在")?;
-    let raw = store.raw(&send_id).map_err(err)?;
-    let text = imap::parse_message(&raw, record.created_at)
-        .map_err(err)?
-        .text;
-    // 预览有界，完整字节始终可导出。
-    let decoded = String::from_utf8_lossy(&raw);
-    let truncated = decoded.chars().count() > 200_000 || text.chars().count() > 200_000;
-    Ok(ReadRecord {
-        record,
-        text: text.chars().take(200_000).collect(),
-        raw: decoded.chars().take(200_000).collect(),
-        truncated,
+pub(crate) async fn read_send_record(app: AppHandle, send_id: String) -> CmdResult<ReadRecord> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let store = state.sending().map_err(err)?;
+        let record = store.get(&send_id).map_err(err)?.ok_or("发送记录不存在")?;
+        let raw = store.raw(&send_id).map_err(err)?;
+        let fixed = crate::mime::fix_headers(&raw);
+        let text = crate::mime::parse(&fixed)
+            .ok()
+            .and_then(|m| m.body_text(0).map(|s| s.into_owned()))
+            .unwrap_or_default();
+        // 预览有界，完整字节始终可导出。
+        let decoded = String::from_utf8_lossy(&raw);
+        let truncated = decoded.chars().take(200_001).count() > 200_000
+            || text.chars().take(200_001).count() > 200_000;
+        Ok(ReadRecord {
+            record,
+            text: text.chars().take(200_000).collect(),
+            raw: decoded.chars().take(200_000).collect(),
+            truncated,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 #[tauri::command]
 pub(crate) async fn export_send_record(
@@ -1447,6 +1452,10 @@ async fn check_reminder_account(app: &AppHandle, account_id: &str) -> Result<()>
             .collect::<Vec<_>>();
         let started = now_ms();
         let _ = app.emit("mail-reminder-scan", serde_json::json!({"accountId":account_id,"state":"checking","processedHeaders":0}));
+        // 使用独立连接并纳入 long_tasks + connections 预算，避免长时全目录扫描锁死 with_bg 快速通道或在取消时误毁健康复用连接。
+        let budget = state.lanes.bg_budget(account_id);
+        let _long_permit = budget.long_tasks.acquire().await?;
+        let _conn_permit = budget.connections.acquire().await?;
         let mut processed = 0u64;
         let mut session =
             imap::login_with_proxy(&account, &secrets.password, secrets.proxy_password()).await?;
@@ -1458,13 +1467,26 @@ async fn check_reminder_account(app: &AppHandle, account_id: &str) -> Result<()>
             |folder, validity| {
                 store.indexed_reply_uids(account_id, account.receive_epoch, folder, validity)
             },
-            |folder,validity,uids| {
-                for r in store.reconcile_snooze_sources(account_id,account.receive_epoch,folder,validity,uids)? { let _=app.emit("mail-reminder-changed",&r); }
+            |folder, validity, uids| {
+                for r in store.reconcile_snooze_sources(
+                    account_id,
+                    account.receive_epoch,
+                    folder,
+                    validity,
+                    uids,
+                )? {
+                    let _ = app.emit("mail-reminder-changed", &r);
+                }
                 Ok(())
             },
             |e| {
                 processed += 1;
-                if processed == 1 || processed % 100 == 0 { let _ = app.emit("mail-reminder-scan", serde_json::json!({"accountId":account_id,"state":"checking","processedHeaders":processed,"folder":e.source.folder})); }
+                if processed == 1 || processed % 100 == 0 {
+                    let _ = app.emit(
+                        "mail-reminder-scan",
+                        serde_json::json!({"accountId":account_id,"state":"checking","processedHeaders":processed,"folder":e.source.folder}),
+                    );
+                }
                 let changed = store.observe_reply(&e, &own)?;
                 for r in changed {
                     let _ = app.emit("mail-reminder-changed", &r);

@@ -21,7 +21,9 @@ pub struct SnapshotMessage {
 /// A damaged local file must never become a successful online cache hit either.
 pub(crate) fn validate_cached_body(raw: &[u8]) -> Result<()> {
     let fixed = crate::mime::fix_headers(raw);
-    let parsed = crate::mime::parse(&fixed).context("本地邮件文件损坏，请联网重新下载")?;
+    let parsed = mailbeacon_parser::MessageParser::default()
+        .parse_headers(&fixed)
+        .context("本地邮件文件损坏，请联网重新下载")?;
     if parsed.from().is_none() && parsed.subject().is_none() && parsed.message_id().is_none() {
         bail!("本地邮件文件损坏，请联网重新下载");
     }

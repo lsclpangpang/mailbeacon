@@ -88,7 +88,6 @@ CREATE TABLE IF NOT EXISTS mail_index (
     encoding_fixed INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (account_id, folder, uid)
 );
-CREATE INDEX IF NOT EXISTS mail_index_folder ON mail_index(account_id, folder);
 CREATE TABLE IF NOT EXISTS mail_index_meta (
     account_id TEXT NOT NULL,
     folder TEXT NOT NULL,
@@ -102,8 +101,8 @@ CREATE TABLE IF NOT EXISTS mail_index_meta (
 );
 "#;
 
-/// 摘要阶段每批多少封：只取邮件头，一条命令别太大。
-const BATCH_HEADERS: usize = 40;
+/// 摘要阶段每批多少封：只取必要邮件头字段，适当放大批次减少串行 RTT。
+const BATCH_HEADERS: usize = 120;
 /// 正文阶段每批多少封：每封开头 16KB，服务器每封约 0.7 秒。
 const BATCH_BODIES: usize = 20;
 /// 一次搜索最多返回多少封，避免关键词太宽时把界面卡住。
@@ -126,6 +125,8 @@ pub struct Progress {
 
 pub struct SearchIndex {
     conn: Mutex<Connection>,
+    /// WAL 模式下独立的只读连接：UI 搜索、分页、侧栏计数与后台写事务零锁竞争并发执行。
+    read_conn: Option<Mutex<Connection>>,
     // Structural generation (folder invalidation, UID removal, UIDVALIDITY replacement).
     // Never bumped by flag-only mutations so reading/starring mail never aborts indexing.
     revisions: Mutex<HashMap<(String, String), u64>>,
@@ -231,15 +232,42 @@ impl SearchIndex {
             .with_context(|| format!("打开本地数据库 {} 失败", path.display()))?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL").ok();
+        conn.pragma_update(None, "synchronous", "NORMAL").ok();
+        conn.pragma_update(None, "temp_store", "MEMORY").ok();
+        conn.pragma_update(None, "cache_size", -32000).ok();
+        conn.pragma_update(None, "mmap_size", 134_217_728i64).ok();
         conn.execute_batch(SCHEMA).context("创建搜索索引表失败")?;
+        let _ = conn.execute("DROP INDEX IF EXISTS mail_index_folder", []);
         query::init(&conn)?;
         // 旧库升级：加一列标记摘要是不是用会修邮件头编码的解析器建的
         let _ = conn.execute(
             "ALTER TABLE mail_index ADD COLUMN encoding_fixed INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        let wal_active = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
+            .is_ok_and(|mode| mode.eq_ignore_ascii_case("wal"));
+        let read_conn = if wal_active {
+            Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .ok()
+            .map(|rc| {
+                let _ = rc.busy_timeout(Duration::from_secs(5));
+                let _ = rc.pragma_update(None, "temp_store", "MEMORY");
+                let _ = rc.pragma_update(None, "cache_size", -32000);
+                let _ = rc.pragma_update(None, "mmap_size", 134_217_728i64);
+                let _ = rc.pragma_update(None, "query_only", true);
+                Mutex::new(rc)
+            })
+        } else {
+            None
+        };
         Ok(Self {
             conn: Mutex::new(conn),
+            read_conn,
             revisions: Mutex::default(),
             flags_revisions: Mutex::default(),
             unindexed_flags: Mutex::default(),
@@ -253,10 +281,18 @@ impl SearchIndex {
         query::init(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            read_conn: None,
             revisions: Mutex::default(),
             flags_revisions: Mutex::default(),
             unindexed_flags: Mutex::default(),
         })
+    }
+
+    pub(crate) fn read_lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        match &self.read_conn {
+            Some(rc) => rc.lock().unwrap(),
+            None => self.lock(),
+        }
     }
 
     #[cfg(test)]
@@ -281,7 +317,7 @@ impl SearchIndex {
             .entry((account_id.to_owned(), folder.to_owned()))
             .or_default() += 1;
         self.lock().execute(
-            "UPDATE mail_index_meta SET complete=0,total=0 WHERE account_id=?1 AND folder=?2",
+            "UPDATE mail_index_meta SET complete=0,total=0,highest_modseq=0 WHERE account_id=?1 AND folder=?2",
             params![account_id, folder],
         )?;
         self.lock().execute(
@@ -709,36 +745,85 @@ impl SearchIndex {
         account_id: &str,
         folder: &str,
     ) -> Result<Option<(Vec<Summary>, u64)>> {
-        // Respect lock order: flags_revisions -> revisions -> conn
-        let flags_revs = self.flags_revisions.lock().unwrap();
-        let _revision = self.revisions.lock().unwrap();
-        let meta = self.folder_meta(account_id, folder)?;
-        let conn = self.lock();
+        // Respect lock order: flags_revisions -> revisions -> read_conn;
+        // 锁内只收集原始 JSON 字符串，释放全部锁后再做 serde 反序列化，避免长时阻塞写入与其他读者。
+        let (raw_gmail, raw_plain, rev) = {
+            let flags_revs = self.flags_revisions.lock().unwrap();
+            let _revision = self.revisions.lock().unwrap();
+            let conn = self.read_lock();
+            let tx = conn.unchecked_transaction()?;
+            let conn: &Connection = &tx;
+            let meta: Option<(u32, bool, u32, u32)> = conn
+                .query_row(
+                    "SELECT uid_validity, complete != 0, total, indexed
+                     FROM mail_index_meta WHERE account_id=?1 AND folder=?2",
+                    params![account_id, folder],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
 
-        if let Some((all_mail, all_uv, label)) =
-            query::gmail_projection_for_folder_conn(&conn, account_id, folder)?
-        {
-            let rev = flags_revs
-                .get(&(account_id.to_owned(), all_mail.clone()))
-                .copied()
-                .unwrap_or(0);
-            let mut stmt = conn.prepare(
-                "SELECT summary, date, uid FROM mail_index
-                 WHERE account_id = ?1 AND folder = ?2 AND uid_validity = ?3
-                   AND gm_labels != ''
-                   AND EXISTS (SELECT 1 FROM json_each(gm_labels) WHERE value = ?4)
-                 ORDER BY date DESC, uid DESC",
-            )?;
-            let rows = stmt.query_map(params![account_id, all_mail, all_uv, label], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, u32>(2)?,
-                ))
-            })?;
-            let mut items = Vec::new();
-            for row in rows {
-                let (json, date, uid) = row?;
+            if let Some((all_mail, all_uv, label)) =
+                query::gmail_projection_for_folder_conn(&conn, account_id, folder)?
+            {
+                let rev = flags_revs
+                    .get(&(account_id.to_owned(), all_mail.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                let mut stmt = conn.prepare_cached(
+                    "SELECT summary, date, uid FROM mail_index
+                     WHERE account_id = ?1 AND folder = ?2 AND uid_validity = ?3
+                       AND gm_labels != ''
+                       AND EXISTS (SELECT 1 FROM json_each(gm_labels) WHERE value = ?4)
+                     ORDER BY date DESC, uid DESC",
+                )?;
+                let rows = stmt
+                    .query_map(params![account_id, all_mail, all_uv, label], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, u32>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                (Some((all_mail, all_uv, rows)), None, rev)
+            } else {
+                let ready = Self::headers_ready(meta.as_ref());
+                if !ready {
+                    return Ok(None);
+                }
+                let validity = meta.map(|(v, _, _, _)| v).unwrap_or(0);
+                let rev = flags_revs
+                    .get(&(account_id.to_owned(), folder.to_owned()))
+                    .copied()
+                    .unwrap_or(0);
+                let rows: Vec<(String, u32)> = if validity > 0 {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT summary, uid_validity FROM mail_index
+                         WHERE account_id = ?1 AND folder = ?2 AND uid_validity = ?3
+                         ORDER BY date DESC, uid DESC",
+                    )?;
+                    stmt.query_map(params![account_id, folder, validity], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                } else {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT summary, uid_validity FROM mail_index
+                         WHERE account_id = ?1 AND folder = ?2
+                         ORDER BY date DESC, uid DESC",
+                    )?;
+                    stmt.query_map(params![account_id, folder], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                (None, Some(rows), rev)
+            }
+        };
+
+        if let Some((all_mail, all_uv, rows)) = raw_gmail {
+            let mut items = Vec::with_capacity(rows.len());
+            for (json, date, uid) in rows {
                 if let Ok(mut summary) = serde_json::from_str::<Summary>(&json) {
                     query::stamp(&mut summary, account_id, all_uv);
                     summary.folder = all_mail.clone();
@@ -749,26 +834,10 @@ impl SearchIndex {
             }
             return Ok(Some((items, rev)));
         }
-
-        if !Self::headers_ready(meta.as_ref()) {
-            return Ok(None);
-        }
-        let rev = flags_revs
-            .get(&(account_id.to_owned(), folder.to_owned()))
-            .copied()
-            .unwrap_or(0);
-        let mut stmt = conn.prepare(
-            "SELECT summary,uid_validity FROM mail_index
-             WHERE account_id = ?1 AND folder = ?2
-             ORDER BY date DESC, uid DESC",
-        )?;
-        let rows = stmt.query_map(params![account_id, folder], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
-        })?;
-        let mut items = Vec::new();
-        for row in rows {
+        let rows = raw_plain.unwrap_or_default();
+        let mut items = Vec::with_capacity(rows.len());
+        for (json, validity) in rows {
             // 索引内容损坏时跳过这一封，不影响其他邮件
-            let (json, validity) = row?;
             if let Ok(mut summary) = serde_json::from_str::<Summary>(&json) {
                 query::stamp(&mut summary, account_id, validity);
                 items.push(summary);
@@ -1463,7 +1532,7 @@ async fn index_summaries<T, F>(
     run: &mut Run,
     progress: &mut Progress,
     report: &mut F,
-) -> Result<()>
+) -> Result<bool>
 where
     T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
     F: FnMut(&Progress),
@@ -1480,13 +1549,22 @@ where
     let stored_set: HashSet<u32> = index.stored_uids(account_id, folder)?.into_iter().collect();
 
     let stale: Vec<u32> = stored_set.difference(&all_set).copied().collect();
-    pass.write(|index| {
-        let conn = index.lock();
-        for uid in &stale {
-            conn.execute("DELETE FROM mail_index WHERE account_id=?1 AND folder=?2 AND uid=?3 AND uid_validity=?4", params![account_id, folder, uid, uid_validity])?;
-        }
-        Ok(())
-    })?;
+    if !stale.is_empty() {
+        pass.write(|index| {
+            let mut conn = index.lock();
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "DELETE FROM mail_index WHERE account_id=?1 AND folder=?2 AND uid=?3 AND uid_validity=?4",
+                )?;
+                for uid in &stale {
+                    stmt.execute(params![account_id, folder, uid, uid_validity])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
+    }
 
     // 摘要阶段：从最新和最旧两端交替，两端都能较快搜到。
     let mut missing: Vec<u32> = all_set.difference(&stored_set).copied().collect();
@@ -1567,8 +1645,9 @@ where
         report(progress);
     }
 
-    refresh_flags(session, pass, account_id, folder, uid_validity, caps).await?;
-    Ok(())
+    let flags_applied =
+        refresh_flags(session, pass, account_id, folder, uid_validity, caps).await?;
+    Ok(flags_applied)
 }
 
 fn parse_storage_namespace(storage: &str) -> (&str, u64) {
@@ -1591,18 +1670,38 @@ async fn refresh_flags<T>(
     folder: &str,
     uid_validity: u32,
     caps: imap::ServerCaps,
-) -> Result<()>
+) -> Result<bool>
 where
     T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
 {
-    let flag_caps = imap::ServerCaps {
-        condstore: false,
-        ..caps
+    let old_modseq: u64 = if caps.condstore {
+        pass.index
+            .lock()
+            .query_row(
+                "SELECT highest_modseq FROM mail_index_meta WHERE account_id=?1 AND folder=?2 AND uid_validity=?3",
+                params![account_id, folder, uid_validity],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0)
+    } else {
+        0
     };
-    if let Ok(flags) = imap::fetch_flags_with_caps(session, "1:*", flag_caps, None).await {
-        let _ = pass.write_flag_states(account_id, folder, uid_validity, &flags)?;
+    let (flag_caps, since) = if caps.condstore && old_modseq > 0 {
+        (caps, Some(old_modseq))
+    } else {
+        (
+            imap::ServerCaps {
+                condstore: false,
+                ..caps
+            },
+            None,
+        )
+    };
+    if let Ok(flags) = imap::fetch_flags_with_caps(session, "1:*", flag_caps, since).await {
+        return pass.write_flag_states(account_id, folder, uid_validity, &flags);
     }
-    Ok(())
+    Ok(false)
 }
 
 async fn index_pass<T, L, LFut, F>(
@@ -1642,7 +1741,7 @@ where
     progress.error = None;
     report(&progress);
 
-    index_summaries(
+    let flags_applied = index_summaries(
         session,
         index,
         account_id,
@@ -1655,6 +1754,7 @@ where
         report,
     )
     .await?;
+    let next_modseq = flags_applied.then_some(selected.highest_modseq).flatten();
 
     // 阶段二：正文开头。优先直接复用本地已缓存完整原文（零网络往返），仅对缺失项走 IMAP。
     let pending = index.uids_without_body(account_id, folder)?;
@@ -1770,7 +1870,7 @@ where
                 progress.total,
                 progress.body_indexed,
                 selected.uid_next,
-                selected.highest_modseq,
+                next_modseq,
             )
         })?;
         report(&progress);
@@ -1791,7 +1891,7 @@ where
             progress.total,
             progress.body_indexed,
             selected.uid_next,
-            selected.highest_modseq,
+            next_modseq,
         )
     })?;
     report(&progress);
@@ -1878,7 +1978,7 @@ where
     progress.running = true;
     progress.complete = false;
     progress.error = None;
-    index_summaries(
+    let flags_applied = index_summaries(
         session,
         index,
         account_id,
@@ -1900,6 +2000,7 @@ where
     // 用户搜索这个文件夹时再补正文
     let complete = progress.total == 0;
     progress.complete = complete;
+    let next_modseq = flags_applied.then_some(selected.highest_modseq).flatten();
     pass.write(|index| {
         index.save_meta_with_cursors(
             account_id,
@@ -1910,7 +2011,7 @@ where
             progress.total,
             progress.body_indexed,
             selected.uid_next,
-            selected.highest_modseq,
+            next_modseq,
         )
     })?;
     pass.write(|_| Ok(progress))

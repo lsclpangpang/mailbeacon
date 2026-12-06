@@ -734,47 +734,53 @@ pub fn compose_recovery_list(
 }
 
 #[tauri::command]
-pub fn compose_recovery_restore(
-    state: tauri::State<'_, crate::AppState>,
+pub async fn compose_recovery_restore(
+    app: tauri::AppHandle,
     session_id: String,
 ) -> crate::CmdResult<Value> {
-    let sends = state.send_records.as_ref().map_err(Clone::clone)?;
-    let record = state
-        .compose_recovery
-        .restore_editable(&session_id, sends, &state.outbox)
-        .map_err(crate::err)?;
-    state
-        .configured_account(record.draft["accountId"].as_str().unwrap_or_default())
-        .map_err(crate::err)?;
-    let decoded: Vec<_> = record
-        .attachments
-        .iter()
-        .map(|a| {
-            state
-                .compose_recovery
-                .attachment_bytes(a)
-                .map(|data| (a, data))
-        })
-        .collect::<Result<_>>()
-        .map_err(crate::err)?;
-    let picked: Vec<_> = decoded
-        .into_iter()
-        .map(|(a, data)| {
-            state
-                .attachments
-                .register_bytes(a.name.clone(), a.content_type.clone(), data)
-        })
-        .collect();
-    let mut draft = record.draft;
-    draft["attachments"] = Value::Array(
-        picked
+    tokio::task::spawn_blocking(move || {
+        use tauri::Manager;
+        let state = app.state::<crate::AppState>();
+        let sends = state.send_records.as_ref().map_err(Clone::clone)?;
+        let record = state
+            .compose_recovery
+            .restore_editable(&session_id, sends, &state.outbox)
+            .map_err(crate::err)?;
+        state
+            .configured_account(record.draft["accountId"].as_str().unwrap_or_default())
+            .map_err(crate::err)?;
+        let decoded: Vec<_> = record
+            .attachments
             .iter()
-            .map(|p| serde_json::json!({"kind":"file","token":p.token}))
-            .collect(),
-    );
-    Ok(
-        serde_json::json!({"sessionId":record.session_id,"revision":record.revision,"draft":draft,"editor":record.editor,"attachments":picked}),
-    )
+            .map(|a| {
+                state
+                    .compose_recovery
+                    .attachment_bytes(a)
+                    .map(|data| (a, data))
+            })
+            .collect::<Result<_>>()
+            .map_err(crate::err)?;
+        let picked: Vec<_> = decoded
+            .into_iter()
+            .map(|(a, data)| {
+                state
+                    .attachments
+                    .register_bytes(a.name.clone(), a.content_type.clone(), data)
+            })
+            .collect();
+        let mut draft = record.draft;
+        draft["attachments"] = Value::Array(
+            picked
+                .iter()
+                .map(|p| serde_json::json!({"kind":"file","token":p.token}))
+                .collect(),
+        );
+        Ok(
+            serde_json::json!({"sessionId":record.session_id,"revision":record.revision,"draft":draft,"editor":record.editor,"attachments":picked}),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

@@ -75,119 +75,145 @@ fn resolve_targets(
 
 /// Read saved definitions and explain invalid current scope without changing persisted rules.
 #[tauri::command]
-pub fn list_saved_views(state: State<'_, AppState>) -> CmdResult<Vec<saved_views::SavedView>> {
-    let mut views = state
-        .search_index()
-        .and_then(|i| i.saved_views())
-        .map_err(err)?;
-    for view in &mut views {
-        if view.repair_reason.is_none() {
-            if let Ok(spec) = serde_json::from_value::<SearchSpec>(view.spec.clone()) {
-                view.repair_reason = resolve_targets(&state, &spec).err().map(|e| e.to_string());
+pub async fn list_saved_views(app: AppHandle) -> CmdResult<Vec<saved_views::SavedView>> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut views = state
+            .search_index()
+            .and_then(|i| i.saved_views())
+            .map_err(err)?;
+        for view in &mut views {
+            if view.repair_reason.is_none() {
+                if let Ok(spec) = serde_json::from_value::<SearchSpec>(view.spec.clone()) {
+                    view.repair_reason =
+                        resolve_targets(&state, &spec).err().map(|e| e.to_string());
+                }
             }
         }
-    }
-    Ok(views)
+        Ok(views)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Save the explicitly supplied condition set; transient query changes never call this implicitly.
 #[tauri::command]
-pub fn save_saved_view(
-    state: State<'_, AppState>,
+pub async fn save_saved_view(
+    app: AppHandle,
     id: Option<String>,
     name: String,
     position: i64,
     spec: serde_json::Value,
     expected_revision: Option<u64>,
 ) -> CmdResult<saved_views::SavedView> {
-    let parsed: SearchSpec = serde_json::from_value(spec.clone()).map_err(|e| e.to_string())?;
-    resolve_targets(&state, &parsed).map_err(err)?;
-    state
-        .search_index()
-        .and_then(|i| i.save_view(id, name, position, spec, expected_revision))
-        .map_err(err)
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let parsed: SearchSpec = serde_json::from_value(spec.clone()).map_err(|e| e.to_string())?;
+        resolve_targets(&state, &parsed).map_err(err)?;
+        state
+            .search_index()
+            .and_then(|i| i.save_view(id, name, position, spec, expected_revision))
+            .map_err(err)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Delete only the named saved definition at the expected revision.
 #[tauri::command]
-pub fn delete_saved_view(
-    state: State<'_, AppState>,
+pub async fn delete_saved_view(
+    app: AppHandle,
     id: String,
     expected_revision: u64,
 ) -> CmdResult<()> {
-    state
-        .search_index()
-        .and_then(|i| i.delete_view(&id, expected_revision))
-        .map_err(err)
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state
+            .search_index()
+            .and_then(|i| i.delete_view(&id, expected_revision))
+            .map_err(err)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Execute saved or temporary rules including empty-keyword queries and stable pagination.
 #[tauri::command]
-pub fn search_saved_view(
-    state: State<'_, AppState>,
+pub async fn search_saved_view(
     app: AppHandle,
     id: Option<String>,
     spec: Option<SearchSpec>,
     cursor: Option<String>,
 ) -> CmdResult<SearchResponse> {
-    let index = state.search_index().map_err(err)?;
-    let spec = match spec {
-        Some(s) => s,
-        None => {
-            let id = id.ok_or("请选择一个智能文件夹或明确查询条件")?;
-            let view = index
-                .saved_views()
-                .map_err(err)?
-                .into_iter()
-                .find(|v| v.id == id)
-                .ok_or("智能文件夹已删除")?;
-            serde_json::from_value(view.spec).map_err(|e| format!("规则需要修复：{e}"))?
-        }
-    };
-    let (targets, incomplete) = resolve_targets(&state, &spec).map_err(err)?;
-    let request = spec.request(targets.clone(), cursor).map_err(err)?;
-    let mut page = index.search_page(&request).map_err(err)?;
-    for target in &targets {
-        if let Err(error) = state.ensure_search_index(&app, &target.account_id, &target.folder) {
-            if let Some(c) = page
-                .coverage
-                .iter_mut()
-                .find(|c| c.account_id == target.account_id && c.folder == target.folder)
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let index = state.search_index().map_err(err)?;
+        let spec = match spec {
+            Some(s) => s,
+            None => {
+                let id = id.ok_or("请选择一个智能文件夹或明确查询条件")?;
+                let view = index
+                    .saved_views()
+                    .map_err(err)?
+                    .into_iter()
+                    .find(|v| v.id == id)
+                    .ok_or("智能文件夹已删除")?;
+                serde_json::from_value(view.spec).map_err(|e| format!("规则需要修复：{e}"))?
+            }
+        };
+        let (targets, incomplete) = resolve_targets(&state, &spec).map_err(err)?;
+        let request = spec.request(targets.clone(), cursor).map_err(err)?;
+        let mut page = index.search_page(&request).map_err(err)?;
+        for target in &targets {
+            if let Err(error) = state.ensure_search_index(&app, &target.account_id, &target.folder)
             {
-                c.error = Some(error.to_string());
+                if let Some(c) = page
+                    .coverage
+                    .iter_mut()
+                    .find(|c| c.account_id == target.account_id && c.folder == target.folder)
+                {
+                    c.error = Some(error.to_string());
+                }
             }
         }
-    }
-    Ok(SearchResponse {
-        page,
-        catalog_incomplete: incomplete,
+        Ok(SearchResponse {
+            page,
+            catalog_incomplete: incomplete,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Enumerate metadata without fetching bodies; an empty explicit target list means all current IMAP accounts.
 #[tauri::command]
-pub fn list_attachments(
-    state: State<'_, AppState>,
+pub async fn list_attachments(
+    app: AppHandle,
     mut input: attachment_index::Query,
 ) -> CmdResult<attachment_index::Page> {
-    let spec = SearchSpec {
-        scope: if input.targets.is_empty() {
-            "all"
-        } else {
-            "fixed"
-        }
-        .into(),
-        targets: input.targets.clone(),
-        ..Default::default()
-    };
-    let (targets, incomplete) = resolve_targets(&state, &spec).map_err(err)?;
-    input.targets = targets;
-    let mut page = state
-        .search_index()
-        .and_then(|i| i.attachment_page(&input))
-        .map_err(err)?;
-    page.catalog_incomplete = incomplete;
-    Ok(page)
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let spec = SearchSpec {
+            scope: if input.targets.is_empty() {
+                "all"
+            } else {
+                "fixed"
+            }
+            .into(),
+            targets: input.targets.clone(),
+            ..Default::default()
+        };
+        let (targets, incomplete) = resolve_targets(&state, &spec).map_err(err)?;
+        input.targets = targets;
+        let mut page = state
+            .search_index()
+            .and_then(|i| i.attachment_page(&input))
+            .map_err(err)?;
+        page.catalog_incomplete = incomplete;
+        Ok(page)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 async fn read_source(

@@ -91,101 +91,101 @@ fn scoped_folders(
 }
 
 #[tauri::command]
-pub fn search_mail(
-    state: State<'_, AppState>,
-    app: AppHandle,
-    input: SearchInput,
-) -> CmdResult<SearchResponse> {
-    let index = state.search_index().map_err(err)?;
-    if input.scope == "account" && input.account_id.is_none() {
-        return Err("请先选择一个邮箱账户".into());
-    }
-    let accounts: Vec<_> = state
-        .store
-        .lock()
-        .unwrap()
-        .accounts
-        .iter()
-        .filter(|a| input.scope == "all" || input.account_id.as_ref().is_none_or(|id| id == &a.id))
-        .cloned()
-        .collect();
-    let mut targets = Vec::new();
-    let mut incomplete = Vec::new();
-    for acct in accounts {
-        if acct.receive_protocol == config::ReceiveProtocol::Pop3 {
-            incomplete.push(format!("{}：POP3 请在收件箱单独搜索", acct.email));
-            continue;
+pub async fn search_mail(app: AppHandle, input: SearchInput) -> CmdResult<SearchResponse> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let index = state.search_index().map_err(err)?;
+        if input.scope == "account" && input.account_id.is_none() {
+            return Err("请先选择一个邮箱账户".into());
         }
-        let folders = state
-            .folders
+        let accounts: Vec<_> = state
+            .store
             .lock()
             .unwrap()
-            .get(&acct.id)
+            .accounts
+            .iter()
+            .filter(|a| {
+                input.scope == "all" || input.account_id.as_ref().is_none_or(|id| id == &a.id)
+            })
             .cloned()
-            .unwrap_or(
-                index
+            .collect();
+        let mut targets = Vec::new();
+        let mut incomplete = Vec::new();
+        for acct in accounts {
+            if acct.receive_protocol == config::ReceiveProtocol::Pop3 {
+                incomplete.push(format!("{}：POP3 请在收件箱单独搜索", acct.email));
+                continue;
+            }
+            let cached_folders = state.folders.lock().unwrap().get(&acct.id).cloned();
+            let folders = match cached_folders {
+                Some(f) => f,
+                None => index
                     .saved_folders(&acct.id, acct.receive_epoch)
                     .map_err(err)?,
-            );
-        if (input.scope != "folder" || matches!(input.folder.as_str(), "__sent" | "__drafts"))
-            && !index
-                .has_folder_catalog(&acct.id, acct.receive_epoch)
-                .map_err(err)?
-        {
-            incomplete.push(format!("{}：文件夹列表尚未完整同步", acct.email));
-        }
-        if input.scope == "folder" && input.folder == "__drafts" {
-            incomplete.push(format!(
-                "{}：仅搜索服务器草稿；本地草稿可在草稿列表查看",
-                acct.email
-            ));
-        }
-        for folder in scoped_folders(
-            &input.scope,
-            &input.folder,
-            input.include_excluded,
-            &folders,
-        )
-        .map_err(err)?
-        {
-            targets.push(SearchTarget {
-                account_id: acct.id.clone(),
-                receive_epoch: acct.receive_epoch,
-                folder,
-            });
-        }
-    }
-    let request = SearchRequest {
-        query: input.query,
-        targets: targets.clone(),
-        unread_only: input.unread_only,
-        flagged_only: input.flagged_only,
-        attachment_only: input.attachment_only,
-        sender: input.sender,
-        after: input.after,
-        before: input.before,
-        cursor: input.cursor,
-        page_size: 100,
-        sort: "dateDesc".into(),
-    };
-    let mut page = index.search_page(&request).map_err(err)?;
-    // Return the local page immediately. Network jobs only update coverage after completion.
-    for target in &targets {
-        if let Err(error) = state.ensure_search_index(&app, &target.account_id, &target.folder) {
-            if let Some(c) = page
-                .coverage
-                .iter_mut()
-                .find(|c| c.account_id == target.account_id && c.folder == target.folder)
+            };
+            if (input.scope != "folder" || matches!(input.folder.as_str(), "__sent" | "__drafts"))
+                && !index
+                    .has_folder_catalog(&acct.id, acct.receive_epoch)
+                    .map_err(err)?
             {
-                c.error = Some(error.to_string());
+                incomplete.push(format!("{}：文件夹列表尚未完整同步", acct.email));
+            }
+            if input.scope == "folder" && input.folder == "__drafts" {
+                incomplete.push(format!(
+                    "{}：仅搜索服务器草稿；本地草稿可在草稿列表查看",
+                    acct.email
+                ));
+            }
+            for folder in scoped_folders(
+                &input.scope,
+                &input.folder,
+                input.include_excluded,
+                &folders,
+            )
+            .map_err(err)?
+            {
+                targets.push(SearchTarget {
+                    account_id: acct.id.clone(),
+                    receive_epoch: acct.receive_epoch,
+                    folder,
+                });
             }
         }
-    }
-    enrich_local_bodies(&state, &app, targets);
-    Ok(SearchResponse {
-        page,
-        catalog_incomplete: incomplete,
+        let request = SearchRequest {
+            query: input.query,
+            targets: targets.clone(),
+            unread_only: input.unread_only,
+            flagged_only: input.flagged_only,
+            attachment_only: input.attachment_only,
+            sender: input.sender,
+            after: input.after,
+            before: input.before,
+            cursor: input.cursor,
+            page_size: 100,
+            sort: "dateDesc".into(),
+        };
+        let mut page = index.search_page(&request).map_err(err)?;
+        // Return the local page immediately. Network jobs only update coverage after completion.
+        for target in &targets {
+            if let Err(error) = state.ensure_search_index(&app, &target.account_id, &target.folder)
+            {
+                if let Some(c) = page
+                    .coverage
+                    .iter_mut()
+                    .find(|c| c.account_id == target.account_id && c.folder == target.folder)
+                {
+                    c.error = Some(error.to_string());
+                }
+            }
+        }
+        enrich_local_bodies(&state, &app, targets);
+        Ok(SearchResponse {
+            page,
+            catalog_incomplete: incomplete,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 static LOCAL_INDEX: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -203,7 +203,12 @@ fn enrich_local_bodies(state: &AppState, app: &AppHandle, targets: Vec<SearchTar
         let per_folder = (80 / targets.len().max(1)).max(1);
         let mut updated = false;
         for target in targets {
-            let Ok(sources) = index.incomplete_references(&target, per_folder) else {
+            let idx = index.clone();
+            let tgt = target.clone();
+            let Ok(Ok(sources)) =
+                tokio::task::spawn_blocking(move || idx.incomplete_references(&tgt, per_folder))
+                    .await
+            else {
                 continue;
             };
             for source in sources {
@@ -227,8 +232,17 @@ fn enrich_local_bodies(state: &AppState, app: &AppHandle, targets: Vec<SearchTar
                     source.uid,
                 );
                 if let Some((raw, _)) = cached_body(&cache, &key).await {
-                    updated |= index.index_full_body(&source, &raw).is_ok();
-                    let _ = index.mark_local_checked(&source);
+                    let idx = index.clone();
+                    let src = source.clone();
+                    if let Ok(ok) = tokio::task::spawn_blocking(move || {
+                        let ok = idx.index_full_body(&src, &raw).is_ok();
+                        let _ = idx.mark_local_checked(&src);
+                        ok
+                    })
+                    .await
+                    {
+                        updated |= ok;
+                    }
                 }
             }
         }
@@ -239,45 +253,52 @@ fn enrich_local_bodies(state: &AppState, app: &AppHandle, targets: Vec<SearchTar
 }
 
 #[tauri::command]
-pub fn list_saved_folders(
-    state: State<'_, AppState>,
-    account_id: String,
-) -> CmdResult<Vec<Folder>> {
-    let acct = state.configured_account(&account_id).map_err(err)?;
-    if acct.receive_protocol == config::ReceiveProtocol::Pop3 {
-        return Ok(Vec::new());
-    }
-    state
-        .search_index()
-        .and_then(|i| i.saved_folders(&account_id, acct.receive_epoch))
-        .map_err(err)
+pub async fn list_saved_folders(app: AppHandle, account_id: String) -> CmdResult<Vec<Folder>> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let acct = state.configured_account(&account_id).map_err(err)?;
+        if acct.receive_protocol == config::ReceiveProtocol::Pop3 {
+            return Ok(Vec::new());
+        }
+        state
+            .search_index()
+            .and_then(|i| i.saved_folders(&account_id, acct.receive_epoch))
+            .map_err(err)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn list_saved_messages(
-    state: State<'_, AppState>,
+pub async fn list_saved_messages(
+    app: AppHandle,
     account_id: String,
     folder: String,
     cursor: Option<String>,
 ) -> CmdResult<search_index::SnapshotPage> {
-    let acct = state.configured_account(&account_id).map_err(err)?;
-    if acct.receive_protocol == config::ReceiveProtocol::Pop3 {
-        return Err("POP3 邮件暂不支持跨重启离线列表".into());
-    }
-    state
-        .search_index()
-        .and_then(|index| {
-            index.snapshot_page(
-                &SearchTarget {
-                    account_id,
-                    receive_epoch: acct.receive_epoch,
-                    folder,
-                },
-                cursor,
-                100,
-            )
-        })
-        .map_err(err)
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let acct = state.configured_account(&account_id).map_err(err)?;
+        if acct.receive_protocol == config::ReceiveProtocol::Pop3 {
+            return Err("POP3 邮件暂不支持跨重启离线列表".into());
+        }
+        state
+            .search_index()
+            .and_then(|index| {
+                index.snapshot_page(
+                    &SearchTarget {
+                        account_id,
+                        receive_epoch: acct.receive_epoch,
+                        folder,
+                    },
+                    cursor,
+                    100,
+                )
+            })
+            .map_err(err)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -338,11 +359,12 @@ pub async fn get_message_ref(
         source.uid,
     );
     let mut local_hit = None;
+    let has_cached_view = state.bodies.lock().unwrap().get_view(&local_key).is_some();
     if let Some((raw, date)) = CACHE_WRITE_TICKET
         .scope(cache_ticket.clone(), cached_body(&state.bodies, &local_key))
         .await
     {
-        if offline::validate_cached_body(&raw).is_ok() {
+        if has_cached_view || offline::validate_cached_body(&raw).is_ok() {
             local_hit = Some((raw, date));
         } else {
             forget_corrupt_body(&state.bodies, &local_key, raw).await;
@@ -375,9 +397,15 @@ pub async fn get_message_ref(
             )
             .map_err(err)?;
         state.remember_body_validity(&source.account_id, &source.folder, source.uid_validity);
-        let message =
-            crate::parse_or_cached_view(&state.bodies, &local_key, &raw, date, source.uid_validity)
-                .map_err(err)?;
+        let message = crate::parse_or_cached_view_async(
+            state.bodies.clone(),
+            local_key.clone(),
+            raw.clone(),
+            date,
+            source.uid_validity,
+        )
+        .await
+        .map_err(err)?;
         let (marked, rev, gm_msgid) = commit_post_read(
             &state,
             &app,

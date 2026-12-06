@@ -149,6 +149,96 @@ fn validate_connect_inputs(
 }
 
 /// 建立到目标主机的 TCP 连接：未启用代理时直连，启用代理时经 SOCKS5 或 HTTP CONNECT 建立隧道。
+/// RFC 8305 Happy Eyeballs：并发交错竞速 IPv6 与 IPv4 候选地址（间隔 250ms），
+/// 避免 IPv6 黑洞网络下每次直连白等 20 秒超时。
+async fn connect_happy_eyeballs(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    let resolved: Vec<std::net::SocketAddr> =
+        tokio::net::lookup_host((host, port)).await?.collect();
+    if resolved.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "DNS 未返回可用地址",
+        ));
+    }
+    if resolved.len() == 1 {
+        return TcpStream::connect(resolved[0]).await;
+    }
+    let mut v6 = Vec::new();
+    let mut v4 = Vec::new();
+    for addr in resolved {
+        if addr.is_ipv6() {
+            v6.push(addr);
+        } else {
+            v4.push(addr);
+        }
+    }
+    let mut ordered = Vec::with_capacity(v6.len() + v4.len());
+    let (mut i6, mut i4) = (0, 0);
+    while i6 < v6.len() || i4 < v4.len() {
+        if i6 < v6.len() {
+            ordered.push(v6[i6]);
+            i6 += 1;
+        }
+        if i4 < v4.len() {
+            ordered.push(v4[i4]);
+            i4 += 1;
+        }
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    let mut next_idx = 0usize;
+    let mut last_err: Option<std::io::Error> = None;
+
+    set.spawn(TcpStream::connect(ordered[next_idx]));
+    next_idx += 1;
+    let mut next_attempt_at = tokio::time::Instant::now() + Duration::from_millis(250);
+
+    while !set.is_empty() {
+        if next_idx < ordered.len() {
+            tokio::select! {
+                res = set.join_next() => {
+                    match res {
+                        Some(Ok(Ok(stream))) => return Ok(stream),
+                        Some(Ok(Err(e))) => {
+                            last_err = Some(e);
+                            if set.is_empty() && next_idx < ordered.len() {
+                                set.spawn(TcpStream::connect(ordered[next_idx]));
+                                next_idx += 1;
+                                next_attempt_at = tokio::time::Instant::now() + Duration::from_millis(250);
+                            }
+                        }
+                        Some(Err(e)) => {
+                            last_err = Some(std::io::Error::other(e.to_string()));
+                            if set.is_empty() && next_idx < ordered.len() {
+                                set.spawn(TcpStream::connect(ordered[next_idx]));
+                                next_idx += 1;
+                                next_attempt_at = tokio::time::Instant::now() + Duration::from_millis(250);
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                _ = tokio::time::sleep_until(next_attempt_at) => {
+                    set.spawn(TcpStream::connect(ordered[next_idx]));
+                    next_idx += 1;
+                    next_attempt_at = tokio::time::Instant::now() + Duration::from_millis(250);
+                }
+            }
+        } else {
+            match set.join_next().await {
+                Some(Ok(Ok(stream))) => return Ok(stream),
+                Some(Ok(Err(e))) => last_err = Some(e),
+                Some(Err(e)) => last_err = Some(std::io::Error::other(e.to_string())),
+                None => break,
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "无法连接目标服务器")
+    }))
+}
+
 pub async fn connect_tcp(
     proxy: Option<&ProxyConfig>,
     proxy_password: Option<&str>,
@@ -169,7 +259,7 @@ pub async fn connect_tcp(
         if target_port == 0 {
             anyhow::bail!("目标服务器端口无效");
         }
-        let tcp = timeout(op_timeout, TcpStream::connect((dial_host, target_port)))
+        let tcp = timeout(op_timeout, connect_happy_eyeballs(dial_host, target_port))
             .await
             .context("连接服务器超时")?
             .with_context(|| format!("无法连接 {target_host}"))?;
