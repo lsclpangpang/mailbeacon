@@ -146,6 +146,7 @@ pub(super) fn init(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS mail_index_gm_msgid ON mail_index(account_id,gm_msgid) WHERE gm_msgid != '';
         CREATE INDEX IF NOT EXISTS mail_index_message_id ON mail_index(account_id,message_id) WHERE message_id != '';
         CREATE INDEX IF NOT EXISTS mail_index_flags_view ON mail_index(account_id,folder,uid_validity,seen,flagged,date DESC,uid DESC);
+        CREATE INDEX IF NOT EXISTS mail_index_incomplete_body ON mail_index(account_id,folder,local_checked,date DESC,uid DESC) WHERE body_coverage != 'full';
         CREATE TABLE IF NOT EXISTS mail_pending_flags (
             account_id TEXT NOT NULL,
             folder TEXT NOT NULL,
@@ -224,6 +225,35 @@ pub(super) fn init(conn: &Connection) -> Result<()> {
                     ELSE ''
                 END;
              INSERT OR IGNORE INTO productivity_migrations VALUES ('mail-index-unified-v1');",
+        )?;
+    }
+    migration.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS mail_index_fts USING fts5(
+            haystack,
+            content='mail_index',
+            content_rowid='rowid',
+            tokenize='trigram'
+        );
+        CREATE TRIGGER IF NOT EXISTS mail_index_fts_ai AFTER INSERT ON mail_index BEGIN
+            INSERT INTO mail_index_fts(rowid, haystack) VALUES (NEW.rowid, NEW.haystack);
+        END;
+        CREATE TRIGGER IF NOT EXISTS mail_index_fts_ad AFTER DELETE ON mail_index BEGIN
+            INSERT INTO mail_index_fts(mail_index_fts, rowid, haystack) VALUES('delete', OLD.rowid, OLD.haystack);
+        END;
+        CREATE TRIGGER IF NOT EXISTS mail_index_fts_au AFTER UPDATE OF haystack ON mail_index BEGIN
+            INSERT INTO mail_index_fts(mail_index_fts, rowid, haystack) VALUES('delete', OLD.rowid, OLD.haystack);
+            INSERT INTO mail_index_fts(rowid, haystack) VALUES (NEW.rowid, NEW.haystack);
+        END;",
+    )?;
+    let fts_ready: bool = migration.query_row(
+        "SELECT EXISTS(SELECT 1 FROM productivity_migrations WHERE name='mail-index-fts5-v1')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !fts_ready {
+        migration.execute_batch(
+            "INSERT INTO mail_index_fts(mail_index_fts) VALUES('rebuild');
+             INSERT OR IGNORE INTO productivity_migrations VALUES ('mail-index-fts5-v1');",
         )?;
     }
     migration.commit()?;
@@ -558,7 +588,7 @@ impl SearchIndex {
     pub fn snapshot_reference(&self, source: &MessageRef) -> Result<(Option<i64>, bool)> {
         source.validate()?;
         let key = namespace(&source.account_id, source.receive_epoch);
-        let conn = self.lock();
+        let conn = self.read_lock();
         let row:Option<(Option<i64>,String)>=conn.query_row("SELECT m.updated_at,i.body_coverage FROM mail_index i JOIN mail_index_meta m ON i.account_id=m.account_id AND i.folder=m.folder AND i.uid_validity=m.uid_validity WHERE i.account_id=?1 AND i.folder=?2 AND i.uid_validity=?3 AND i.uid=?4",params![key,source.folder,source.uid_validity,source.uid],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         row.map(|(at, coverage)| (at, coverage == "full"))
             .ok_or_else(|| anyhow::anyhow!("该邮件的本地快照身份无法确认，请联网刷新后重试"))
@@ -674,9 +704,10 @@ impl SearchIndex {
         let storage = namespace(&target.account_id, target.receive_epoch);
         // Respect lock order: flags_revisions -> revisions -> conn.
         let flags_revs = self.flags_revisions.lock().unwrap();
-        // Coverage and rows share the same lock: a generation change cannot mix an
-        // old cursor's identity with a replacement mailbox's summaries.
-        let conn = self.lock();
+        // WAL 独立读连接开启只读事务，确保单次分页内 meta、coverage 与行集合共享同一快照。
+        let conn = self.read_lock();
+        let tx = conn.unchecked_transaction()?;
+        let conn: &Connection = &tx;
 
         if let Some((all_mail, all_uv, label)) =
             gmail_projection_for_folder_conn(&conn, &storage, &target.folder)?
@@ -952,7 +983,9 @@ impl SearchIndex {
             ring::digest::digest(&ring::digest::SHA256, &serde_json::to_vec(&normalized)?).as_ref(),
         );
         let flags_revs = self.flags_revisions.lock().unwrap();
-        let conn = self.lock();
+        let conn = self.read_lock();
+        let tx = conn.unchecked_transaction()?;
+        let conn: &Connection = &tx;
         let revision = conn.query_row(
             "SELECT revision FROM mail_index_revision WHERE id=1",
             [],
@@ -1023,8 +1056,20 @@ impl SearchIndex {
                 flags_revision: single_flags_rev,
             });
         }
-        let mut filter_sql = format!("WHERE ({}) AND instr(haystack,?)>0", clauses.join(" OR "));
-        values.push(normalized.query.clone().into());
+        let mut filter_sql = format!("WHERE ({})", clauses.join(" OR "));
+        if !normalized.query.is_empty() {
+            if normalized.query.chars().count() >= 3 {
+                let escaped = format!("\"{}\"", normalized.query.replace('"', "\"\""));
+                filter_sql.push_str(
+                    " AND mail_index.rowid IN (SELECT rowid FROM mail_index_fts WHERE mail_index_fts MATCH ?) AND instr(haystack,?)>0",
+                );
+                values.push(escaped.into());
+                values.push(normalized.query.clone().into());
+            } else {
+                filter_sql.push_str(" AND instr(haystack,?)>0");
+                values.push(normalized.query.clone().into());
+            }
+        }
         if normalized.unread_only {
             filter_sql.push_str(" AND seen=0");
         }
@@ -1133,6 +1178,10 @@ impl SearchIndex {
                 text.push('\n');
             }
         }
+        let hash = crate::attachment_index::raw_hash(raw);
+        let parsed_has_date = parsed.date().is_some();
+        let mut parsed_attachments =
+            crate::attachment_index::parse_from_message(source, &parsed, 0, &hash);
         let key = namespace(&source.account_id, source.receive_epoch);
         let mut conn = self.lock();
         let tx = conn.transaction()?;
@@ -1141,15 +1190,20 @@ impl SearchIndex {
             bail!("原邮件快照身份已变化，未更新索引");
         };
         let summary: Summary = serde_json::from_str(&json)?;
+        if !parsed_has_date {
+            for item in &mut parsed_attachments {
+                item.message_date = summary.date;
+            }
+        }
         tx.execute("UPDATE mail_index SET haystack=?5,has_body=1,body_coverage='full' WHERE account_id=?1 AND folder=?2 AND uid_validity=?3 AND uid=?4",params![key,source.folder,source.uid_validity,source.uid,haystack(&summary,&text)])?;
-        crate::attachment_index::replace(&tx, source, raw, summary.date)?;
+        crate::attachment_index::replace_prepared(&tx, source, &hash, &parsed_attachments)?;
         tx.commit()?;
         Ok(())
     }
 
     /// Read durable smart folder definitions without resolving them against UI selection.
     pub fn saved_views(&self) -> Result<Vec<crate::saved_views::SavedView>> {
-        crate::saved_views::list(&self.lock())
+        crate::saved_views::list(&self.read_lock())
     }
     /// Persist one explicit smart folder edit using a revision guard.
     pub fn save_view(
@@ -1205,7 +1259,7 @@ impl SearchIndex {
         &self,
         input: &crate::attachment_index::Query,
     ) -> Result<crate::attachment_index::Page> {
-        crate::attachment_index::query(&self.lock(), input)
+        crate::attachment_index::query(&self.read_lock(), input)
     }
     /// Incrementally index already-obtained complete MIME without touching server flags.
     pub fn index_attachments(&self, source: &MessageRef, raw: &[u8]) -> Result<()> {

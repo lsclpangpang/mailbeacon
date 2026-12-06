@@ -235,7 +235,9 @@
   new MutationObserver((records) => {
     if (opened && !opened.control.select.isConnected) close();
     for (const record of records) {
-      for (const node of record.addedNodes) if (node.nodeType === 1) mount(node);
+      for (const node of record.addedNodes) {
+        if (node.nodeType === 1 && !node.classList?.contains("row")) mount(node);
+      }
       const target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
       const select = target?.closest("select");
       if (select) {

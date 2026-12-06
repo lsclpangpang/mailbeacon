@@ -288,6 +288,8 @@ impl<E: std::error::Error + 'static> std::error::Error for RetireOnCancel<E> {
 pub struct AccountBgBudget {
     /// 控制该账号允许同时持有的后台 IMAP 连接总数
     pub connections: Arc<Semaphore>,
+    /// 限制长时后台任务（索引、预热）最多占用 1 个连接许可，永远为侧栏计数/freshness/delta 保留 1 个快速通道
+    pub long_tasks: Arc<Semaphore>,
     /// 串行化该账号的全文索引与列表摘要补建索引，防止双索引任务同时开两条连接
     pub index_serial: Arc<tokio::sync::Mutex<()>>,
 }
@@ -296,6 +298,7 @@ impl Default for AccountBgBudget {
     fn default() -> Self {
         Self {
             connections: Arc::new(Semaphore::new(ACCOUNT_BG_CONCURRENCY)),
+            long_tasks: Arc::new(Semaphore::new(1)),
             index_serial: Arc::default(),
         }
     }

@@ -275,7 +275,9 @@ impl SearchIndex {
         folder: &str,
     ) -> Result<FolderCounts> {
         let key = namespace(account, epoch);
-        let conn = self.lock();
+        let conn = self.read_lock();
+        let tx = conn.unchecked_transaction()?;
+        let conn: &Connection = &tx;
         let meta: Option<(u32, bool, u64, u64, i64)> = conn
             .query_row(
                 "SELECT uid_validity,complete!=0,total,indexed,updated_at FROM mail_index_meta WHERE account_id=?1 AND folder=?2 AND uid_validity>0",
@@ -417,7 +419,9 @@ impl SearchIndex {
         epoch: u64,
     ) -> Result<Option<(Count, Count)>> {
         let key = namespace(account, epoch);
-        let conn = self.lock();
+        let conn = self.read_lock();
+        let tx = conn.unchecked_transaction()?;
+        let conn: &Connection = &tx;
         let Some((all_mail, all_uv)) = query::gmail_all_mail_source_conn(&conn, &key)? else {
             return Ok(None);
         };

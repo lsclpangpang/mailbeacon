@@ -917,7 +917,8 @@ async fn serve(stream: DuplexStream, state: Shared) {
             }
             format!("{out}{tag} OK fetched\r\n")
         } else if upper.starts_with("UID FETCH") {
-            let header_only = upper.contains("BODY.PEEK[HEADER]");
+            let header_only =
+                upper.contains("BODY.PEEK[HEADER]") || upper.contains("BODY.PEEK[HEADER.FIELDS");
             let want_gm_msgid = upper.contains("X-GM-MSGID");
             let want_gm_thrid = upper.contains("X-GM-THRID");
             let want_gm_labels = upper.contains("X-GM-LABELS");

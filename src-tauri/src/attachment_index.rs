@@ -105,6 +105,7 @@ pub fn init(conn: &Connection) -> Result<()> {
       storage_account TEXT NOT NULL,folder TEXT NOT NULL,uid_validity INTEGER NOT NULL,uid INTEGER NOT NULL,
       raw_hash TEXT NOT NULL,parser_version INTEGER NOT NULL,
       PRIMARY KEY(storage_account,folder,uid_validity,uid));
+      CREATE INDEX IF NOT EXISTS attachment_metadata_source ON attachment_metadata(storage_account,folder,uid_validity,uid);
       CREATE TABLE IF NOT EXISTS attachment_revision (id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL);
       INSERT OR IGNORE INTO attachment_revision VALUES(1,0);
       CREATE TRIGGER IF NOT EXISTS attachment_mail_removed AFTER DELETE ON mail_index BEGIN
@@ -132,6 +133,16 @@ fn parse_with_hash(
 ) -> Result<Vec<Item>> {
     let fixed = crate::mime::fix_headers(raw);
     let message = crate::mime::parse(&fixed)?;
+    Ok(parse_from_message(source, &message, fallback_date, hash))
+}
+
+/// Extract attachment metadata from an already-parsed MIME message (avoids double parsing and keeps heavy CPU work outside DB locks).
+pub(crate) fn parse_from_message(
+    source: &MessageRef,
+    message: &mailbeacon_parser::Message<'_>,
+    fallback_date: i64,
+    hash: &str,
+) -> Vec<Item> {
     let sender = message
         .from()
         .map(|a| {
@@ -183,7 +194,78 @@ fn parse_with_hash(
             availability: "unknown".into(),
         });
     }
-    Ok(items)
+    items
+}
+
+/// Persist pre-parsed attachment metadata inside the caller's transaction without hashing or MIME parsing under lock.
+pub(crate) fn replace_prepared(
+    conn: &Connection,
+    source: &MessageRef,
+    hash: &str,
+    items: &[Item],
+) -> Result<()> {
+    source.validate()?;
+    let key = namespace(&source.account_id, source.receive_epoch);
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mail_index i JOIN mail_index_meta m ON i.account_id=m.account_id AND i.folder=m.folder AND i.uid_validity=m.uid_validity WHERE i.account_id=?1 AND i.folder=?2 AND i.uid_validity=?3 AND i.uid=?4)",
+        params![key, source.folder, source.uid_validity, source.uid],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        bail!("原邮件快照已失效，未建立附件索引");
+    }
+    let previous: Option<(String, u32)> = conn
+        .query_row(
+            "SELECT raw_hash,parser_version FROM attachment_sources WHERE storage_account=?1 AND folder=?2 AND uid_validity=?3 AND uid=?4",
+            params![key, source.folder, source.uid_validity, source.uid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if previous
+        .as_ref()
+        .is_some_and(|(h, v)| h == hash && *v == PARSER_VERSION)
+    {
+        return Ok(());
+    }
+    conn.execute(
+        "DELETE FROM attachment_metadata WHERE storage_account=?1 AND folder=?2 AND uid_validity=?3 AND uid=?4",
+        params![key, source.folder, source.uid_validity, source.uid],
+    )?;
+    let mut insert = conn.prepare_cached(
+        "INSERT INTO attachment_metadata VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+    )?;
+    for item in items {
+        insert.execute(params![
+            source.account_id,
+            source.receive_epoch,
+            key,
+            source.folder,
+            source.uid_validity,
+            source.uid,
+            item.reference.part_id as i64,
+            item.filename,
+            item.mime,
+            item.sender,
+            item.message_date,
+            serde_json::to_string(item)?
+        ])?;
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO attachment_sources VALUES(?1,?2,?3,?4,?5,?6)",
+        params![
+            key,
+            source.folder,
+            source.uid_validity,
+            source.uid,
+            hash,
+            PARSER_VERSION
+        ],
+    )?;
+    conn.execute(
+        "UPDATE attachment_revision SET revision=revision+1 WHERE id=1",
+        [],
+    )?;
+    Ok(())
 }
 
 /// Replace one proven message's metadata inside the caller's database transaction.

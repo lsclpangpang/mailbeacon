@@ -209,11 +209,13 @@ fn snapshot_for(state: &AppState, selected: Option<&str>) -> Result<Snapshot> {
 }
 
 #[tauri::command]
-pub fn get_sidebar_counts(
-    state: State<'_, AppState>,
-    account_id: Option<String>,
-) -> CmdResult<Snapshot> {
-    snapshot_for(&state, account_id.as_deref()).map_err(err)
+pub async fn get_sidebar_counts(app: AppHandle, account_id: Option<String>) -> CmdResult<Snapshot> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        snapshot_for(&state, account_id.as_deref()).map_err(err)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[allow(dead_code)]

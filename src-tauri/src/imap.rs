@@ -323,9 +323,8 @@ pub struct FlagState {
     pub gm_labels: Option<Vec<String>>,
 }
 
-const SUMMARY_ITEMS: &str = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER])";
-const GMAIL_SUMMARY_ITEMS: &str =
-    "(UID FLAGS INTERNALDATE X-GM-MSGID X-GM-THRID X-GM-LABELS BODY.PEEK[HEADER])";
+const SUMMARY_ITEMS: &str = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE)])";
+const GMAIL_SUMMARY_ITEMS: &str = "(UID FLAGS INTERNALDATE X-GM-MSGID X-GM-THRID X-GM-LABELS BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE)])";
 
 /// 规范化 `AttributeValue::GmailLabels` 返回的原始标签：
 /// 1. 反转义 `imap-proto` `quoted_utf8` 未处理的 `\\` -> `\` 与 `\"` -> `"`；
@@ -1149,10 +1148,44 @@ where
 }
 
 pub fn uid_set(uids: &[u32]) -> String {
-    uids.iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(",")
+    if uids.is_empty() {
+        return String::new();
+    }
+    let mut sorted: Vec<u32> = uids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut out = String::new();
+    let mut start = sorted[0];
+    let mut end = start;
+    for &u in &sorted[1..] {
+        if u == end.saturating_add(1) {
+            end = u;
+        } else {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            if start == end {
+                out.push_str(&start.to_string());
+            } else if end == start.saturating_add(1) {
+                out.push_str(&format!("{start},{end}"));
+            } else {
+                out.push_str(&format!("{start}:{end}"));
+            }
+            start = u;
+            end = u;
+        }
+    }
+    if !out.is_empty() {
+        out.push(',');
+    }
+    if start == end {
+        out.push_str(&start.to_string());
+    } else if end == start.saturating_add(1) {
+        out.push_str(&format!("{start},{end}"));
+    } else {
+        out.push_str(&format!("{start}:{end}"));
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
