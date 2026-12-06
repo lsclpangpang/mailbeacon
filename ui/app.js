@@ -4365,9 +4365,42 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
     });
   };
 
+  const TRANSPARENT_SPACER_GIF = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+  const isLayoutSpacerImg = (img) => {
+    if (!img) return false;
+    const getAttr = (name) => typeof img.getAttribute === "function" ? (img.getAttribute(name) || "") : (img.attributes?.[name] || "");
+    if (String(getAttr("alt") || img.alt || "").trim()) return false;
+    const parsePx = (v) => {
+      if (v == null) return null;
+      const s = String(v).trim().toLowerCase();
+      if (!s || s.endsWith("%")) return null;
+      const m = s.match(/^([0-9]+(?:\.[0-9]+)?)(?:px)?$/);
+      return m ? parseFloat(m[1]) : null;
+    };
+    const attrW = parsePx(getAttr("width"));
+    const attrH = parsePx(getAttr("height"));
+    if ((attrW != null && attrW <= 1) || (attrH != null && attrH <= 1)) return true;
+    const rawStyle = String(getAttr("style") || "");
+    if (rawStyle) {
+      const st = inspectInlineStyleLocal(rawStyle);
+      const effW = resolveAxisDimLocal(st.rawW, st.minW, st.maxW);
+      const effH = resolveAxisDimLocal(st.rawH, st.minH, st.maxH);
+      if ((effW?.bound != null && effW.bound <= 1) || (effH?.bound != null && effH.bound <= 1)) return true;
+    }
+    return false;
+  };
+
   const recordBackendFailure = (img) => {
     if (hasDecodedRealImage(img) || isHiddenInLayout(img, doc)) {
       if (img?.dataset) delete img.dataset.mpFailed;
+      return;
+    }
+    if (isLayoutSpacerImg(img)) {
+      if (img?.dataset) delete img.dataset.mpFailed;
+      try {
+        img.removeAttribute?.("srcset");
+        img.src = TRANSPARENT_SPACER_GIF;
+      } catch {}
       return;
     }
     failedCount++;
