@@ -24,10 +24,25 @@ use crate::{
 };
 
 const INBOX: &str = "INBOX";
-const POLL: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(60);
+const MAX_ATTEMPTS: u32 = 12;
+const MAX_PERMANENT_ATTEMPTS: u32 = 3;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttemptOutcome {
+    Succeeded,
+    TransientFailure,
+    PermanentFailure,
+}
+
+fn retry_delay_ms(attempts: u32) -> i64 {
+    // 1m, 2m, 4m, 8m, 15m, 30m, 60m
+    const SCHEDULE_SECS: [i64; 7] = [60, 120, 240, 480, 900, 1800, 3600];
+    let idx = attempts.saturating_sub(1) as usize;
+    SCHEDULE_SECS[idx.min(SCHEDULE_SECS.len() - 1)] * 1000
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Pending {
     source: MessageRef,
     date: i64,
@@ -37,7 +52,7 @@ struct Pending {
     retry_at: i64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Queue {
     version: u8,
     account: String,
@@ -181,11 +196,12 @@ impl Manager {
             return Ok(());
         }
         let mut queues = self.queues.lock().unwrap();
-        let previous = match queues.get(&account.id) {
-            Some(queue) => Some(queue.clone()),
+        let in_memory = queues.get(&account.id).cloned();
+        let previous = match in_memory.clone() {
+            Some(queue) => Some(queue),
             None => self.load(&account.id)?,
         };
-        let queue = match previous {
+        let queue = match previous.clone() {
             Some(mut queue) if queue.matches(account, validity) => {
                 if !account.body_cache.enabled {
                     queue.highwater = queue.highwater.max(upper);
@@ -202,14 +218,21 @@ impl Manager {
                 pending: Vec::new(),
             },
         };
-        self.save(&queue)?;
+        let changed = previous.as_ref() != Some(&queue);
+        if changed {
+            self.save(&queue)?;
+        }
+        let needs_wake = in_memory.is_none() || changed || upper > queue.highwater;
         queues.insert(account.id.clone(), queue);
         drop(queues);
-        self.observed_upper
+        let prev_upper = self
+            .observed_upper
             .lock()
             .unwrap()
             .insert(account.id.clone(), (account.receive_epoch, validity, upper));
-        self.wake(&account.id);
+        if needs_wake || prev_upper != Some((account.receive_epoch, validity, upper)) {
+            self.wake(&account.id);
+        }
         Ok(())
     }
 
@@ -217,6 +240,9 @@ impl Manager {
     /// Do not advance discovery here: a reconnect may have fetched only 100
     /// summaries while more than 100 messages arrived during shutdown.
     pub fn enqueue(&self, account: &Account, messages: &[Summary]) -> Result<()> {
+        if messages.is_empty() {
+            return Ok(());
+        }
         let mut queues = self.queues.lock().unwrap();
         let Some(old) = queues.get(&account.id) else {
             return Ok(());
@@ -236,6 +262,9 @@ impl Manager {
             } else {
                 queue.insert(source, message.date);
             }
+        }
+        if queue == *old {
+            return Ok(());
         }
         self.save(&queue)?;
         queues.insert(account.id.clone(), queue);
@@ -281,29 +310,83 @@ impl Manager {
             );
         }
         queue.highwater = queue.highwater.max(upper);
+        if queue == *old {
+            return Ok(());
+        }
         self.save(&queue)?;
         queues.insert(account.id.clone(), queue);
         Ok(())
     }
 
-    fn finished(&self, source: &MessageRef, failed: bool) -> Result<()> {
+    /// Drop any pre-existing items loaded from disk that already exceeded `MAX_ATTEMPTS`.
+    fn prune_exhausted(&self, account: &Account) -> Result<usize> {
+        let mut queues = self.queues.lock().unwrap();
+        let Some(old) = queues
+            .get(&account.id)
+            .filter(|q| q.epoch == account.receive_epoch)
+        else {
+            return Ok(0);
+        };
+        if !old.pending.iter().any(|p| p.attempts >= MAX_ATTEMPTS) {
+            return Ok(0);
+        }
+        let mut queue = old.clone();
+        let before = queue.pending.len();
+        queue.pending.retain(|p| p.attempts < MAX_ATTEMPTS);
+        let dropped = before - queue.pending.len();
+        self.save(&queue)?;
+        queues.insert(account.id.clone(), queue);
+        Ok(dropped)
+    }
+
+    /// Record the result of one download attempt; returns `true` if the item was
+    /// dropped from `pending` after hitting its retry cap.
+    fn record_attempt(&self, source: &MessageRef, outcome: AttemptOutcome) -> Result<bool> {
         let mut queues = self.queues.lock().unwrap();
         let Some(old) = queues.get(&source.account_id) else {
-            return Ok(());
+            return Ok(false);
         };
         let mut queue = old.clone();
-        if failed {
-            if let Some(p) = queue.pending.iter_mut().find(|p| &p.source == source) {
-                p.attempts = p.attempts.saturating_add(1);
-                p.retry_at = chrono::Utc::now().timestamp_millis()
-                    + (60_000_i64 * 2_i64.pow(p.attempts.min(5) - 1)).min(900_000);
+        let mut dropped = false;
+        match outcome {
+            AttemptOutcome::Succeeded => {
+                queue.pending.retain(|p| &p.source != source);
             }
-        } else {
-            queue.pending.retain(|p| &p.source != source);
+            AttemptOutcome::TransientFailure | AttemptOutcome::PermanentFailure => {
+                let limit = match outcome {
+                    AttemptOutcome::PermanentFailure => MAX_PERMANENT_ATTEMPTS,
+                    AttemptOutcome::TransientFailure => MAX_ATTEMPTS,
+                    AttemptOutcome::Succeeded => unreachable!(),
+                };
+                if let Some(pos) = queue.pending.iter().position(|p| &p.source == source) {
+                    let next_attempts = queue.pending[pos].attempts.saturating_add(1);
+                    if next_attempts >= limit {
+                        queue.pending.remove(pos);
+                        dropped = true;
+                    } else {
+                        queue.pending[pos].attempts = next_attempts;
+                        queue.pending[pos].retry_at =
+                            chrono::Utc::now().timestamp_millis() + retry_delay_ms(next_attempts);
+                    }
+                }
+            }
+        }
+        if queue == *old {
+            return Ok(dropped);
         }
         self.save(&queue)?;
         queues.insert(source.account_id.clone(), queue);
-        Ok(())
+        Ok(dropped)
+    }
+
+    #[cfg(test)]
+    fn finished(&self, source: &MessageRef, failed: bool) -> Result<()> {
+        let outcome = if failed {
+            AttemptOutcome::TransientFailure
+        } else {
+            AttemptOutcome::Succeeded
+        };
+        self.record_attempt(source, outcome).map(|_| ())
     }
 
     fn wake(&self, id: &str) {
@@ -356,6 +439,11 @@ impl Manager {
             {
                 blocked_revision = None;
             }
+            if let Ok(dropped) = self.prune_exhausted(&account)
+                && dropped > 0
+            {
+                eprintln!("新邮件后台缓存已清理 {dropped} 封超过重试上限的历史待缓存项");
+            }
             let queue = self.snapshot(&account);
             match decide_idle_action(
                 account.body_cache.enabled,
@@ -366,11 +454,9 @@ impl Manager {
                 account.connection_revision,
                 chrono::Utc::now().timestamp_millis(),
             ) {
-                IdleAction::BlockedUntilRevisionChange | IdleAction::WaitDisabledOrBaseline => {
-                    wait(&wake, POLL).await;
-                    continue;
-                }
-                IdleAction::ParkUntilWake => {
+                IdleAction::BlockedUntilRevisionChange
+                | IdleAction::WaitDisabledOrBaseline
+                | IdleAction::ParkUntilWake => {
                     wake.notified().await;
                     continue;
                 }
@@ -465,8 +551,34 @@ impl Manager {
                 return Ok(());
             };
             let result = download(app, account, &store, &mut session, &pending).await;
-            self.finished(&pending.source, result.is_err())?;
-            result?;
+            match result {
+                Ok(()) => {
+                    self.record_attempt(&pending.source, AttemptOutcome::Succeeded)?;
+                }
+                Err(error) => {
+                    if current_source(app, account, &pending.source).is_err()
+                        || crate::proxy::is_non_retryable_auth_or_config(&error)
+                    {
+                        return Err(error);
+                    }
+                    let is_conn = crate::download_protocol::connection_problem(&error);
+                    let outcome = if is_conn {
+                        AttemptOutcome::TransientFailure
+                    } else {
+                        AttemptOutcome::PermanentFailure
+                    };
+                    let dropped = self.record_attempt(&pending.source, outcome)?;
+                    if dropped {
+                        eprintln!(
+                            "新邮件后台缓存重试已达上限，放弃缓存该封邮件（uid={}）：{error:#}",
+                            pending.source.uid
+                        );
+                    }
+                    if is_conn {
+                        return Err(error);
+                    }
+                }
+            }
         }
     }
 }
@@ -1103,5 +1215,101 @@ mod tests {
             ),
             IdleAction::WaitRetry(_)
         ));
+    }
+
+    #[test]
+    fn noop_observe_boundary_and_empty_enqueue_skip_disk_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = account();
+        let manager = Manager::new(dir.path().join("queue"));
+        manager.observe_boundary(&account, 7, 50).unwrap();
+        manager.enqueue(&account, &[summary(51)]).unwrap();
+        let queue_path = manager.path(&account.id);
+        assert!(queue_path.exists());
+
+        // Block the backing directory so any unexpected save() call fails immediately.
+        fs::remove_dir_all(&manager.dir).unwrap();
+        fs::write(&manager.dir, b"blocked").unwrap();
+
+        // Identical boundary, empty/duplicate enqueue, and no-op discovered must perform zero disk writes.
+        manager.observe_boundary(&account, 7, 50).unwrap();
+        manager.observe_boundary(&account, 7, 60).unwrap();
+        manager.enqueue(&account, &[]).unwrap();
+        manager.enqueue(&account, &[summary(51)]).unwrap();
+        manager.discovered(&account, 7, 50, &[]).unwrap();
+    }
+
+    #[test]
+    fn retry_caps_drop_transient_permanent_and_preexisting_exhausted_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = account();
+        let manager = Manager::new(dir.path().to_owned());
+        manager.observe_boundary(&account, 7, 10).unwrap();
+        manager
+            .enqueue(&account, &[summary(11), summary(12)])
+            .unwrap();
+
+        // Permanent failure drops on the MAX_PERMANENT_ATTEMPTS-th failure.
+        let perm = summary(11).message_ref().unwrap();
+        for attempt in 1..MAX_PERMANENT_ATTEMPTS {
+            let dropped = manager
+                .record_attempt(&perm, AttemptOutcome::PermanentFailure)
+                .unwrap();
+            assert!(!dropped, "should retry on permanent attempt {attempt}");
+        }
+        assert!(
+            manager
+                .record_attempt(&perm, AttemptOutcome::PermanentFailure)
+                .unwrap(),
+            "must drop on attempt {MAX_PERMANENT_ATTEMPTS}"
+        );
+        assert!(
+            manager
+                .snapshot(&account)
+                .unwrap()
+                .pending
+                .iter()
+                .all(|p| p.source != perm)
+        );
+
+        // Transient failure backs off and drops on MAX_ATTEMPTS.
+        let trans = summary(12).message_ref().unwrap();
+        assert_eq!(retry_delay_ms(1), 60_000);
+        assert_eq!(retry_delay_ms(5), 900_000);
+        assert_eq!(retry_delay_ms(7), 3_600_000);
+        assert_eq!(retry_delay_ms(11), 3_600_000);
+        for attempt in 1..MAX_ATTEMPTS {
+            let dropped = manager
+                .record_attempt(&trans, AttemptOutcome::TransientFailure)
+                .unwrap();
+            assert!(!dropped, "should retry on transient attempt {attempt}");
+        }
+        assert!(
+            manager
+                .record_attempt(&trans, AttemptOutcome::TransientFailure)
+                .unwrap(),
+            "must drop on attempt {MAX_ATTEMPTS}"
+        );
+        assert!(manager.snapshot(&account).unwrap().pending.is_empty());
+
+        // Pre-existing stuck file (e.g., attempts=140 from older builds) is pruned immediately.
+        let stuck = Queue {
+            version: 1,
+            account: account.id.clone(),
+            epoch: account.receive_epoch,
+            validity: 7,
+            highwater: 20,
+            pending: vec![Pending {
+                source: summary(21).message_ref().unwrap(),
+                date: 1234,
+                attempts: 140,
+                retry_at: 0,
+            }],
+        };
+        manager.save(&stuck).unwrap();
+        let reloaded = Manager::new(dir.path().to_owned());
+        reloaded.observe_boundary(&account, 7, 20).unwrap();
+        assert_eq!(reloaded.prune_exhausted(&account).unwrap(), 1);
+        assert!(reloaded.snapshot(&account).unwrap().pending.is_empty());
     }
 }
