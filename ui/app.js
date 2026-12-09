@@ -200,6 +200,409 @@ const S = {
   threadSeq: 0,
 };
 
+// ---------------------------------------------------------------------------
+// 隐藏窗口双信号挂起、合并渲染与空闲内存裁剪（Wave 2.3）
+// ---------------------------------------------------------------------------
+const HIDDEN_IDLE_TRIM_MS = 90 * 1000;
+const WAKING_FROM_BACKEND_MS = 500;
+let backendWindowVisible = true;
+let backendVisibilityEventSeen = false;
+let wakingFromBackend = false;
+let wakingTimer = null;
+let hiddenIdleTrimTimer = null;
+let wasWindowSuspended = false;
+let renderRafId = 0;
+const activeImagePollers = new Set();
+const suspendDirty = {
+  render: false,
+  sidebarBadges: false,
+  nativeMenu: false,
+  sidebarCounts: false,
+  previews: false,
+  search: false,
+  attachments: false,
+  folders: new Map(), // "accountId|folder" -> { accountId, folder, forceRefresh }
+  sendBuffer: false,
+  imagePolls: false,
+};
+
+function isWindowSuspended() {
+  return !backendWindowVisible || (typeof document !== "undefined" && document.hidden === true && !wakingFromBackend);
+}
+
+function cancelScheduledRender() {
+  if (renderRafId) {
+    if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(renderRafId);
+    renderRafId = 0;
+  }
+}
+
+function scheduleRender() {
+  if (isWindowSuspended()) {
+    cancelScheduledRender();
+    suspendDirty.render = true;
+    return;
+  }
+  if (typeof requestAnimationFrame !== "function") {
+    render();
+    return;
+  }
+  if (renderRafId) return;
+  renderRafId = requestAnimationFrame(() => {
+    renderRafId = 0;
+    if (isWindowSuspended()) {
+      suspendDirty.render = true;
+      return;
+    }
+    render();
+  });
+}
+
+function clearWakingFromBackend() {
+  wakingFromBackend = false;
+  if (wakingTimer != null) {
+    clearTimeout(wakingTimer);
+    wakingTimer = null;
+  }
+}
+
+function markWakingFromBackend() {
+  backendWindowVisible = true;
+  if (typeof document !== "undefined" && document.hidden === true) {
+    wakingFromBackend = true;
+    if (wakingTimer != null) clearTimeout(wakingTimer);
+    if (typeof setTimeout === "function") {
+      wakingTimer = setTimeout(() => {
+        wakingTimer = null;
+        wakingFromBackend = false;
+        syncWindowSuspensionState();
+      }, WAKING_FROM_BACKEND_MS);
+      wakingTimer?.unref?.();
+    }
+  } else {
+    clearWakingFromBackend();
+  }
+  syncWindowSuspensionState();
+}
+
+function onBackendWindowVisibility(payload) {
+  backendVisibilityEventSeen = true;
+  const visible = payload?.visible !== false;
+  if (visible) {
+    markWakingFromBackend();
+  } else {
+    clearWakingFromBackend();
+    backendWindowVisible = false;
+    syncWindowSuspensionState();
+  }
+}
+
+function onDocumentVisibilityChange() {
+  if (typeof document !== "undefined" && document.hidden === false) {
+    clearWakingFromBackend();
+  }
+  syncWindowSuspensionState();
+}
+
+function queueDeferredFolderRefresh(accountId, folder, forceRefresh = false) {
+  if (!accountId || !folder) return;
+  const k = key(accountId, folder);
+  const prev = suspendDirty.folders.get(k);
+  suspendDirty.folders.set(k, {
+    accountId,
+    folder,
+    forceRefresh: !!(forceRefresh || prev?.forceRefresh),
+  });
+}
+
+function scheduleAttachmentCenterRefresh() {
+  if (!attachmentCenter) return;
+  if (isWindowSuspended()) {
+    suspendDirty.attachments = true;
+    return;
+  }
+  attachmentCenter.scheduleRefresh();
+}
+
+function cancelHiddenIdleTrimTimer() {
+  if (hiddenIdleTrimTimer != null) {
+    clearTimeout(hiddenIdleTrimTimer);
+    hiddenIdleTrimTimer = null;
+  }
+}
+
+function armHiddenIdleTrimTimer() {
+  if (hiddenIdleTrimTimer != null || typeof setTimeout !== "function") return;
+  hiddenIdleTrimTimer = setTimeout(() => {
+    hiddenIdleTrimTimer = null;
+    runHiddenIdleTrim();
+  }, HIDDEN_IDLE_TRIM_MS);
+  hiddenIdleTrimTimer?.unref?.();
+}
+
+function collectActiveComposeTargets() {
+  const sheet = typeof activeCompose === "function" ? activeCompose() : null;
+  if (!sheet) return [];
+  const raw = [
+    sheet._replySource,
+    sheet._quoteSource,
+    sheet._originalDraft,
+    sheet._autosave?.ref,
+    sheet._nextCompose?.draftRef,
+    sheet._nextCompose?.quoteSource,
+    sheet._nextCompose?.replySource,
+  ];
+  return raw.filter((ref) => ref && typeof ref === "object" && ref.accountId && ref.folder);
+}
+
+function runHiddenIdleTrim() {
+  if (!isWindowSuspended()) return;
+  // 1. 释放前端正文视图缓存（Rust 本地缓存保留，重新打开仍瞬开）
+  viewCache?.clear?.();
+
+  // 2. 计算需要保留的文件夹集合：所有账户 INBOX、当前视图文件夹、选中邮件及活跃写信关联文件夹
+  const retainedKeys = new Set();
+  for (const a of S.accounts) {
+    if (a?.id) retainedKeys.add(key(a.id, "INBOX"));
+  }
+  if (S.folder) {
+    if (S.acct === "all") {
+      for (const a of S.accounts) if (a?.id) retainedKeys.add(key(a.id, S.folder));
+    } else if (S.acct) {
+      retainedKeys.add(key(S.acct, S.folder));
+    }
+  }
+  if (S.sel?.accountId && S.sel?.folder) {
+    retainedKeys.add(key(S.sel.accountId, S.sel.folder));
+  }
+  const composeTargets = collectActiveComposeTargets();
+  for (const ref of composeTargets) {
+    retainedKeys.add(key(ref.accountId, ref.folder));
+  }
+
+  for (const [k, list] of [...S.lists.entries()]) {
+    if (k.endsWith("|INBOX") || retainedKeys.has(k)) continue;
+    if (Array.isArray(list)) {
+      if (S.sel && list.some(isSel)) continue;
+      if (composeTargets.length && list.some((m) => composeTargets.some((t) =>
+        t.uid != null ? sameMsg(m, t.accountId, t.folder, t.uid) : (m.accountId === t.accountId && m.folder === t.folder)))) {
+        continue;
+      }
+    }
+    S.lists.delete(k);
+    S.loading.delete(k);
+    S.localLoading.delete(k);
+    S.localSnapshots.delete(k);
+    S.exhausted.delete(k);
+    S.morePages.delete(k);
+    S.listErrors.delete(k);
+    S.listSeq.set(k, (S.listSeq.get(k) || 0) + 1);
+    S.localPageSeq.set(k, (S.localPageSeq.get(k) || 0) + 1);
+  }
+
+  // 3. 非搜索态清理搜索结果缓存
+  if (!searchActive()) {
+    S.results.clear();
+    S.searchPage = null;
+  }
+
+  // 4. 回收不再被任何保留列表/搜索/会话/选中项/活跃写信引用的实体
+  const keepSk = new Set();
+  const keepObj = new Set();
+  const markRef = (m) => {
+    if (!m || typeof m !== "object") return;
+    keepObj.add(m);
+    const sk = entitySourceKey(m);
+    if (sk) keepSk.add(sk);
+  };
+  for (const list of S.lists.values()) {
+    if (Array.isArray(list)) for (const m of list) markRef(m);
+  }
+  for (const res of S.results.values()) {
+    if (Array.isArray(res?.items)) for (const m of res.items) markRef(m);
+  }
+  for (const snap of S.localSnapshots.values()) {
+    if (Array.isArray(snap?.items)) for (const m of snap.items) markRef(m);
+    if (Array.isArray(snap?.sourcePages)) {
+      for (const p of snap.sourcePages) if (Array.isArray(p?.items)) for (const m of p.items) markRef(m);
+    }
+  }
+  if (Array.isArray(S.thread?.items)) for (const m of S.thread.items) markRef(m);
+  if (S.sel) {
+    markRef(S.sel);
+    const selMsg = findMsg(S.sel);
+    if (selMsg) markRef(selMsg);
+  }
+  if (S.attachmentPreviewMail) markRef(S.attachmentPreviewMail);
+  for (const ref of composeTargets) {
+    markRef(ref);
+    if (ref.uid != null) {
+      const targetMsg = findMsg(ref);
+      if (targetMsg) markRef(targetMsg);
+    }
+  }
+
+  for (const [sk, m] of [...S.messages.entries()]) {
+    if (!keepSk.has(sk) && !keepObj.has(m)) {
+      deleteCanonicalEntity(m, sk);
+    }
+  }
+  for (const [locKey, set] of [...S.byLocation.entries()]) {
+    for (const m of [...set]) {
+      const sk = entitySourceKey(m);
+      if (!keepObj.has(m) && (!sk || !S.messages.has(sk))) set.delete(m);
+    }
+    if (!set.size) S.byLocation.delete(locKey);
+  }
+  for (const [lk, set] of [...S.byLogicalId.entries()]) {
+    for (const sk of [...set]) {
+      if (!S.messages.has(sk)) set.delete(sk);
+    }
+    if (!set.size) S.byLogicalId.delete(lk);
+  }
+}
+
+function loadVisiblePreviews() {
+  if (isWindowSuspended()) {
+    suspendDirty.previews = true;
+    return;
+  }
+  if (!S.accounts.length || ["__snoozed", "__reminders", "__attachments"].includes(S.folder)) return;
+  if (listWindow && listWindow.rowsEl?.isConnected) {
+    loadWindowPreviews(listWindow);
+    return;
+  }
+  const items = currentList().slice(0, PREVIEW_EAGER);
+  if (!items.length) return;
+  const byFolder = new Map();
+  for (const m of items) {
+    if (!m?.accountId || !m?.folder || m.folder.startsWith("__")) continue;
+    const k = key(m.accountId, m.folder);
+    if (!byFolder.has(k)) byFolder.set(k, []);
+    byFolder.get(k).push(m);
+  }
+  for (const [k, msgs] of byFolder) {
+    const i = k.indexOf("|");
+    loadPreviews(k.slice(0, i), k.slice(i + 1), msgs);
+  }
+}
+
+function resumeActiveImagePollers() {
+  for (const poller of [...activeImagePollers]) poller.resume();
+}
+
+function flushDeferredSidebarCounts() {
+  if (!window.MailBeaconSidebarCounts || isWindowSuspended()) return;
+  for (const pending of sidebarLocalInFlight.values()) {
+    if (pending === "__all__") {
+      sidebarLocalAll = true;
+      sidebarLocalAccounts.clear();
+      break;
+    }
+    if (!sidebarLocalAll) sidebarLocalAccounts.add(pending);
+  }
+  if (!sidebarLocalAll && !sidebarLocalAccounts.size && !sidebarRemoteRequests.size) return;
+  ++sidebarCountsSeq;
+  clearTimeout(sidebarCountsTimer);
+  sidebarCountsTimer = setTimeout(refreshSidebarCounts, 150);
+}
+
+function onEnterWindowSuspended() {
+  if (renderRafId) {
+    cancelScheduledRender();
+    suspendDirty.render = true;
+  }
+  if (bufferTick != null) {
+    clearTimeout(bufferTick);
+    bufferTick = null;
+    if (S.bufferRecords.some((r) => ["buffered", "paused", "submitting"].includes(r.status))) {
+      suspendDirty.sendBuffer = true;
+    }
+  }
+  if (sidebarCountsTimer != null) {
+    clearTimeout(sidebarCountsTimer);
+    sidebarCountsTimer = null;
+    suspendDirty.sidebarCounts = true;
+  }
+  if (searchRefreshTimer != null) {
+    clearTimeout(searchRefreshTimer);
+    searchRefreshTimer = null;
+    if (searchActive()) suspendDirty.search = true;
+  }
+  if (nativeMenuExpiryTimer != null) {
+    clearTimeout(nativeMenuExpiryTimer);
+    nativeMenuExpiryTimer = null;
+    suspendDirty.nativeMenu = true;
+  }
+  for (const poller of [...activeImagePollers]) poller.pause();
+  armHiddenIdleTrimTimer();
+}
+
+function onExitWindowSuspended() {
+  cancelHiddenIdleTrimTimer();
+  const dirtyFolders = [...suspendDirty.folders.values()];
+  suspendDirty.folders.clear();
+  const needSearch = suspendDirty.search;
+  suspendDirty.search = false;
+  const needAttachments = suspendDirty.attachments;
+  suspendDirty.attachments = false;
+  const needSidebarCounts = suspendDirty.sidebarCounts;
+  suspendDirty.sidebarCounts = false;
+  const needSidebarBadges = suspendDirty.sidebarBadges;
+  suspendDirty.sidebarBadges = false;
+  const needRender = suspendDirty.render;
+  suspendDirty.render = false;
+  const needNativeMenu = suspendDirty.nativeMenu;
+  suspendDirty.nativeMenu = false;
+  const needSendBuffer = suspendDirty.sendBuffer;
+  suspendDirty.sendBuffer = false;
+  const needPreviews = suspendDirty.previews;
+  suspendDirty.previews = false;
+  const needImagePolls = suspendDirty.imagePolls;
+  suspendDirty.imagePolls = false;
+
+  let folderRefreshed = false;
+  for (const item of dirtyFolders) {
+    if (!item || !account(item.accountId)) continue;
+    if (S.folder === item.folder && !S.activeSavedView && (S.acct === "all" || S.acct === item.accountId)) {
+      if (item.forceRefresh) {
+        const alreadyActive = folderChangeRefreshes.has(key(item.accountId, item.folder));
+        refreshChangedFolder(item.accountId, item.folder);
+        if (!alreadyActive) folderRefreshed = true;
+      } else {
+        folderRefreshed = true;
+        loadList(item.accountId, item.folder, { force: true, indexComplete: true });
+      }
+    }
+  }
+  if (needSearch && searchActive()) scheduleSearchRefresh();
+  if (needAttachments) attachmentCenter?.scheduleRefresh?.();
+  if (needSidebarCounts) flushDeferredSidebarCounts();
+  if (needRender && !folderRefreshed) render();
+  else if (needSidebarBadges && !needRender && !folderRefreshed) updateSidebarCountBadges();
+  if (needNativeMenu) syncNativeMenu();
+  if (needSendBuffer || S.bufferRecords.some((r) => ["buffered", "paused", "submitting"].includes(r.status))) {
+    renderSendBuffer();
+  }
+  if (needPreviews) loadVisiblePreviews();
+  if (needImagePolls) resumeActiveImagePollers();
+}
+
+function syncWindowSuspensionState({ forceDataset = false } = {}) {
+  const suspended = isWindowSuspended();
+  if (typeof document !== "undefined" && document?.documentElement?.dataset) {
+    const val = String(suspended);
+    if (forceDataset || document.documentElement.dataset.windowHidden !== val) {
+      document.documentElement.dataset.windowHidden = val;
+    }
+  }
+  if (suspended === wasWindowSuspended) return suspended;
+  wasWindowSuspended = suspended;
+  if (suspended) onEnterWindowSuspended();
+  else onExitWindowSuspended();
+  return suspended;
+}
+
 const $ = (sel, root = document) => root.querySelector(sel);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const key = (a, f) => `${a}|${f}`;
@@ -358,6 +761,10 @@ function applySidebarCounts(snapshot) {
     const a = account(row.accountId);
     if (a && row.receiveEpoch === (a.receiveEpoch ?? 1)) S.sidebarCounts.set(a.id, row);
   }
+  if (isWindowSuspended()) {
+    suspendDirty.sidebarBadges = true;
+    return;
+  }
   updateSidebarCountBadges();
 }
 function onSidebarCountsEvent(payload) {
@@ -429,10 +836,22 @@ function scheduleSidebarCounts({ accountId = null, remote = false, force = false
   }
   ++sidebarCountsSeq;
   clearTimeout(sidebarCountsTimer);
+  sidebarCountsTimer = null;
+  if (isWindowSuspended()) {
+    suspendDirty.sidebarCounts = true;
+    return;
+  }
   sidebarCountsTimer = setTimeout(refreshSidebarCounts, 150);
 }
 async function refreshSidebarCounts() {
   if (!window.MailBeaconSidebarCounts) return;
+  if (isWindowSuspended()) {
+    clearTimeout(sidebarCountsTimer);
+    sidebarCountsTimer = null;
+    suspendDirty.sidebarCounts = true;
+    return;
+  }
+  sidebarCountsTimer = null;
   const seq = ++sidebarCountsSeq, scope = sidebarAccountScope();
   const localAccountId = (!sidebarLocalAll && sidebarLocalAccounts.size === 1)
     ? [...sidebarLocalAccounts][0]
@@ -448,11 +867,15 @@ async function refreshSidebarCounts() {
     if (current()) applySidebarCounts(snapshot);
   } catch (error) { console.warn('读取邮件数量失败', error); }
   finally { sidebarLocalInFlight.delete(seq); }
-  if (scope !== sidebarAccountScope()) {
+  if (scope !== sidebarAccountScope() || isWindowSuspended()) {
     for (const [id, force] of requested) if (account(id)) {
       sidebarRemoteRequests.set(id, force || sidebarRemoteRequests.get(id) || false);
       const folderSet = requestedFolders.get(id);
       mergeRequestedSidebarFolders(sidebarRemoteFolders, id, folderSet instanceof Set ? [...folderSet] : null);
+    }
+    if (isWindowSuspended()) {
+      if (sidebarRemoteRequests.size) suspendDirty.sidebarCounts = true;
+      return;
     }
     if (sidebarRemoteRequests.size) scheduleSidebarCounts();
     return;
@@ -1183,7 +1606,7 @@ function dropEntity(target, { action = null, targetFolder = null, viewFolder = n
   }
   if (dropped.length) {
     attachmentCenter?.dropSource?.((src) => !!src && isDropped(src));
-    attachmentCenter?.scheduleRefresh?.();
+    scheduleAttachmentCenterRefresh();
   }
   return dropped;
 }
@@ -1403,7 +1826,17 @@ function scheduleSearchRefresh() {
   if (!searchActive()) return;
   const seq = S.searchSeq;
   clearTimeout(searchRefreshTimer);
+  searchRefreshTimer = null;
+  if (isWindowSuspended()) {
+    suspendDirty.search = true;
+    return;
+  }
   searchRefreshTimer = setTimeout(() => {
+    searchRefreshTimer = null;
+    if (isWindowSuspended()) {
+      suspendDirty.search = true;
+      return;
+    }
     // 这次事件已经过期（用户又输入/发起了新搜索）就不要打扰列表
     if (seq !== S.searchSeq || query !== S.query.trim()) return;
     requestServerSearch();
@@ -1790,6 +2223,10 @@ const previewKey = (accountId, folder, uid, epoch = 1, validity = 0) => `${key(k
 const messagePreviewKey = m => previewKey(m.accountId, m.folder, m.uid, m.receiveEpoch ?? 1, m.uidValidity || 0);
 
 async function loadPreviews(accountId, folder, msgs) {
+  if (isWindowSuspended()) {
+    suspendDirty.previews = true;
+    return;
+  }
   const epoch = account(accountId)?.receiveEpoch ?? 1;
   const folderKey = key(accountId, folder), generation = S.listSeq.get(folderKey) || 0;
   const validity = S.mailboxGenerations.get(folderKey) || msgs.find(m => m.uidValidity)?.uidValidity || 0;
@@ -1808,12 +2245,20 @@ async function loadPreviews(accountId, folder, msgs) {
   need.forEach((u) => previewQueue.add(queuedKey(u)));
   try {
     for (let i = 0; i < need.length; i += PREVIEW_BATCH) {
+      if (isWindowSuspended()) {
+        suspendDirty.previews = true;
+        return;
+      }
       if (opening?.accountId === accountId) {
         let timer;
         await Promise.race([opening.done, new Promise((r) => { timer = setTimeout(r, PREVIEW_YIELD_MS); })]);
         clearTimeout(timer);
       }
       if (stale()) return;
+      if (isWindowSuspended()) {
+        suspendDirty.previews = true;
+        return;
+      }
       const chunk = need.slice(i, i + PREVIEW_BATCH);
       if (!chunk.length) continue;
       try {
@@ -1836,13 +2281,27 @@ async function loadPreviews(accountId, folder, msgs) {
 /** 把已经拿到的摘要直接填进列表行，不重画整个列表（几千行时重画很贵）。 */
 function paintPreviews() {
   if (typeof document.querySelectorAll !== "function") return;
+  let painted = false;
   for (const row of document.querySelectorAll("#list .rows .row[data-open]")) {
     const prev = row.querySelector(".prev");
     if (!prev || prev.textContent) continue;
     const { accountId, folder, uid } = rowSelection(row);
     const source = findMsg({ accountId, folder, uid });
     const text = source && S.previews.get(messagePreviewKey(source));
-    if (text) prev.innerHTML = searchText(text);
+    if (text) {
+      prev.innerHTML = searchText(text);
+      painted = true;
+    }
+  }
+  if (painted) {
+    const list = $("#list");
+    if (list) {
+      if (list._renderVirtual && list._renderHeadSig && listWindow) {
+        list._renderSig = `${list._renderHeadSig}\0${computeListWindowSig(listWindow.units, listWindow.start, listWindow.end, listWindow.grouped, listWindow.multi)}`;
+      } else {
+        list._renderSig = "";
+      }
+    }
   }
 }
 
@@ -1865,6 +2324,10 @@ function listWindowRange(total, scrollTop, height) {
 
 /** 给窗口里的行按文件夹分批取正文摘要。 */
 function loadWindowPreviews(w) {
+  if (isWindowSuspended()) {
+    suspendDirty.previews = true;
+    return;
+  }
   const byFolder = new Map();
   for (const g of w.units.slice(w.start, w.end)) {
     const m = g.latest;
@@ -1880,6 +2343,7 @@ function loadWindowPreviews(w) {
 
 /** 只重画可见窗口里的行：DOM 里始终只有几十行。 */
 function updateListWindow() {
+  if (isWindowSuspended()) return;
   const w = listWindow;
   if (!w || !w.rowsEl?.isConnected) return;
   const total = w.units.length;
@@ -1894,6 +2358,10 @@ function updateListWindow() {
   const bottom = w.rowsEl.querySelector(".rows-bottom");
   if (top) top.style.height = `${start * ROW_H}px`;
   if (bottom) bottom.style.height = `${Math.max(0, total - end) * ROW_H}px`;
+  const list = $("#list");
+  if (list && list._renderHeadSig && list._renderVirtual) {
+    list._renderSig = `${list._renderHeadSig}\0${computeListWindowSig(w.units, start, end, w.grouped, w.multi)}`;
+  }
   loadWindowPreviews(w);
 }
 
@@ -2040,6 +2508,10 @@ function searchIncludesFolder(accountId, folder) {
 const folderChangeRefreshes = new Map();
 async function refreshChangedFolder(accountId, folder) {
   const configured = account(accountId), k = key(accountId, folder);
+  if (isWindowSuspended()) {
+    queueDeferredFolderRefresh(accountId, folder, true);
+    return;
+  }
   const epoch = configured?.receiveEpoch ?? 1, revision = configured?.connectionRevision ?? 1;
   const active = folderChangeRefreshes.get(k);
   if (active?.epoch === epoch && active.revision === revision) {
@@ -2050,6 +2522,10 @@ async function refreshChangedFolder(accountId, folder) {
   folderChangeRefreshes.set(k, job);
   try {
     do {
+      if (isWindowSuspended()) {
+        queueDeferredFolderRefresh(accountId, folder, true);
+        break;
+      }
       job.dirty = false;
       await loadList(accountId, folder, { force: true, forceRefresh: true });
       // A later change invalidates the active snapshot and queues one newer
@@ -2065,7 +2541,7 @@ async function refreshChangedFolder(accountId, folder) {
 }
 
 function onMailEvent(ev) {
-  if (ev.type === "localIndex") { scheduleSidebarCounts(); scheduleSearchRefresh(); attachmentCenter?.scheduleRefresh(); return; }
+  if (ev.type === "localIndex") { scheduleSidebarCounts(); scheduleSearchRefresh(); scheduleAttachmentCenterRefresh(); return; }
   const a = ev.accountId;
   const configured = account(a);
   if (window.MailBeaconAccountRepair && !window.MailBeaconAccountRepair.acceptEvent(configured, ev)) {
@@ -2106,13 +2582,13 @@ function onMailEvent(ev) {
     }
     viewCache.invalidateFolderGeneration(a, folder);
     scheduleSidebarCounts({ accountId: a, remote: true, force: true, folders: [folder] });
-    attachmentCenter?.scheduleRefresh();
+    scheduleAttachmentCenterRefresh();
     if (selected && affected.has(S.folder) && !S.activeSavedView) {
       refreshChangedFolder(a, S.folder);
     }
     return;
   }
-  if (['searchIndex', 'listIndex'].includes(ev.type)) attachmentCenter?.scheduleRefresh();
+  if (['searchIndex', 'listIndex'].includes(ev.type)) scheduleAttachmentCenterRefresh();
   if (ev.type === 'inbox' || ev.type === 'newMail') invalidateInboxGeneration(a, ev.messages);
   if (['inbox', 'newMail', 'listIndex', 'searchIndex'].includes(ev.type)) scheduleSidebarCounts({ accountId: a, remote: ev.type === 'newMail' });
   const opened = S.sel && S.sel.accountId === a && S.sel.folder === ev.folder && S.sel.uid === ev.uid
@@ -2134,7 +2610,7 @@ function onMailEvent(ev) {
       // Keep the exact identity with this temporary view so a failed full
       // download can retain its text without borrowing another mail's body.
       S.msg = { ...ev.view, source: window.MailBeaconSearch.source(S.sel, ev.view) };
-      render();
+      scheduleRender();
     }
     return;
   }
@@ -2150,6 +2626,7 @@ function onMailEvent(ev) {
       : [];
     if (S.folder === folder || sources.some((src) => src.folder === folder)) {
       if (ev.error) { S.listErrors.set(key(a, S.folder), ev.error); renderList(); }
+      else if (isWindowSuspended()) queueDeferredFolderRefresh(a, S.folder, false);
       else loadList(a, S.folder, { force: true, indexComplete: true });
     }
     return;
@@ -2206,6 +2683,7 @@ function onMailEvent(ev) {
     // 重新读一遍列表即可；读本地索引不碰网络，也不会再触发索引任务
     if (inView && !S.searching && done && !wasDone) {
       if (next.error) { S.listErrors.set(k, next.error); renderList(); }
+      else if (isWindowSuspended()) queueDeferredFolderRefresh(a, folder, false);
       else loadList(a, folder, { force: true, indexComplete: true });
     }
     return;
@@ -2512,13 +2990,18 @@ function onMailEvent(ev) {
       return;
     }
   }
-  render();
+  scheduleRender();
 }
 
 // ---------------------------------------------------------------------------
 // 渲染
 // ---------------------------------------------------------------------------
 function render() {
+  cancelScheduledRender();
+  if (isWindowSuspended()) {
+    suspendDirty.render = true;
+    return;
+  }
   withRenderListCache(() => {
     syncNativeMenu();
     if (!S.accounts.length) {
@@ -2552,6 +3035,10 @@ function navItem(label, iconName, active, attrs, count) {
 }
 
 function renderSidebar() {
+  if (isWindowSuspended()) {
+    suspendDirty.render = true;
+    return;
+  }
   syncNativeMenu();
   const all = S.acct === "all";
   const a = account(S.acct);
@@ -2794,12 +3281,63 @@ function rowHtml(g, grouped, multi) {
   </button></div>`;
 }
 
+function hasRenderedDom(el) {
+  if (!el) return false;
+  if (typeof el.nodeType === "number") return !!(el.firstElementChild || el.childElementCount > 0);
+  return !!(el.firstElementChild || el.childElementCount > 0 || el.innerHTML);
+}
+
+function computeListWindowSig(units, start, end, grouped, multi) {
+  const parts = [`${units.length}|${start}|${end}|${grouped ? 1 : 0}|${multi ? 1 : 0}`];
+  const hasBatch = S.batchMode || S.batch.size > 0;
+  const hasReminders = Array.isArray(S.mailReminders) && S.mailReminders.length > 0;
+  const hasFlagOps = S.flagOperations.size > 0;
+  const hasMoving = S.moving.size > 0;
+  const sentFolder = S.folder !== "INBOX";
+  for (let i = start; i < end; i++) {
+    const g = units[i];
+    if (!g) continue;
+    const m = g.latest;
+    const mk = messageKey(m);
+    const prev = S.previews.get(messagePreviewKey(m)) || "";
+    const sel = !S.batchMode && (grouped ? groupSelected(g) : isSel(m));
+    const checked = hasBatch ? MS().state(g, S.batch) : "";
+    const snooze = hasReminders ? window.MailBeaconProductivity?.snoozeFor(m, S.mailReminders) : null;
+    const pendingFlag = hasFlagOps ? (g.items || [m]).map(item => S.flagOperations.get(MS().key(item))).find(Boolean) : null;
+    const isMoving = hasMoving && S.moving.has(mk);
+    const readOnly = localReadOnly(m);
+    const role = folderInfo(m.accountId, m.folder)?.role || (m.folder === "INBOX" ? "inbox" : m.folder === "__outbox" ? "outbox" : "");
+    const sentView = sentFolder && (role === "sent" || role === "outbox");
+    const who = sentView ? (m.to || "") : g.count > 1 ? g.participants.slice(0, 4).join("\x1f") : (m.fromName || m.fromAddr || "");
+    parts.push(
+      `${m.accountId}\x1f${m.folder}\x1f${m.uid}\x1f${m.receiveEpoch ?? 1}\x1f${m.uidValidity ?? 0}`
+      + `\x1f${g.count}\x1f${g.unread}\x1f${g.flagged ? 1 : 0}\x1f${g.attachment ? 1 : 0}`
+      + `\x1f${sel ? 1 : 0}\x1f${checked}\x1f${isMoving ? 1 : 0}\x1f${readOnly ? 1 : 0}`
+      + `\x1f${pendingFlag ? `${pendingFlag.action}:${pendingFlag.value}` : ""}`
+      + `\x1f${snooze ? snooze.dueAt : ""}`
+      + `\x1f${who}\x1f${m.subject || ""}\x1f${m.date || 0}\x1f${fmtDate(m.date)}\x1f${prev}`,
+    );
+  }
+  return parts.join("\x1e");
+}
+
 function renderList() {
+  if (isWindowSuspended()) {
+    suspendDirty.render = true;
+    return;
+  }
   return withRenderListCache(() => {
   if (typeof batchDrag !== "undefined" && batchDrag) { deferredListRender = true; return; }
-  if (renderProductivityList()) return;
+  if (renderProductivityList()) {
+    listWindow = null;
+    const listEl = $("#list");
+    if (listEl) { listEl._renderSig = ""; listEl._renderHeadSig = ""; listEl._renderVirtual = false; }
+    return;
+  }
   reconcileBatchScope();
   syncNativeMenu();
+  const list = $("#list");
+  if (!list) return;
   const items = currentList();
   const k = key(S.acct, S.folder);
   const loading = S.acct === "all" ? S.accounts.some((a) => S.loading.has(key(a.id, S.folder))) : S.loading.has(k);
@@ -2812,39 +3350,42 @@ function renderList() {
     ? S.accounts.every((a) => !S.lists.has(key(a.id, "INBOX")))
     : !S.lists.has(key(S.acct, "INBOX")));
   const multi = S.accounts.length > 1 && S.acct === "all";
+  const isSearchActive = searchActive();
 
   const activeQuery = document.activeElement?.id === "q" ? document.activeElement.value : null;
   const queryValue = activeQuery ?? S.query;
-  const head = S.searching
-    ? `<div class="search-box">${icon("search")}<input id="q" placeholder="搜索发件人、主题、内容（支持 from: / has:attachment / is:unread）" value="${esc(queryValue)}" autocomplete="off" spellcheck="false"></div>
-       <button class="icon-btn${S.batchMode ? " active" : ""}" data-action="toggle-batch" title="${S.batchMode ? "退出多选" : "多选邮件"}" aria-label="${S.batchMode ? "退出多选" : "多选邮件"}" aria-pressed="${!!S.batchMode}">${icon("checkAll")}</button>
-       <button class="icon-btn" data-action="search-close" title="取消">${icon("x")}</button>
-       <button class="icon-btn" data-action="list-menu" title="更多">${icon("more")}</button>`
-    : `<h1 data-tauri-drag-region>${esc(folderTitle())}</h1>
-       <button class="icon-btn${S.batchMode ? " active" : ""}" data-action="toggle-batch" title="${S.batchMode ? "退出多选" : "多选邮件"}" aria-label="${S.batchMode ? "退出多选" : "多选邮件"}" aria-pressed="${!!S.batchMode}">${icon("checkAll")}</button>
-       <button class="icon-btn${S.checking ? " spin" : ""}" data-action="check-mail" title="收取新邮件 (${primaryShortcut('N', { shift: true })})"${S.checking ? " disabled" : ""}>${icon("refresh")}</button>
-       <button class="icon-btn" data-action="list-menu" title="更多">${icon("more")}</button>`;
-  const filters = S.searching ? "" : filterBar();
+  const titleText = folderTitle();
+  const searchControlsHtml = searchControls();
+  const searchNoticeHtml = isSearchActive ? searchNotice() : "";
+  const bulkBarHtml = bulkBar();
 
   // 记住原来的滚动位置和可视高度，长列表按它算出这次要渲染的行
-  const list = $("#list");
   const oldRows = $(".rows", list);
-  let scroll = oldRows ? oldRows.scrollTop : 0;
+  const oldScroll = oldRows ? oldRows.scrollTop : 0;
+  let scroll = oldScroll;
   const scope = selectionScope();
   let nextListKeys = [];
   const viewHeight = oldRows ? oldRows.clientHeight : 600;
 
-  let body = "";
+  let grouped = null;
+  let units = null;
   let virtual = false;
+  let winStart = 0;
+  let winEnd = 0;
+  let emptyMode = "";
+  let noFolders = false;
+  let canMore = false;
+  let hasMoreSearch = false;
+  let hasMoreSaved = false;
   if (!items.length && (loading || waitingInbox)) {
-    body = Array.from({ length: 8 }, () => `<div class="skeleton"><i style="width:${40 + Math.random() * 25}%"></i><i style="width:${70 + Math.random() * 25}%"></i></div>`).join("");
+    emptyMode = "skeleton";
   } else if (!items.length) {
-    const noFolders = window.MailBeaconViews.needsFolders(S.folder) &&
+    noFolders = window.MailBeaconViews.needsFolders(S.folder) &&
       (S.acct === "all" ? S.accounts : [account(S.acct)].filter(Boolean)).some((a) => !S.folders[a.id]);
-    body = `<div class="list-empty">${searchActive() ? "当前已覆盖内容中没有匹配；请查看上方搜索范围与覆盖" : noFolders ? "还没读到邮箱的文件夹列表，连接后会自动显示" : S.filter !== "all" ? "没有符合筛选的邮件" : "这里没有邮件"}</div>`;
+    emptyMode = `empty:${isSearchActive ? 1 : 0}:${noFolders ? 1 : 0}:${S.filter}`;
   } else {
-    const grouped = listGroups();
-    const units = grouped || items.map((m) => ({ latest: m, items: [m], count: 1, unread: m.seen ? 0 : 1, flagged: m.flagged, attachment: m.attachment }));
+    grouped = listGroups();
+    units = grouped || items.map((m) => ({ latest: m, items: [m], count: 1, unread: m.seen ? 0 : 1, flagged: m.flagged, attachment: m.attachment }));
     // A new reply can replace a conversation's representative. Any retained
     // member still identifies the same visible row for scroll anchoring.
     nextListKeys = units.map(g => g.items.map(listMessageKey));
@@ -2859,23 +3400,111 @@ function renderList() {
     }
     virtual = units.length > VIRTUAL_MIN;
     if (virtual) {
+      const range = listWindowRange(units.length, scroll, viewHeight || 600);
+      winStart = range.start;
+      winEnd = range.end;
+    } else {
+      winStart = 0;
+      winEnd = units.length;
+    }
+    canMore = S.acct !== "all" && !window.MailBeaconViews.isVirtual(S.folder) && !isSearchActive && !S.exhausted.has(k)
+      && (S.morePages.get(k) === true || items.length >= 100) && !S.localSnapshots.has(k);
+    hasMoreSearch = !!(isSearchActive && S.results.get("__search")?.hasMore);
+  }
+  if (!isSearchActive) {
+    hasMoreSaved = snapshots.some(page => page.hasMore);
+  }
+
+  const activeAccountIds = (S.acct === "all" || (S.searching && S.searchScope === "all") || S.activeSavedView)
+    ? S.accounts.map(a => a.id)
+    : [S.acct];
+  const accountsSig = activeAccountIds.map((id) => {
+    const a = account(id);
+    const flds = S.folders[id] || [];
+    return `${id}:${a?.email || ""}:${a?.receiveProtocol || ""}:${flds.length}:${folderByRole(id, "archive")?.path || ""}:${folderByRole(id, "all")?.path || ""}:${folderByRole(id, "trash")?.path || ""}`;
+  }).join(",");
+  const headSig = [
+    scope,
+    titleText,
+    queryValue,
+    S.checking ? 1 : 0,
+    S.batchMode ? 1 : 0,
+    loading ? 1 : 0,
+    localLoading ? 1 : 0,
+    incomplete ? 1 : 0,
+    listError || "",
+    waitingInbox ? 1 : 0,
+    multi ? 1 : 0,
+    visibleListPending,
+    items.length,
+    virtual ? 1 : 0,
+    emptyMode,
+    canMore ? 1 : 0,
+    hasMoreSearch ? 1 : 0,
+    hasMoreSaved ? 1 : 0,
+    accountsSig,
+    searchControlsHtml,
+    searchNoticeHtml,
+    bulkBarHtml,
+  ].join("\x1d");
+  const windowSig = units ? computeListWindowSig(units, winStart, winEnd, !!grouped, multi) : "";
+  const fullSig = `${headSig}\0${windowSig}`;
+  const scrollMoved = scroll !== oldScroll;
+  const searchHead = S.searching ? $("#q", list)?.closest(".list-head") : null;
+  if (
+    hasRenderedDom(list)
+    && list._renderSig === fullSig
+    && !scrollMoved
+    && (!S.searching || !!searchHead)
+    && (!virtual || (listWindow && listWindow.rowsEl === oldRows))
+  ) {
+    renderedListKeys = nextListKeys;
+    renderedListScope = scope;
+    if (virtual && listWindow && units) {
+      listWindow.units = units;
+      listWindow.grouped = !!grouped;
+      listWindow.multi = multi;
+    }
+    if (document.activeElement === oldRows && !S.batchMode) {
+      $(".row.sel", list)?.focus?.({ preventScroll: true });
+    }
+    return;
+  }
+
+  const head = S.searching
+    ? `<div class="search-box">${icon("search")}<input id="q" placeholder="搜索发件人、主题、内容（支持 from: / has:attachment / is:unread）" value="${esc(queryValue)}" autocomplete="off" spellcheck="false"></div>
+       <button class="icon-btn${S.batchMode ? " active" : ""}" data-action="toggle-batch" title="${S.batchMode ? "退出多选" : "多选邮件"}" aria-label="${S.batchMode ? "退出多选" : "多选邮件"}" aria-pressed="${!!S.batchMode}">${icon("checkAll")}</button>
+       <button class="icon-btn" data-action="search-close" title="取消">${icon("x")}</button>
+       <button class="icon-btn" data-action="list-menu" title="更多">${icon("more")}</button>`
+    : `<h1 data-tauri-drag-region>${esc(titleText)}</h1>
+       <button class="icon-btn${S.batchMode ? " active" : ""}" data-action="toggle-batch" title="${S.batchMode ? "退出多选" : "多选邮件"}" aria-label="${S.batchMode ? "退出多选" : "多选邮件"}" aria-pressed="${!!S.batchMode}">${icon("checkAll")}</button>
+       <button class="icon-btn${S.checking ? " spin" : ""}" data-action="check-mail" title="收取新邮件 (${primaryShortcut('N', { shift: true })})"${S.checking ? " disabled" : ""}>${icon("refresh")}</button>
+       <button class="icon-btn" data-action="list-menu" title="更多">${icon("more")}</button>`;
+  const filters = S.searching ? "" : filterBar();
+
+  let body = "";
+  if (emptyMode === "skeleton") {
+    listWindow = null;
+    body = Array.from({ length: 8 }, () => `<div class="skeleton"><i style="width:${40 + Math.random() * 25}%"></i><i style="width:${70 + Math.random() * 25}%"></i></div>`).join("");
+  } else if (!items.length) {
+    listWindow = null;
+    body = `<div class="list-empty">${isSearchActive ? "当前已覆盖内容中没有匹配；请查看上方搜索范围与覆盖" : noFolders ? "还没读到邮箱的文件夹列表，连接后会自动显示" : S.filter !== "all" ? "没有符合筛选的邮件" : "这里没有邮件"}</div>`;
+  } else {
+    if (virtual) {
       // 几千封只渲染可见的一段，上下空白占位撑出滚动条；滚动时 updateListWindow 平移
-      const { start, end } = listWindowRange(units.length, scroll, viewHeight || 600);
-      listWindow = { units, grouped: !!grouped, multi, rowsEl: null, start, end };
-      body = `<div class="rows-top" style="height:${start * ROW_H}px"></div>
-        <div class="rows-window">${units.slice(start, end).map((g) => rowHtml(g, !!grouped, multi)).join("")}</div>
-        <div class="rows-bottom" style="height:${Math.max(0, units.length - end) * ROW_H}px"></div>`;
+      listWindow = { units, grouped: !!grouped, multi, rowsEl: null, start: winStart, end: winEnd };
+      body = `<div class="rows-top" style="height:${winStart * ROW_H}px"></div>
+        <div class="rows-window">${units.slice(winStart, winEnd).map((g) => rowHtml(g, !!grouped, multi)).join("")}</div>
+        <div class="rows-bottom" style="height:${Math.max(0, units.length - winEnd) * ROW_H}px"></div>`;
     } else {
       listWindow = null;
       body = units.map((g) => rowHtml(g, !!grouped, multi)).join("");
     }
-    const canMore = S.acct !== "all" && !window.MailBeaconViews.isVirtual(S.folder) && !searchActive() && !S.exhausted.has(k)
-      && (S.morePages.get(k) === true || items.length >= 100);
-    if (searchActive() && S.results.get("__search")?.hasMore) body += `<button class="list-more" data-action="search-more">加载更多搜索结果</button>`;
-    if (canMore && !S.localSnapshots.has(k)) body += `<button class="list-more" data-action="more">${loading ? "正在加载…" : "加载更早的邮件"}</button>`;
+    if (hasMoreSearch) body += `<button class="list-more" data-action="search-more">加载更多搜索结果</button>`;
+    if (canMore) body += `<button class="list-more" data-action="more">${loading ? "正在加载…" : "加载更早的邮件"}</button>`;
   }
-  if (!searchActive()) {
-    if (snapshots.some(page => page.hasMore)) body += `<button class="list-more" data-action="saved-more"${localLoading ? " disabled" : ""}>${localLoading ? "正在读取本地邮件…" : "加载更早的邮件"}</button>`;
+  if (!isSearchActive) {
+    if (hasMoreSaved) body += `<button class="list-more" data-action="saved-more"${localLoading ? " disabled" : ""}>${localLoading ? "正在读取本地邮件…" : "加载更早的邮件"}</button>`;
     if (incomplete) body += `<button class="list-more" data-action="retry-history"${loading && !listError ? " disabled" : ""}>${listError ? "历史同步失败，点击重试" : loading ? "正在后台核对邮件，本地邮件可继续浏览…" : "历史尚未同步完整，点击继续同步"}</button>`;
   }
 
@@ -2885,8 +3514,7 @@ function renderList() {
   const focusedData = listFocused ? { ...focused.dataset } : null;
   const searchCaret = listFocused && typeof focused.selectionStart === "number" ? [focused.selectionStart,focused.selectionEnd] : null;
   const advancedOpen = $(".search-controls details",list)?.open;
-  const content = `${searchControls()}${filters}${!searchActive() && incomplete ? '<div class="list-note">已显示本地邮件，历史邮件将在后台补齐</div>' : ""}${searchActive() ? searchNotice() : ""}${visibleListPending ? `<button class="list-updates" data-action="merge-list">收到 ${visibleListPending} 封新邮件 · 点击查看</button>` : ""}${bulkBar()}<div class="rows${S.batchMode?" selection-mode":""}" tabindex="-1">${body}</div>`;
-  const searchHead = S.searching ? $("#q", list)?.closest(".list-head") : null;
+  const content = `${searchControlsHtml}${filters}${!isSearchActive && incomplete ? '<div class="list-note">已显示本地邮件，历史邮件将在后台补齐</div>' : ""}${searchNoticeHtml}${visibleListPending ? `<button class="list-updates" data-action="merge-list">收到 ${visibleListPending} 封新邮件 · 点击查看</button>` : ""}${bulkBarHtml}<div class="rows${S.batchMode?" selection-mode":""}" tabindex="-1">${body}</div>`;
   if (searchHead) {
     // 搜索返回、收信和索引更新都可能在选字时重绘。输入框必须始终留在
     // 文档中；移走再放回或重写 value/选区也会打断原生输入法。
@@ -2897,6 +3525,9 @@ function renderList() {
   } else {
     list.innerHTML = `<div class="list-head" data-tauri-drag-region>${head}</div>${content}`;
   }
+  list._renderSig = fullSig;
+  list._renderHeadSig = headSig;
+  list._renderVirtual = virtual;
   const rowsEl = $(".rows", list);
   const advanced = $(".search-controls details",list);
   if (advanced && advancedOpen) advanced.open = true;
@@ -2992,7 +3623,7 @@ async function onOutboxEvent(ev) {
   await loadFolders(ev.accountId);
   if (S.folder === "__outbox" && (S.acct === ev.accountId || S.acct === "all")) await loadList(ev.accountId, "__outbox", { force: true });
   if (S.folder === "__outbox" && !S.outbox.some((i) => S.acct === "all" || i.accountId === S.acct)) S.folder = "INBOX";
-  render();
+  scheduleRender();
 }
 
 async function outboxAction(action) {
@@ -3347,9 +3978,14 @@ function updateReaderFloatNav() {
 }
 
 function renderReader() {
+  if (isWindowSuspended()) {
+    suspendDirty.render = true;
+    return;
+  }
   return withRenderListCache(() => {
   syncNativeMenu();
   const r = $("#reader");
+  if (!r) return;
   const m = findMsg(S.sel);
   if (!S.sel || !m) {
     readerImageAbort?.abort();
@@ -3357,14 +3993,19 @@ function renderReader() {
     clearTimeout(readerImageHideTimer);
     hideReaderLinkPreview();
     cancelReaderScroll();
+    const alreadyEmpty = r.dataset.sig === "" && r._emptyRendered === true && !r._bodyView && hasRenderedDom(r);
     r.dataset.sig = "";
     r._bodyView = null;
-    r.innerHTML = `<div class="toolbar" data-tauri-drag-region></div>
-      <div class="reader-empty"><div><div class="reader-empty-icon">${icon("mail", "big")}</div><div>没有选中邮件</div><p class="reader-empty-sub">选择左侧邮件阅读，或使用快捷键快速处理</p><div class="reader-empty-tips"><span><kbd>J</kbd> / <kbd>K</kbd> 切换</span><span><kbd>Space</kbd> 翻页读未读</span><button class="link" type="button" data-action="compose"><kbd>${esc(primaryShortcut("N"))}</kbd> 写新邮件</button><button class="link" type="button" data-action="shortcuts"><kbd>?</kbd> 快捷键</button></div></div></div>`;
+    if (!alreadyEmpty) {
+      r._emptyRendered = true;
+      r.innerHTML = `<div class="toolbar" data-tauri-drag-region></div>
+        <div class="reader-empty"><div><div class="reader-empty-icon">${icon("mail", "big")}</div><div>没有选中邮件</div><p class="reader-empty-sub">选择左侧邮件阅读，或使用快捷键快速处理</p><div class="reader-empty-tips"><span><kbd>J</kbd> / <kbd>K</kbd> 切换</span><span><kbd>Space</kbd> 翻页读未读</span><button class="link" type="button" data-action="compose"><kbd>${esc(primaryShortcut("N"))}</kbd> 写新邮件</button><button class="link" type="button" data-action="shortcuts"><kbd>?</kbd> 快捷键</button></div></div></div>`;
+    }
     if (!S.sel || readerHintOpening?.seq !== openSeq || readerHintOpening.key !== messageKey(S.sel)) {
       hideReaderHint({ immediate: true });
     }
-    syncDockedComposeLayout();
+    if (alreadyEmpty) syncDockedComposeLayoutIfChanged();
+    else syncDockedComposeLayout();
     return;
   }
   const { items, index: idx } = listEntries();
@@ -3374,6 +4015,23 @@ function renderReader() {
   const moving = S.moving.has(messageKey(m)) || localReadOnly(m);
   const pendingFlag = S.flagOperations.get(MS().key(m));
   const canArchive = !moving && !!hasArchive && role !== "archive" && role !== "all";
+
+  // 正文 iframe 已经在显示同一封邮件时不重建，也跳过大段 toolbar/card HTML 字符串拼装
+  const strip = threadStrip(m);
+  const receiptHtml = v && !v.partial && !v.localOnly ? receiptBar(v, m, role) : "";
+  const outboxHtml = v ? outboxBar(m, role) : "";
+  const extra = `${receiptHtml}${outboxHtml}`;
+  const sig = `${extra}|${key(key(m.accountId, m.folder), m.uid)}|${v ? (v.partial ? "p" : "v") : ""}|${S.msgError}|${S.showImages.size}|${m.flagged}|${idx}|${items.length}|${role}|${moving}|${strip}|${v?.localOnly}|${v?.syncing}|${v?.syncError}|${v?.downloadDeferred}|${v?.downloadError}|${pendingFlag?.action}|${pendingFlag?.value}`;
+  if (r.dataset.sig === sig) {
+    // 文件夹可能在正文之后才加载完成；更新按钮状态时保留正文和滚动位置。
+    const archiveButton = $('[data-action="archive"]', r);
+    if (archiveButton) archiveButton.disabled = !canArchive;
+    highlightReaderSearch();
+    renderReaderHint();
+    syncDockedComposeLayoutIfChanged();
+    return;
+  }
+
   // 完整缓存即可写回复；是否能修改服务器上的原邮件另行判断。
   const wait = !v || v.partial || S.msgError ? " disabled" : "";
   const menuWait = wait || (localReadOnly(m) ? " disabled" : "");
@@ -3419,7 +4077,7 @@ function renderReader() {
     const showImg = canShowRemoteImages(m, v);
     const imgBar = remoteImageBarMarkup(v, m, showImg)
       + (v.localOnly && !v.syncing ? `<div class="img-bar offline-bar" role="status" title="${esc(v.syncError || "连接邮箱后可同步邮件状态")}；删除、移动暂不可用，仍可尝试同步标记、回复并保存草稿"><span>邮件状态未同步</span><button data-action="retry">重新连接</button></div>` : "")
-      + (v.partial || v.localOnly ? "" : receiptBar(v, m, role)) + outboxBar(m, role)
+      + receiptHtml + outboxHtml
       + (v.partial ? `<div class="partial-bar" role="status"${v.downloadError ? ` title="${esc(v.downloadError)}"` : ""}>${icon("clock")}${v.downloadError
         ? '<span>图片和附件下载失败，正文仍可阅读</span><button class="secondary" data-action="download-full">重试下载</button>'
         : v.downloadDeferred
@@ -3451,19 +4109,6 @@ function renderReader() {
     </div>`}`;
   }
 
-  // 正文 iframe 已经在显示同一封邮件时不重建，避免闪烁和滚动位置丢失
-  const strip = threadStrip(m);
-  const extra = v ? `${v.partial || v.localOnly ? "" : receiptBar(v, m, role)}${outboxBar(m, role)}` : "";
-  const sig = `${extra}|${key(key(m.accountId, m.folder), m.uid)}|${v ? (v.partial ? "p" : "v") : ""}|${S.msgError}|${S.showImages.size}|${m.flagged}|${idx}|${items.length}|${role}|${moving}|${strip}|${v?.localOnly}|${v?.syncing}|${v?.syncError}|${v?.downloadDeferred}|${v?.downloadError}|${pendingFlag?.action}|${pendingFlag?.value}`;
-  if (r.dataset.sig === sig) {
-    // 文件夹可能在正文之后才加载完成；更新按钮状态时保留正文和滚动位置。
-    const archiveButton = $('[data-action="archive"]', r);
-    if (archiveButton) archiveButton.disabled = !canArchive;
-    highlightReaderSearch();
-    renderReaderHint();
-    syncDockedComposeLayout();
-    return;
-  }
   const bodyView = v && !S.msgError
     ? { source: window.MailBeaconSearch.source(m, v), html: v.html, text: v.text, partial: !!v.partial,
         remoteAllowed: canShowRemoteImages(m, v) } : null;
@@ -3487,6 +4132,7 @@ function renderReader() {
     : 0;
   r.dataset.sig = sig;
   r._bodyView = bodyView;
+  r._emptyRendered = false;
   if (!keptBody) {
     hideReaderLinkPreview();
     cancelReaderScroll();
@@ -3593,10 +4239,21 @@ function sizeMailImages(doc, fit, signal = null) {
       pollTimer = null;
     }
   };
-  signal?.addEventListener?.("abort", () => { stopPoll(); pending.clear(); }, { once: true });
+  const syncSizePoller = () => {
+    if (!signal?.aborted && pending.size > 0) activeImagePollers.add(poller);
+    else activeImagePollers.delete(poller);
+  };
   const pollPending = () => {
     pollTimer = null;
-    if (signal?.aborted) return pending.clear();
+    if (signal?.aborted) {
+      pending.clear();
+      activeImagePollers.delete(poller);
+      return;
+    }
+    if (isWindowSuspended()) {
+      if (pending.size) suspendDirty.imagePolls = true;
+      return;
+    }
     let anyChanged = false;
     for (const img of [...pending]) {
       if (img.complete) {
@@ -3611,13 +4268,40 @@ function sizeMailImages(doc, fit, signal = null) {
     if (pending.size && pollTicks < MAX_POLL_TICKS && elapsed < MAX_POLL_MS && typeof setTimeout === "function") {
       pollTimer = setTimeout(pollPending, 80);
       pollTimer?.unref?.();
-    } else if (pending.size) {
+    } else {
       pending.clear();
+      syncSizePoller();
     }
   };
+  const poller = {
+    pause() {
+      stopPoll();
+      if (pending.size && !signal?.aborted) suspendDirty.imagePolls = true;
+    },
+    resume() {
+      if (signal?.aborted || !pending.size) {
+        activeImagePollers.delete(poller);
+        return;
+      }
+      if (isWindowSuspended()) {
+        suspendDirty.imagePolls = true;
+        return;
+      }
+      if (pollTimer == null && pollTicks < MAX_POLL_TICKS) {
+        pollStartedAt = Date.now();
+        pollPending();
+      }
+    },
+  };
+  signal?.addEventListener?.("abort", () => { stopPoll(); pending.clear(); activeImagePollers.delete(poller); }, { once: true });
   const trackPending = (img) => {
     if (img.complete || signal?.aborted || typeof doc.readyState !== "string" || typeof setTimeout !== "function") return;
     pending.add(img);
+    syncSizePoller();
+    if (isWindowSuspended()) {
+      suspendDirty.imagePolls = true;
+      return;
+    }
     if (pollTimer == null) {
       pollTicks = 0;
       pollStartedAt = Date.now();
@@ -3628,7 +4312,13 @@ function sizeMailImages(doc, fit, signal = null) {
   const update = (img) => img.toggleAttribute("data-mailbeacon-loaded", img.complete && img.naturalWidth > 0);
   const changed = (e) => {
     if (e.target?.tagName !== "IMG") return;
-    if (e.target.complete) pending.delete(e.target);
+    if (e.target.complete) {
+      pending.delete(e.target);
+      if (!pending.size) {
+        stopPoll();
+        syncSizePoller();
+      }
+    }
     update(e.target);
     fit();
   };
@@ -4521,42 +5211,99 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
       directPollTimer = null;
     }
   };
-  signal?.addEventListener?.("abort", () => {
+  const syncDirectPoller = () => {
+    if (!signal?.aborted && directChecks.size > 0) activeImagePollers.add(directPoller);
+    else activeImagePollers.delete(directPoller);
+  };
+  const addDirectCheck = (fn) => {
+    if (signal?.aborted) return;
+    directChecks.add(fn);
+    syncDirectPoller();
+  };
+  const removeDirectCheck = (fn) => {
+    directChecks.delete(fn);
+    if (!directChecks.size) {
+      stopDirectPoll();
+      activeImagePollers.delete(directPoller);
+    }
+  };
+  const clearDirectChecks = () => {
     stopDirectPoll();
     directChecks.clear();
-    while (fetchQueue.length) {
-      const item = fetchQueue.shift();
-      item?.onDone?.();
-    }
-  }, { once: true });
+    activeImagePollers.delete(directPoller);
+  };
   const sweepDirect = () => {
     for (const check of [...directChecks]) check();
   };
   const ensureDirectPoll = (isContinuation = false) => {
     if (!directChecks.size || directPollTimer != null || signal?.aborted || typeof setTimeout !== "function") return;
+    syncDirectPoller();
+    if (isWindowSuspended()) {
+      suspendDirty.imagePolls = true;
+      return;
+    }
     if (!isContinuation) {
       directPollTicks = 0;
       directPollStartedAt = Date.now();
     }
     if (directPollTicks >= DIRECT_POLL_MAX_TICKS || (Date.now() - directPollStartedAt) >= DIRECT_POLL_MAX_MS) {
-      directChecks.clear();
+      clearDirectChecks();
       return;
     }
     directPollTimer = setTimeout(() => {
       directPollTimer = null;
-      if (signal?.aborted) return;
+      if (signal?.aborted) {
+        clearDirectChecks();
+        return;
+      }
+      if (isWindowSuspended()) {
+        if (directChecks.size) suspendDirty.imagePolls = true;
+        return;
+      }
       directPollTicks++;
       sweepDirect();
       if (directChecks.size) {
         if (directPollTicks < DIRECT_POLL_MAX_TICKS && (Date.now() - directPollStartedAt) < DIRECT_POLL_MAX_MS) {
           ensureDirectPoll(true);
         } else {
-          directChecks.clear();
+          clearDirectChecks();
         }
+      } else {
+        syncDirectPoller();
       }
     }, 100);
     directPollTimer?.unref?.();
   };
+  const directPoller = {
+    pause() {
+      stopDirectPoll();
+      if (directChecks.size && !signal?.aborted) suspendDirty.imagePolls = true;
+    },
+    resume() {
+      if (signal?.aborted || !directChecks.size) {
+        activeImagePollers.delete(directPoller);
+        return;
+      }
+      if (isWindowSuspended()) {
+        suspendDirty.imagePolls = true;
+        return;
+      }
+      sweepDirect();
+      if (directChecks.size && directPollTicks < DIRECT_POLL_MAX_TICKS) {
+        directPollStartedAt = Date.now();
+        ensureDirectPoll(true);
+      } else {
+        clearDirectChecks();
+      }
+    },
+  };
+  signal?.addEventListener?.("abort", () => {
+    clearDirectChecks();
+    while (fetchQueue.length) {
+      const item = fetchQueue.shift();
+      item?.onDone?.();
+    }
+  }, { once: true });
   const report = () => {
     if (signal?.aborted) return;
     const totalPending = pendingDirect + fetchRunning + fetchQueue.length;
@@ -4612,7 +5359,7 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
     if (!liveUrl || img?.complete) return;
     let settled = false;
     const cleanup = () => {
-      directChecks.delete(checkLateLoad);
+      removeDirectCheck(checkLateLoad);
       img?.removeEventListener?.("load", tryRecover);
       img?.removeEventListener?.("error", stopWatch);
     };
@@ -4637,7 +5384,7 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
       if (hasDecodedRealImage(img)) tryRecover();
       else if (img?.complete) stopWatch();
     };
-    directChecks.add(checkLateLoad);
+    addDirectCheck(checkLateLoad);
     ensureDirectPoll();
     signal?.addEventListener?.("abort", stopWatch, { once: true });
     img?.addEventListener?.("load", tryRecover, { once: true });
@@ -4726,7 +5473,7 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
         if (settled) return false;
         settled = true;
         if (stallTimer != null) { clearTimeout(stallTimer); stallTimer = null; }
-        directChecks.delete(checkComplete);
+        removeDirectCheck(checkComplete);
         cleanup();
         pendingDirect = Math.max(0, pendingDirect - 1);
         return true;
@@ -4764,7 +5511,7 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
         img.removeEventListener?.("load", onLoad);
         img.removeEventListener?.("error", onError);
       };
-      directChecks.add(checkComplete);
+      addDirectCheck(checkComplete);
       ensureDirectPoll();
       if (typeof setTimeout === "function") {
         stallTimer = setTimeout(fallbackToBackend, DIRECT_IMAGE_STALL_MS);
@@ -5425,6 +6172,8 @@ function paintBatchSelection() {
   for (const button of document.querySelectorAll?.('.bulk-actions button') || []) button.disabled = !count || S.moving.size > 0;
   const clear = $('[data-action="bulk-clear"]');
   if (clear) clear.disabled = !count;
+  const list = $("#list");
+  if (list) { list._renderSig = ""; list._renderHeadSig = ""; }
   syncNativeMenu();
 }
 function validBatchDrag(drag) {
@@ -5861,7 +6610,10 @@ function goNow(folder, acct = S.acct) {
 }
 
 /** 从系统通知打开：切视图时不走 go() 的 ++openSeq，避免取消紧随其后的 openMessage。 */
-function openFromNotification(sel) { return guardComposeNavigation(() => openFromNotificationNow(sel), sel); }
+function openFromNotification(sel) {
+  markWakingFromBackend();
+  return guardComposeNavigation(() => openFromNotificationNow(sel), sel);
+}
 async function openFromNotificationNow(sel) {
   const plan = window.MailBeaconNotificationOpen?.planOpenFromNotification?.(sel, {
     acct: S.acct,
@@ -5949,13 +6701,26 @@ function nativeMenuStates() {
 }
 function syncNativeMenu() {
   if (!nativeMenuStarted || nativeMenuQueued) return;
+  if (isWindowSuspended()) {
+    clearTimeout(nativeMenuExpiryTimer);
+    nativeMenuExpiryTimer = null;
+    suspendDirty.nativeMenu = true;
+    return;
+  }
   nativeMenuQueued = true;
   Promise.resolve().then(flushNativeMenu);
 }
 async function flushNativeMenu() {
   nativeMenuQueued = false;
+  if (isWindowSuspended()) {
+    clearTimeout(nativeMenuExpiryTimer);
+    nativeMenuExpiryTimer = null;
+    suspendDirty.nativeMenu = true;
+    return;
+  }
   if (nativeMenuWriting) { nativeMenuDirty = true; return; }
   clearTimeout(nativeMenuExpiryTimer);
+  nativeMenuExpiryTimer = null;
   const expiry = S.lastOperation?.undoToken && S.lastOperation.expiresAt;
   if (expiry > Date.now()) nativeMenuExpiryTimer = setTimeout(syncNativeMenu, Math.min(2147483647, expiry - Date.now() + 1));
   const states = nativeMenuStates();
@@ -6717,6 +7482,28 @@ function composePersistenceBarrier(sheet) {
 }
 
 let dockedComposeObserver = null;
+let lastDockedComposeSig = null;
+
+function dockedComposeStateSig() {
+  const host = $("#compose-host");
+  const sheet = activeCompose();
+  const inlineOpen = !!sheet && sheet.dataset?.mode === "inline" && !!host && !host.hidden;
+  const readerOpen = !!S.sel && !!findMsg(S.sel) && !$("#sidebar")?.hidden;
+  const docked = inlineOpen && readerOpen;
+  const mode = sheet?.dataset?.mode || "";
+  const headersOpen = inlineOpen && !!sheet.classList?.contains?.("inline-headers-open");
+  const toVal = inlineOpen && !headersOpen ? ($("#c-to", sheet)?.value || "") : "";
+  const ccVal = inlineOpen && !headersOpen ? ($("#c-cc", sheet)?.value || "") : "";
+  const hasDockedClass = !!host?.classList?.contains?.("is-docked");
+  const hasAppDockedClass = !!$("#app")?.classList?.contains?.("has-docked-reply");
+  return `${!!sheet}|${mode}|${!!host?.hidden}|${readerOpen}|${docked}|${hasDockedClass}|${hasAppDockedClass}|${headersOpen}|${toVal}|${ccVal}`;
+}
+
+function syncDockedComposeLayoutIfChanged() {
+  const sig = dockedComposeStateSig();
+  if (sig === lastDockedComposeSig) return;
+  syncDockedComposeLayout();
+}
 
 function updateDockedReplyPad() {
   const host = $("#compose-host");
@@ -6769,6 +7556,7 @@ function syncDockedComposeLayout() {
   }
   if (sheet) syncComposeInlineSummary(sheet);
   updateDockedReplyPad();
+  lastDockedComposeSig = dockedComposeStateSig();
 }
 
 function setComposeMode(sheet, mode) {
@@ -9331,7 +10119,7 @@ function onBodyCacheCleared(event) {
     cleanup.seq++; cleanup.phase = 'idle'; cleanup.preview = cleanup.result = cleanup.error = null;
   }
   renderBodyCacheStatus(id);
-  attachmentCenter?.scheduleRefresh();
+  scheduleAttachmentCenterRefresh();
   fetchBodyCache(id, 'body_cache_status', event.receiveEpoch)
     .then(() => { if (account(id) && (account(id).receiveEpoch ?? 1) === event.receiveEpoch) renderBodyCacheStatus(id); })
     .catch(error => console.warn('清理后读取缓存占用失败', error));
@@ -9848,6 +10636,10 @@ function renderWelcome() {
   // under inline-size containment once the welcome view hides the other panes.
   $("#reader").style.gridColumn = "1 / -1";
   $("#sidebar").hidden = $("#list").hidden = true;
+  listWindow = null;
+  const listEl = $("#list");
+  if (listEl) { listEl._renderSig = ""; listEl._renderHeadSig = ""; listEl._renderVirtual = false; }
+  $("#reader")._emptyRendered = false;
   if ($(".welcome")) return;
   $("#reader").innerHTML = `<div class="toolbar" data-tauri-drag-region style="border:0;background:none"></div>
     <div class="welcome"><div class="welcome-card">
@@ -9862,7 +10654,10 @@ function leaveWelcome() {
   $("#app").style.gridTemplateColumns = "";
   $("#reader").style.gridColumn = "";
   $("#sidebar").hidden = $("#list").hidden = false;
+  const listEl = $("#list");
+  if (listEl) { listEl._renderSig = ""; listEl._renderHeadSig = ""; listEl._renderVirtual = false; }
   $("#reader").dataset.sig = "";
+  $("#reader")._emptyRendered = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -11279,12 +12074,18 @@ function onSendRecord(record) {
 }
 function renderSendBuffer() {
   if(!window.MailBeaconProductivity||!document.body)return;
+  if (isWindowSuspended()) {
+    clearTimeout(bufferTick);
+    bufferTick = null;
+    suspendDirty.sendBuffer = true;
+    return;
+  }
   let stack=$('#send-buffer-stack');if(!stack){stack=document.createElement('div');stack.id='send-buffer-stack';stack.className='send-buffer-stack';stack.setAttribute('aria-label','发送队列');document.body.append(stack);}
   const active=S.bufferRecords.filter(r=>['buffered','paused','submitting'].includes(r.status));
   const signature=JSON.stringify(active.map(r=>[r.id,r.status,r.version]));
   if(stack.dataset.signature!==signature){stack.dataset.signature=signature;stack.innerHTML=window.MailBeaconProductivity.bufferMarkup(active);}
   for(const node of stack.querySelectorAll('[data-buffer-id]')){const r=active.find(r=>r.id===node.dataset.bufferId);if(r?.status==='buffered')$('.buffer-state',node).textContent=`${Math.max(0,Math.ceil((r.deadline-Date.now())/1000))} 秒后发送`;}
-  clearTimeout(bufferTick);if(active.some(r=>r.status==='buffered'))bufferTick=setTimeout(renderSendBuffer,250);
+  clearTimeout(bufferTick);bufferTick=null;if(active.some(r=>r.status==='buffered'))bufferTick=setTimeout(renderSendBuffer,250);
 }
 async function bufferAction(action,record) {
   const explicitRestore = action === 'restore';
@@ -11333,12 +12134,17 @@ async function productivityClick(event) {
   if(action){event.preventDefault();try{if(action==='refresh')await refreshMailReminders();else if(action==='check'){toast('正在核对已同步范围…');const rows=await invoke('check_mail_reminders',{accountId:S.acct==='all'?null:S.acct});if(Array.isArray(rows))rows.forEach(upsertReminder);renderSidebar();renderList();}else if(action==='cancel-scan'){await Promise.all((S.acct==='all'?S.accounts:S.accounts.filter(a=>a.id===S.acct)).map(a=>invoke('cancel_mail_reminder_scan',{accountId:a.id})));toast('已请求取消核对');}}catch(error){fail(error);}return true;}
   return false;
 }
-document.addEventListener('visibilitychange',()=>{if(document.documentElement)document.documentElement.dataset.windowHidden=String(document.hidden);if(!document.hidden)renderSendBuffer();});
+function onTrayCompose() {
+  markWakingFromBackend();
+  return runNativeMenuAction("compose").catch(fail);
+}
+document.addEventListener('visibilitychange', onDocumentVisibilityChange);
 
 // ---------------------------------------------------------------------------
 // 启动
 // ---------------------------------------------------------------------------
 (async function boot() {
+  syncWindowSuspensionState({ forceDataset: true });
   loadImagePrefs();
   S.ui = loadUiPrefs();
   const railExpand = $("#rail-expand");
@@ -11367,16 +12173,17 @@ document.addEventListener('visibilitychange',()=>{if(document.documentElement)do
   const notificationDelivery = window.MailBeaconNotificationOpen?.createDelivery({
     invoke, open: sel => openFromNotification(sel), onError: fail,
   });
-  await listen("tray-compose", () => runNativeMenuAction("compose").catch(fail));
+  await listen("tray-compose", () => onTrayCompose());
   await Promise.all([
     initNativeMenu(),
+    listen("main-window-visibility", (e) => onBackendWindowVisibility(e.payload)),
     listen("mail", (e) => onMailEvent(e.payload)),
     listen("body-cache-cleared", e => onBodyCacheCleared(e.payload)),
     listen("attachments-dropped", (e) => onAttachmentsDropped(e.payload)),
     listen("outbox", (e) => onOutboxEvent(e.payload)),
     listen("sidebarCounts", (e) => onSidebarCountsEvent(e.payload)),
     listen("send-record-changed", e => { onSendRecord(e.payload); window.MailBeaconSendRecords?.changed(); }),
-    listen("mail-reminder-changed", e => { upsertReminder(e.payload); renderSidebar(); renderList(); }),
+    listen("mail-reminder-changed", e => { upsertReminder(e.payload); scheduleRender(); }),
     listen("attachment-preview-closed", e => window.MailBeaconAttachments?.nativeClosed(e.payload)),
     listen("open-mail", (e) => notificationDelivery?.receive(e.payload)),
   ]);
@@ -11384,6 +12191,10 @@ document.addEventListener('visibilitychange',()=>{if(document.documentElement)do
   // 设置在 savePrefs 里也会补读；这里提前读好，打开设置时显示的就是已保存的值
   loadPrefsOnce().then(() => syncPrefsForm()).catch((e) => console.warn("读取设置失败", e));
   const snap = await invoke("snapshot");
+  if (!backendVisibilityEventSeen) {
+    backendWindowVisible = snap.windowVisible ?? true;
+    syncWindowSuspensionState({ forceDataset: true });
+  }
   S.accounts = snap.accounts;
   refreshComposeRecoveries();
   refreshProductivity();
@@ -11413,6 +12224,11 @@ document.addEventListener('visibilitychange',()=>{if(document.documentElement)do
 // 第一次添加账号后从欢迎页切到三栏
 const _render = render;
 render = function () {
+  if (isWindowSuspended()) {
+    cancelScheduledRender();
+    suspendDirty.render = true;
+    return;
+  }
   if (S.accounts.length && $("#sidebar").hidden) leaveWelcome();
   _render();
 };
