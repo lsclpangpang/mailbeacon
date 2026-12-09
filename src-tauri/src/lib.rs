@@ -37,6 +37,8 @@ mod export;
 mod html_mail;
 mod imap;
 mod lanes;
+#[cfg(target_os = "macos")]
+mod macos_notify;
 mod mail_read_commands;
 mod mail_ref;
 mod mime;
@@ -69,7 +71,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -79,6 +81,7 @@ use futures::future::BoxFuture;
 use serde::Serialize;
 use tauri::menu::MenuBuilder;
 use tauri::{AppHandle, Emitter, Manager, State, async_runtime::JoinHandle};
+#[cfg(not(target_os = "macos"))]
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use tokio::{sync::broadcast, time::timeout};
@@ -415,6 +418,7 @@ struct BackgroundDeltaJob {
 pub struct AppState {
     compose_recovery: compose_recovery::ComposeRecovery,
     send_buffer_wake: tokio::sync::Notify,
+    mail_reminders_wake: tokio::sync::Notify,
     compose_publish_gate: tokio::sync::Mutex<()>,
     mail_reminder_scans: Mutex<HashMap<String, Arc<AtomicBool>>>,
     operations: std::result::Result<operations::Journal, String>,
@@ -432,7 +436,9 @@ pub struct AppState {
     lanes: lanes::Lanes<imap::ImapStream>,
     /// 每个账号最近一次打开邮件的序号
     turns: Arc<lanes::Turns>,
+    /// 所有写入须经 `set_cached_folders` / `clear_cached_folders` 以联动推进 `catalog_revs`。
     folders: Mutex<HashMap<String, Vec<Folder>>>,
+    catalog_revs: Mutex<HashMap<String, u64>>,
     live: Mutex<HashMap<String, Live>>,
     /// 摘要请求（部分 FETCH）出错过的账号，不再请求，避免反复断线重连
     no_preview: Mutex<std::collections::HashSet<String>>,
@@ -455,8 +461,10 @@ pub struct AppState {
     outbox_wake: tokio::sync::Notify,
     /// 后台到点发送和「立即发送」不能同时发同一封
     outbox_send: tokio::sync::Mutex<()>,
-    /// 已经发出、但本地副本没删掉的定时邮件：不能再发
+    /// 已经发出、但本地副本没删掉的定时邮件：不能再发。
+    /// 所有写入须经 `mark_outbox_sent` / `extend_outbox_sent` 以联动推进 `outbox_sent_rev`。
     outbox_sent: Mutex<std::collections::HashSet<(String, u32)>>,
+    outbox_sent_rev: AtomicU64,
     /// 本地数据库：通讯录、最近联系人等。打不开时为错误信息，其余功能照常使用。
     db: std::result::Result<contacts::Db, String>,
     /// 已记录过发件人的邮件（账号、文件夹、UID），同一封邮件只记一次
@@ -474,6 +482,15 @@ pub struct AppState {
     /// 每个「账号|文件夹」的索引进度（内存里，跨搜索复用）
     search_jobs: Arc<Mutex<HashMap<String, SearchJob>>>,
     sidebar_count_jobs: Mutex<HashMap<String, sidebar_counts::Refresh>>,
+    sidebar_counts_cache: Mutex<
+        HashMap<
+            String,
+            (
+                sidebar_counts::AccountCountKey,
+                sidebar_counts::AccountCounts,
+            ),
+        >,
+    >,
     /// 每个「账号|文件夹」的索引连续失败了几次（决定多久后自动再试），以及是否已经排了一次重试
     search_failures: Arc<Mutex<HashMap<String, (u32, bool)>>>,
     /// 打开没索引过的文件夹时，后台补建摘要索引的上次开始时间（防抖）
@@ -496,6 +513,8 @@ pub struct AppState {
     wake: broadcast::Sender<()>,
     /// 界面「收取」按钮的请求，交给各账号的收信连接处理
     checks: sync::CheckMail,
+    /// 主窗口当前是否可见（与前端 `document.hidden` 构成双信号挂起机制）。
+    main_window_visible: AtomicBool,
 }
 
 impl AppState {
@@ -513,6 +532,57 @@ impl AppState {
             id,
             self.configured_account(id)?.receive_epoch,
         ))
+    }
+
+    pub(crate) fn set_cached_folders(&self, account_id: &str, folders: Vec<Folder>) {
+        self.folders
+            .lock()
+            .unwrap()
+            .insert(account_id.to_owned(), folders);
+        let mut revs = self.catalog_revs.lock().unwrap();
+        *revs.entry(account_id.to_owned()).or_default() += 1;
+    }
+
+    pub(crate) fn clear_cached_folders(&self, account_id: &str) {
+        self.folders.lock().unwrap().remove(account_id);
+        let mut revs = self.catalog_revs.lock().unwrap();
+        *revs.entry(account_id.to_owned()).or_default() += 1;
+    }
+
+    pub(crate) fn catalog_revision(&self, account_id: &str) -> u64 {
+        self.catalog_revs
+            .lock()
+            .unwrap()
+            .get(account_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn mark_outbox_sent(&self, account_id: String, id: u32) {
+        let inserted = self.outbox_sent.lock().unwrap().insert((account_id, id));
+        if inserted {
+            self.outbox_sent_rev.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn extend_outbox_sent(&self, items: impl IntoIterator<Item = (String, u32)>) {
+        let changed = {
+            let mut sent = self.outbox_sent.lock().unwrap();
+            let before = sent.len();
+            sent.extend(items);
+            sent.len() != before
+        };
+        if changed {
+            self.outbox_sent_rev.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn outbox_sent_revision(&self) -> u64 {
+        self.outbox_sent_rev.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn evict_sidebar_counts_cache(&self, account_id: &str) {
+        self.sidebar_counts_cache.lock().unwrap().remove(account_id);
     }
 
     /// 接收端点变更后只撤销旧身份的会话数据；磁盘旧快照保留但不再注册为当前缓存。
@@ -537,6 +607,8 @@ impl AppState {
         if let Ok(records) = &self.send_records {
             if let Err(error) = records.invalidate_reminders(account_id, old_epoch, false) {
                 eprintln!("旧邮箱提醒隔离失败：{error:#}");
+            } else {
+                self.mail_reminders_wake.notify_one();
             }
         }
         if let Some(scan) = self.mail_reminder_scans.lock().unwrap().get(account_id) {
@@ -574,7 +646,8 @@ impl AppState {
             .lock()
             .unwrap()
             .retain(|key, _| !key.starts_with(&prefix));
-        self.folders.lock().unwrap().remove(account_id);
+        self.clear_cached_folders(account_id);
+        self.evict_sidebar_counts_cache(account_id);
         self.live.lock().unwrap().remove(account_id);
         self.pop3.lock().unwrap().remove(account_id);
         self.rule_memory.lock().unwrap().remove(account_id);
@@ -1908,10 +1981,7 @@ impl AppState {
         if let Ok(index) = self.search_index() {
             index.save_folders(id, epoch, &list)?;
         }
-        self.folders
-            .lock()
-            .unwrap()
-            .insert(id.to_string(), list.clone());
+        self.set_cached_folders(id, list.clone());
         Ok(list)
     }
 
@@ -1950,73 +2020,7 @@ impl AppState {
             return;
         }
         let mut live = self.live.lock().unwrap();
-        match ev {
-            Event::Status {
-                account_id,
-                state,
-                detail,
-            } => {
-                let l = live.entry(account_id.to_string()).or_default();
-                l.state = state.to_string();
-                l.detail = detail.clone();
-            }
-            Event::Inbox {
-                account_id,
-                messages,
-                ..
-            } => live.entry(account_id.to_string()).or_default().inbox = messages.clone(),
-            Event::NewMail {
-                account_id,
-                messages,
-                ..
-            } => {
-                let l = live.entry(account_id.to_string()).or_default();
-                let mut all = messages.clone();
-                all.append(&mut l.inbox);
-                l.inbox = all;
-            }
-            Event::Unread {
-                account_id, count, ..
-            } => live.entry(account_id.to_string()).or_default().unread = *count,
-            Event::Flags {
-                account_id,
-                folder,
-                min_uid,
-                items,
-                partial,
-                ..
-            } => {
-                if let Some(l) = live.get_mut(*account_id) {
-                    let is_inbox = folder.eq_ignore_ascii_case("INBOX");
-                    if is_inbox && !*partial {
-                        l.inbox
-                            .retain(|m| m.uid < *min_uid || items.iter().any(|f| f.uid == m.uid));
-                    }
-                    for f in items {
-                        for m in &mut l.inbox {
-                            if (is_inbox && m.uid == f.uid)
-                                || (f.gm_msgid.is_some() && m.gm_msgid == f.gm_msgid)
-                            {
-                                m.seen = f.seen;
-                                m.flagged = f.flagged;
-                                if let Some(ref labels) = f.gm_labels {
-                                    m.gm_labels = labels.clone();
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Event::AutoDownload { .. }
-            | Event::BulkDownload { .. }
-            | Event::RuleError { .. }
-            | Event::SearchIndex { .. }
-            | Event::ListIndex { .. }
-            | Event::FolderChanged { .. }
-            | Event::MessageProgress { .. }
-            | Event::MessagePartial { .. }
-            | Event::BodyCache { .. } => {}
-        }
+        record_live_event(&mut live, ev);
     }
 
     fn start_watcher(&self, app: &AppHandle, acct: Account, secrets: credentials::AccountSecrets) {
@@ -2151,6 +2155,110 @@ impl AppState {
     }
 }
 
+const LIVE_INBOX_CAP: usize = 200;
+
+fn record_live_event(live: &mut HashMap<String, Live>, ev: &Event) {
+    match ev {
+        Event::Status {
+            account_id,
+            state,
+            detail,
+        } => {
+            let l = live.entry(account_id.to_string()).or_default();
+            l.state = state.to_string();
+            l.detail = detail.clone();
+        }
+        Event::Inbox {
+            account_id,
+            messages,
+            ..
+        } => {
+            let mut inbox = messages.clone();
+            inbox.truncate(LIVE_INBOX_CAP);
+            live.entry(account_id.to_string()).or_default().inbox = inbox;
+        }
+        Event::NewMail {
+            account_id,
+            messages,
+            ..
+        } => {
+            let l = live.entry(account_id.to_string()).or_default();
+            let incoming_uids: std::collections::HashSet<u32> =
+                messages.iter().map(|m| m.uid).collect();
+            let mut all = messages.clone();
+            for existing in l.inbox.drain(..) {
+                if !incoming_uids.contains(&existing.uid) {
+                    all.push(existing);
+                }
+            }
+            all.truncate(LIVE_INBOX_CAP);
+            l.inbox = all;
+        }
+        Event::Unread {
+            account_id, count, ..
+        } => live.entry(account_id.to_string()).or_default().unread = *count,
+        Event::Flags {
+            account_id,
+            folder,
+            min_uid,
+            items,
+            partial,
+            ..
+        } => {
+            if let Some(l) = live.get_mut(*account_id) {
+                let is_inbox = folder.eq_ignore_ascii_case("INBOX");
+                let by_uid: HashMap<u32, &imap::FlagState> = if is_inbox {
+                    items.iter().map(|f| (f.uid, f)).collect()
+                } else {
+                    HashMap::new()
+                };
+                if is_inbox && !*partial {
+                    l.inbox
+                        .retain(|m| m.uid < *min_uid || by_uid.contains_key(&m.uid));
+                }
+                let by_gm: HashMap<&str, &imap::FlagState> = items
+                    .iter()
+                    .filter_map(|f| {
+                        f.gm_msgid
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(|gm| (gm, f))
+                    })
+                    .collect();
+                for m in &mut l.inbox {
+                    let matched = (if is_inbox {
+                        by_uid.get(&m.uid).copied()
+                    } else {
+                        None
+                    })
+                    .or_else(|| {
+                        m.gm_msgid
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .and_then(|gm| by_gm.get(gm).copied())
+                    });
+                    if let Some(f) = matched {
+                        m.seen = f.seen;
+                        m.flagged = f.flagged;
+                        if let Some(ref labels) = f.gm_labels {
+                            m.gm_labels = labels.clone();
+                        }
+                    }
+                }
+            }
+        }
+        Event::AutoDownload { .. }
+        | Event::BulkDownload { .. }
+        | Event::RuleError { .. }
+        | Event::SearchIndex { .. }
+        | Event::ListIndex { .. }
+        | Event::FolderChanged { .. }
+        | Event::MessageProgress { .. }
+        | Event::MessagePartial { .. }
+        | Event::BodyCache { .. } => {}
+    }
+}
+
 async fn run_gmail_all_mail_delta_once(app: &AppHandle, account_id: &str, epoch: u64) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
@@ -2223,11 +2331,7 @@ async fn run_gmail_all_mail_delta_once(app: &AppHandle, account_id: &str, epoch:
             .await
         {
             let (folders, found_all) = found;
-            state
-                .folders
-                .lock()
-                .unwrap()
-                .insert(account_id.to_string(), folders);
+            state.set_cached_folders(account_id, folders);
             all_mail_opt = found_all;
         }
     }
@@ -2556,6 +2660,7 @@ struct Snapshot {
     live: HashMap<String, Live>,
     auto_downloads: HashMap<String, auto_download::Status>,
     bulk_downloads: HashMap<String, bulk_download::Status>,
+    window_visible: bool,
 }
 
 #[tauri::command]
@@ -2571,6 +2676,7 @@ fn snapshot(state: State<'_, AppState>) -> Snapshot {
             .iter()
             .map(|(id, task)| (id.clone(), task.status.clone()))
             .collect(),
+        window_visible: state.main_window_visible.load(Ordering::Acquire),
     }
 }
 
@@ -2885,6 +2991,8 @@ async fn remove_account(state: State<'_, AppState>, account_id: String) -> CmdRe
     for warning in warnings {
         eprintln!("邮箱已移除，本地清理待重试：{warning}");
     }
+    state.send_buffer_wake.notify_one();
+    state.mail_reminders_wake.notify_one();
     let bulk_control = state
         .bulk_downloads
         .lock()
@@ -2925,7 +3033,8 @@ async fn remove_account(state: State<'_, AppState>, account_id: String) -> CmdRe
     {
         handle.abort();
     }
-    state.folders.lock().unwrap().remove(&account_id);
+    state.clear_cached_folders(&account_id);
+    state.evict_sidebar_counts_cache(&account_id);
     state.live.lock().unwrap().remove(&account_id);
     state.secrets.lock().unwrap().remove(&account_id);
     let disk = {
@@ -3052,14 +3161,14 @@ async fn create_folder(
         return Err("POP3 只有收件箱，不支持创建文件夹".into());
     }
     // 即使 CREATE 后回读失败，也不能继续保留旧列表。
-    state.folders.lock().unwrap().remove(&account_id);
+    state.clear_cached_folders(&account_id);
     let (folder, folders) = state
         .with_cmd(&account_id, |c, _| {
             Box::pin(async move { imap::create_folder(&mut c.s, &name).await })
         })
         .await
         .map_err(err)?;
-    state.folders.lock().unwrap().insert(account_id, folders);
+    state.set_cached_folders(&account_id, folders);
     Ok(folder)
 }
 
@@ -5541,7 +5650,7 @@ async fn outbox_worker(app: AppHandle) {
         if let Ok(store) = state.send_records.as_ref() {
             let accounts = state.store.lock().unwrap().accounts.clone();
             match sending::recover_outbox(store, &state.outbox, &accounts) {
-                Ok(accepted) => state.outbox_sent.lock().unwrap().extend(accepted),
+                Ok(accepted) => state.extend_outbox_sent(accepted),
                 Err(e) => eprintln!("恢复定时发送记录失败：{e:#}"),
             }
         }
@@ -5923,11 +6032,7 @@ async fn move_messages(
                 })
                 .await
                 .map_err(err)?;
-            state
-                .folders
-                .lock()
-                .unwrap()
-                .insert(account_id.clone(), folders.clone());
+            state.set_cached_folders(&account_id, folders.clone());
             (
                 resolve_move_target(&folders, &folder, &role, target.as_deref()).map_err(err)?,
                 false,
@@ -5947,7 +6052,7 @@ async fn move_messages(
         .await;
     if let Err(e) = move_result {
         if used_cache {
-            state.folders.lock().unwrap().remove(&account_id);
+            state.clear_cached_folders(&account_id);
         }
         return Err(err(e));
     }
@@ -7788,21 +7893,35 @@ async fn save_to_sent(state: &AppState, id: &str, message_id: &str, raw: Vec<u8>
     Ok(())
 }
 
+static LAST_BADGE: AtomicI64 = AtomicI64::new(-1);
+
+fn badge_tooltip(count: i64) -> String {
+    if count > 0 {
+        format!("MailBeacon · {count} 封未读")
+    } else {
+        "MailBeacon".into()
+    }
+}
+
+fn should_apply_badge(last: &AtomicI64, count: i64) -> bool {
+    let normalized = count.max(0);
+    last.swap(normalized, Ordering::AcqRel) != normalized
+}
+
 /// Dock 图标上的未读数，同时更新托盘图标的提示文字。
 /// Dock 角标只在 macOS 上设置：Linux 上这个调用走 D-Bus，没有会话总线时会卡住主线程。
 #[tauri::command]
 fn set_badge(app: AppHandle, count: i64) {
+    let normalized = count.max(0);
+    if !should_apply_badge(&LAST_BADGE, normalized) {
+        return;
+    }
     #[cfg(target_os = "macos")]
     if let Some(w) = app.get_webview_window("main") {
-        let _ = w.set_badge_count(if count > 0 { Some(count) } else { None });
+        let _ = w.set_badge_count((normalized > 0).then_some(normalized));
     }
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let tip = if count > 0 {
-            format!("MailBeacon · {count} 封未读")
-        } else {
-            "MailBeacon".into()
-        };
-        let _ = tray.set_tooltip(Some(tip));
+        let _ = tray.set_tooltip(Some(badge_tooltip(normalized)));
     }
 }
 
@@ -7860,12 +7979,51 @@ fn save_prefs(
     Ok(prefs)
 }
 
-fn show_main_window(app: &AppHandle) {
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+struct MainWindowVisibilityPayload {
+    visible: bool,
+}
+
+fn emit_main_window_visibility(app: &AppHandle, visible: bool) {
+    let _ = app.emit_to(
+        "main",
+        "main-window-visibility",
+        MainWindowVisibilityPayload { visible },
+    );
+}
+
+fn set_main_window_visibility(flag: &AtomicBool, visible: bool) {
+    flag.store(visible, Ordering::Release);
+}
+
+fn recover_main_window_visibility_on_focus(flag: &AtomicBool, label: &str, focused: bool) -> bool {
+    focused && label == "main" && !flag.swap(true, Ordering::AcqRel)
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn should_reopen_main_window(main_window_visible: bool, has_visible_windows: bool) -> bool {
+    !main_window_visible || !has_visible_windows
+}
+
+fn hide_main_window(app: &AppHandle, window: &tauri::Window) {
+    if let Some(state) = app.try_state::<AppState>() {
+        set_main_window_visibility(&state.main_window_visible, false);
+    }
+    emit_main_window_visibility(app, false);
+    // 仅调用 window.hide()（NSWindow::orderOut:），严禁调用 webview.hide() 以免 Cmd+H/Reopen 白屏。
+    let _ = window.hide();
+}
+
+pub(crate) fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
     }
+    if let Some(state) = app.try_state::<AppState>() {
+        set_main_window_visibility(&state.main_window_visible, true);
+    }
+    emit_main_window_visibility(app, true);
 }
 
 /// 按设置显示或去掉托盘图标（macOS 上是菜单栏图标）。
@@ -7893,9 +8051,10 @@ fn build_tray(app: &AppHandle, enabled: bool) -> tauri::Result<()> {
         .separator()
         .text("tray-quit", "退出 MailBeacon")
         .build()?;
+    let cached_badge = LAST_BADGE.load(Ordering::Acquire).max(0);
     let mut tray = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
-        .tooltip("MailBeacon")
+        .tooltip(badge_tooltip(cached_badge))
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "tray-show" => show_main_window(app),
@@ -7941,6 +8100,47 @@ fn current_notification_target(
     let store = state.store.lock().unwrap();
     let account = store.get(&target.account_id)?;
     (account.receive_epoch == target.receive_epoch).then_some(target)
+}
+
+pub(crate) fn deliver_notification_target(app: &AppHandle, target: notification_route::Target) {
+    let deliver = app
+        .try_state::<NotificationInbox>()
+        .map(|inbox| inbox.0.lock().unwrap().push(target.clone()))
+        .unwrap_or(Some(target));
+    if let Some(target) = deliver.and_then(|t| current_notification_target(app, t)) {
+        let _ = app.emit("open-mail", target);
+    }
+}
+
+/// 跨平台系统通知投递入口：macOS 使用单一事件驱动 delegate（零线程/零轮询），
+/// 其他桌面平台继续使用 `tauri-plugin-notification`。
+pub(crate) fn show_system_notification(
+    app: &AppHandle,
+    title: &str,
+    body: &str,
+    target: Option<notification_route::Target>,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        macos_notify::show(app, title, body, target.as_ref());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut builder = app.notification().builder().title(title).body(body);
+        if let Some(target) = target {
+            builder = builder
+                .extra("accountId", &target.account_id)
+                .extra("folder", &target.folder)
+                .extra("receiveEpoch", target.receive_epoch);
+            if let Some(uid) = target.uid {
+                builder = builder.extra("uid", uid);
+            }
+            if let Some(validity) = target.uid_validity {
+                builder = builder.extra("uidValidity", validity);
+            }
+        }
+        let _ = builder.show();
+    }
 }
 
 /// Drain cold-start clicks only after the main webview has accounts and listeners.
@@ -7995,6 +8195,8 @@ fn notification_activation(app: &AppHandle, args: &[String], initial: bool) {
 fn platform_plugins(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     #[cfg(windows)]
     let builder = builder.plugin(tauri_plugin_deep_link::init());
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.plugin(tauri_plugin_notification::init());
     builder
 }
 
@@ -8014,7 +8216,6 @@ pub fn run() {
     platform_plugins(builder)
         .manage(NotificationInbox::default())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec![HIDDEN_FLAG]),
@@ -8054,7 +8255,8 @@ pub fn run() {
             })
             .build()?;
 
-            // 通知点击：亮起主窗口，并按 extras 定位到对应邮件
+            // 通知点击：亮起主窗口，并按 extras 定位到对应邮件（macOS delegate 在 AppState 就绪后注册）
+            #[cfg(not(target_os = "macos"))]
             {
                 let handle = app.handle().clone();
                 let _ = app.notification().on_action(move |performed| {
@@ -8079,12 +8281,33 @@ pub fn run() {
                     if account_id.is_empty() || folder.is_empty() {
                         return;
                     }
-                    let uid = extra.get("uid").and_then(|v| {
+                    let parse_u32 = |key: &str| {
+                        extra.get(key).and_then(|v| {
+                            v.as_u64()
+                                .and_then(|n| u32::try_from(n).ok())
+                                .or_else(|| v.as_i64().and_then(|n| u32::try_from(n).ok()))
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
+                    };
+                    let uid = parse_u32("uid");
+                    let receive_epoch = extra.get("receiveEpoch").and_then(|v| {
                         v.as_u64()
-                            .and_then(|n| u32::try_from(n).ok())
-                            .or_else(|| v.as_i64().and_then(|n| u32::try_from(n).ok()))
+                            .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
                             .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
                     });
+                    if let Some(receive_epoch) = receive_epoch.filter(|&e| e > 0) {
+                        deliver_notification_target(
+                            &handle,
+                            notification_route::Target {
+                                account_id,
+                                folder,
+                                uid,
+                                receive_epoch,
+                                uid_validity: parse_u32("uidValidity").filter(|&v| v > 0),
+                            },
+                        );
+                        return;
+                    }
                     let mut payload = serde_json::json!({
                         "accountId": account_id,
                         "folder": folder,
@@ -8203,9 +8426,14 @@ pub fn run() {
             let compose_recovery =
                 compose_recovery::ComposeRecovery::new(store.dir().join("compose-recovery"));
             let cache_arrivals = cache_arrival::Manager::new(store.dir().join("cache-arrivals"));
+            // 窗口创建时是隐藏的（tauri.conf.json），免得开机启动时闪一下。
+            // 开机启动时留在后台；没有托盘又不是 macOS 时找不回窗口，照常显示。
+            let stay_hidden = launched_hidden(std::env::args())
+                && close_hides_window("main", tray, cfg!(target_os = "macos"));
             app.manage(AppState {
                 compose_recovery,
                 send_buffer_wake: tokio::sync::Notify::new(),
+                mail_reminders_wake: tokio::sync::Notify::new(),
                 compose_publish_gate: tokio::sync::Mutex::new(()),
                 mail_reminder_scans: Mutex::default(),
                 operations,
@@ -8222,6 +8450,7 @@ pub fn run() {
                 lanes: lanes::Lanes::default(),
                 turns: Arc::default(),
                 folders: Mutex::default(),
+                catalog_revs: Mutex::default(),
                 live: Mutex::new(live),
                 no_preview: Mutex::default(),
                 no_text_first: Mutex::default(),
@@ -8240,6 +8469,7 @@ pub fn run() {
                 outbox_wake: tokio::sync::Notify::new(),
                 outbox_send: tokio::sync::Mutex::new(()),
                 outbox_sent: Mutex::default(),
+                outbox_sent_rev: AtomicU64::new(0),
                 db,
                 recorded_senders: Mutex::default(),
                 prefs: Mutex::new(prefs),
@@ -8249,6 +8479,7 @@ pub fn run() {
                 search_index,
                 search_jobs: Arc::default(),
                 sidebar_count_jobs: Mutex::default(),
+                sidebar_counts_cache: Mutex::default(),
                 search_failures: Arc::default(),
                 list_index_jobs: Mutex::default(),
                 body_validity: Mutex::default(),
@@ -8263,13 +8494,12 @@ pub fn run() {
                 freshness_jobs: Mutex::default(),
                 wake,
                 checks: sync::CheckMail::default(),
+                main_window_visible: AtomicBool::new(!stay_hidden),
             });
+            #[cfg(target_os = "macos")]
+            macos_notify::install(app.handle());
             #[cfg(windows)]
             notification_activation(app.handle(), &std::env::args().collect::<Vec<_>>(), true);
-            // 窗口创建时是隐藏的（tauri.conf.json），免得开机启动时闪一下。
-            // 开机启动时留在后台；没有托盘又不是 macOS 时找不回窗口，照常显示。
-            let stay_hidden = launched_hidden(std::env::args())
-                && close_hides_window("main", tray, cfg!(target_os = "macos"));
             if !stay_hidden && let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
             }
@@ -8464,13 +8694,25 @@ pub fn run() {
             // 其他平台从托盘图标找回。⌘Q / 菜单「退出」/ 托盘「退出」才真正退出。
             // 没有托盘的 Windows/Linux 关闭即退出，免得进程在后台找不回来。
             match event {
-                tauri::WindowEvent::Focused(_) => app_menu::refresh_for_focus(window.app_handle()),
+                tauri::WindowEvent::Focused(focused) => {
+                    let app = window.app_handle();
+                    if let Some(state) = app.try_state::<AppState>()
+                        && recover_main_window_visibility_on_focus(
+                            &state.main_window_visible,
+                            window.label(),
+                            *focused,
+                        )
+                    {
+                        emit_main_window_visibility(app, true);
+                    }
+                    app_menu::refresh_for_focus(app);
+                }
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     // 以托盘图标实际存在为准：创建失败时关闭窗口就退出，免得找不回来
                     let tray = window.app_handle().tray_by_id(TRAY_ID).is_some();
                     if close_hides_window(window.label(), tray, cfg!(target_os = "macos")) {
                         api.prevent_close();
-                        let _ = window.hide();
+                        hide_main_window(window.app_handle(), window);
                     }
                 }
                 // 拖进窗口的文件在这里登记成附件令牌，网页端拿不到路径。
@@ -8502,13 +8744,26 @@ pub fn run() {
                     request_graceful_exit(app, code.unwrap_or(0));
                 }
             }
-            // 点 Dock 图标时把隐藏的主窗口找回来。
+            // 退出前短超时回收搜索索引 WAL，避免残留大体积 -wal 文件。
+            tauri::RunEvent::Exit => {
+                if let Some(state) = app.try_state::<AppState>() {
+                    if let Ok(index) = state.search_index() {
+                        index.checkpoint_on_exit();
+                    }
+                }
+            }
+            // 点 Dock 图标时把隐藏的主窗口找回来（即使「关于」等子窗口仍可见）。
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen {
-                has_visible_windows: false,
+                has_visible_windows,
                 ..
             } => {
-                show_main_window(app);
+                let visible = app
+                    .try_state::<AppState>()
+                    .is_none_or(|state| state.main_window_visible.load(Ordering::Acquire));
+                if should_reopen_main_window(visible, has_visible_windows) {
+                    show_main_window(app);
+                }
             }
             _ => {}
         });
@@ -9569,6 +9824,78 @@ mod command_tests {
     }
 
     #[test]
+    fn main_window_visibility_transitions_reopen_and_snapshot_serialization() {
+        // 1. Snapshot serializes window_visible as camelCase windowVisible
+        let snap_hidden = Snapshot {
+            accounts: vec![],
+            live: HashMap::new(),
+            auto_downloads: HashMap::new(),
+            bulk_downloads: HashMap::new(),
+            window_visible: false,
+        };
+        let v = serde_json::to_value(&snap_hidden).unwrap();
+        assert_eq!(v["windowVisible"], serde_json::json!(false));
+        let snap_visible = Snapshot {
+            window_visible: true,
+            ..snap_hidden
+        };
+        assert_eq!(
+            serde_json::to_value(&snap_visible).unwrap()["windowVisible"],
+            serde_json::json!(true)
+        );
+
+        // 2. Event payload serializes as { "visible": bool }
+        assert_eq!(
+            serde_json::to_value(MainWindowVisibilityPayload { visible: false }).unwrap(),
+            serde_json::json!({ "visible": false })
+        );
+        assert_eq!(
+            serde_json::to_value(MainWindowVisibilityPayload { visible: true }).unwrap(),
+            serde_json::json!({ "visible": true })
+        );
+
+        // 3. AtomicBool visibility transitions & Focused(true) recovery (Cmd+H / Cmd+Tab)
+        let visible = AtomicBool::new(true);
+        set_main_window_visibility(&visible, false);
+        assert!(!visible.load(Ordering::Acquire));
+
+        assert!(
+            !recover_main_window_visibility_on_focus(&visible, "main", false),
+            "unfocus must not recover visibility"
+        );
+        assert!(!visible.load(Ordering::Acquire));
+
+        assert!(
+            !recover_main_window_visibility_on_focus(&visible, "about", true),
+            "focusing about window must not mark main window visible"
+        );
+        assert!(!visible.load(Ordering::Acquire));
+
+        assert!(
+            recover_main_window_visibility_on_focus(&visible, "main", true),
+            "focusing main while marked hidden must recover visibility and request emit"
+        );
+        assert!(visible.load(Ordering::Acquire));
+
+        assert!(
+            !recover_main_window_visibility_on_focus(&visible, "main", true),
+            "focusing main while already visible must not re-emit"
+        );
+
+        // 4. Dock Reopen must restore main whenever main is hidden OR no windows are visible
+        assert!(
+            should_reopen_main_window(false, true),
+            "Dock reopen must show main even when about window is visible"
+        );
+        assert!(should_reopen_main_window(false, false));
+        assert!(
+            should_reopen_main_window(true, false),
+            "Dock reopen must restore main after Cmd+H"
+        );
+        assert!(!should_reopen_main_window(true, true));
+    }
+
+    #[test]
     fn successful_move_removes_live_inbox_entries_and_unread_count() {
         let make = |uid, seen| Summary {
             account_id: "a".into(),
@@ -10285,5 +10612,113 @@ mod local_preview_tests {
         assert_eq!(observed_resumed, 65_536);
         assert_eq!(joined_date, 42_000);
         assert!(joined_raw.starts_with(b"Subject: Joined"));
+    }
+
+    #[test]
+    fn set_badge_deduplicates_unchanged_counts_and_formats_tooltip() {
+        let last = AtomicI64::new(-1);
+        assert!(should_apply_badge(&last, 0));
+        assert!(!should_apply_badge(&last, 0));
+        assert!(!should_apply_badge(&last, -5));
+        assert!(should_apply_badge(&last, 3));
+        assert!(!should_apply_badge(&last, 3));
+        assert!(should_apply_badge(&last, 0));
+        assert_eq!(badge_tooltip(0), "MailBeacon");
+        assert_eq!(badge_tooltip(-1), "MailBeacon");
+        assert_eq!(badge_tooltip(7), "MailBeacon · 7 封未读");
+    }
+
+    #[test]
+    fn record_live_event_caps_inbox_and_updates_flags_in_linear_time() {
+        let mut live: HashMap<String, Live> = HashMap::new();
+        let make_msg = |uid: u32, gm: Option<&str>| Summary {
+            account_id: "a1".into(),
+            folder: "INBOX".into(),
+            uid,
+            gm_msgid: gm.map(str::to_string),
+            ..Summary::default()
+        };
+
+        let initial: Vec<Summary> = (1..=150).rev().map(|u| make_msg(u, None)).collect();
+        record_live_event(
+            &mut live,
+            &Event::Inbox {
+                account_id: "a1",
+                messages: initial,
+                flags_revision: Some(1),
+            },
+        );
+        assert_eq!(live["a1"].inbox.len(), 150);
+
+        // Prepending 100 new messages (including overlapping UID 150) deduplicates and caps at 200.
+        let arrivals: Vec<Summary> = (150..=249)
+            .rev()
+            .map(|u| make_msg(u, (u == 249).then_some("gm-249")))
+            .collect();
+        record_live_event(
+            &mut live,
+            &Event::NewMail {
+                account_id: "a1",
+                messages: arrivals,
+                flags_revision: Some(2),
+            },
+        );
+        assert_eq!(live["a1"].inbox.len(), LIVE_INBOX_CAP);
+        assert_eq!(live["a1"].inbox[0].uid, 249);
+        assert_eq!(
+            live["a1"].inbox.iter().filter(|m| m.uid == 150).count(),
+            1,
+            "overlapping UID must not duplicate"
+        );
+
+        // Non-partial INBOX flags expunge missing UIDs >= min_uid and update matching UIDs.
+        record_live_event(
+            &mut live,
+            &Event::Flags {
+                account_id: "a1",
+                folder: "INBOX",
+                uid_validity: 7,
+                flags_revision: Some(3),
+                min_uid: 248,
+                items: vec![imap::FlagState {
+                    uid: 249,
+                    seen: true,
+                    flagged: true,
+                    gm_msgid: Some("gm-249".into()),
+                    gm_labels: Some(vec!["\\Inbox".into(), "\\Starred".into()]),
+                }],
+                partial: false,
+            },
+        );
+        assert!(live["a1"].inbox.iter().all(|m| m.uid != 248));
+        let top = &live["a1"].inbox[0];
+        assert_eq!(top.uid, 249);
+        assert!(top.seen && top.flagged);
+        assert_eq!(top.gm_labels, vec!["\\Inbox", "\\Starred"]);
+
+        // Non-INBOX partial sibling flags update matching gm_msgid without expunging INBOX rows.
+        let count_before = live["a1"].inbox.len();
+        record_live_event(
+            &mut live,
+            &Event::Flags {
+                account_id: "a1",
+                folder: "[Gmail]/All Mail",
+                uid_validity: 9,
+                flags_revision: Some(4),
+                min_uid: 999,
+                items: vec![imap::FlagState {
+                    uid: 999,
+                    seen: false,
+                    flagged: false,
+                    gm_msgid: Some("gm-249".into()),
+                    gm_labels: Some(vec!["\\Inbox".into()]),
+                }],
+                partial: true,
+            },
+        );
+        assert_eq!(live["a1"].inbox.len(), count_before);
+        let top = &live["a1"].inbox[0];
+        assert!(!top.seen && !top.flagged);
+        assert_eq!(top.gm_labels, vec!["\\Inbox"]);
     }
 }

@@ -34,46 +34,82 @@ pub struct PendingFlagRow {
     pub attempts: u32,
 }
 
-fn effective_pending_flags(
-    conn: &Connection,
-    account: &str,
-    folder: &str,
-    validity: u32,
-    uid: u32,
-    gm_msgid: &str,
-) -> Result<(Option<bool>, Option<bool>)> {
-    let direct: Option<(Option<i64>, Option<i64>)> = conn
-        .query_row(
-            "SELECT seen, flagged FROM mail_pending_flags
-             WHERE account_id=?1 AND folder=?2 AND uid_validity=?3 AND uid=?4",
-            params![account, folder, validity, uid],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let (mut seen, mut flagged) = match direct {
-        Some((s, f)) => (s.map(|v| v != 0), f.map(|v| v != 0)),
-        None => (None, None),
-    };
-    if (seen.is_none() || flagged.is_none()) && !gm_msgid.is_empty() {
-        let by_gm: Option<(Option<i64>, Option<i64>)> = conn
-            .query_row(
-                "SELECT seen, flagged FROM mail_pending_flags
-                 WHERE account_id=?1 AND gm_msgid=?2
-                 ORDER BY intent_seq DESC LIMIT 1",
-                params![account, gm_msgid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((gs, gf)) = by_gm {
-            if seen.is_none() {
-                seen = gs.map(|v| v != 0);
-            }
-            if flagged.is_none() {
-                flagged = gf.map(|v| v != 0);
+struct PendingFlagLookup {
+    by_ref: HashMap<(String, u32, u32), (Option<bool>, Option<bool>)>,
+    by_gm: HashMap<String, (Option<bool>, Option<bool>)>,
+}
+
+impl PendingFlagLookup {
+    fn load(conn: &Connection, account: &str) -> Result<Self> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT folder, uid_validity, uid, gm_msgid, seen, flagged
+             FROM mail_pending_flags
+             WHERE account_id=?1
+             ORDER BY intent_seq DESC",
+        )?;
+        let mut by_ref = HashMap::new();
+        let mut by_gm = HashMap::new();
+        let rows = stmt.query_map([account], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, u32>(1)?,
+                r.get::<_, u32>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (folder, uv, uid, gm, seen, flagged) = row?;
+            let flags = (seen.map(|v| v != 0), flagged.map(|v| v != 0));
+            by_ref.insert((folder, uv, uid), flags);
+            if !gm.is_empty() {
+                by_gm.entry(gm).or_insert(flags);
             }
         }
+        Ok(Self { by_ref, by_gm })
     }
-    Ok((seen, flagged))
+
+    fn effective(
+        &self,
+        folder: &str,
+        validity: u32,
+        uid: u32,
+        gm_msgid: &str,
+    ) -> (Option<bool>, Option<bool>) {
+        if self.by_ref.is_empty() && self.by_gm.is_empty() {
+            return (None, None);
+        }
+        let (mut seen, mut flagged) = self
+            .by_ref
+            .get(&(folder.to_string(), validity, uid))
+            .copied()
+            .unwrap_or((None, None));
+        if (seen.is_none() || flagged.is_none())
+            && !gm_msgid.is_empty()
+            && let Some(&(gs, gf)) = self.by_gm.get(gm_msgid)
+        {
+            if seen.is_none() {
+                seen = gs;
+            }
+            if flagged.is_none() {
+                flagged = gf;
+            }
+        }
+        (seen, flagged)
+    }
+}
+
+fn gm_labels_need_starred_sync(col_gm_labels: &str, flagged: bool) -> bool {
+    if col_gm_labels.is_empty() {
+        return flagged;
+    }
+    let Ok(labels) = serde_json::from_str::<Vec<String>>(col_gm_labels) else {
+        return true;
+    };
+    let mut synced = labels.clone();
+    sync_starred_label(&mut synced, flagged);
+    synced != labels
 }
 
 fn invalidate_gmail_label_sidebar_status(
@@ -85,18 +121,17 @@ fn invalidate_gmail_label_sidebar_status(
         return Ok(());
     }
     let catalog: Vec<(String, String, String)> = {
-        let mut stmt =
-            tx.prepare("SELECT folder, name, role FROM mail_folder_snapshot WHERE account_id=?1")?;
+        let mut stmt = tx.prepare_cached(
+            "SELECT folder, name, role FROM mail_folder_snapshot WHERE account_id=?1",
+        )?;
         let rows = stmt.query_map([storage], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     for (path, name, role) in catalog {
         let f = imap::Folder { path, name, role };
         if imap::gmail_label_for_folder(&f).is_some_and(|lbl| labels.contains(&lbl)) {
-            tx.execute(
-                "DELETE FROM mail_sidebar_status WHERE account_id=?1 AND folder=?2",
-                params![storage, f.path],
-            )?;
+            tx.prepare_cached("DELETE FROM mail_sidebar_status WHERE account_id=?1 AND folder=?2")?
+                .execute(params![storage, f.path])?;
         }
     }
     Ok(())
@@ -115,27 +150,34 @@ fn clear_pending_in_tx(
     if !clear_seen && !clear_flagged {
         return Ok(());
     }
-    tx.execute(
+    tx.prepare_cached(
         "UPDATE mail_pending_flags SET
              seen = CASE WHEN ?5 THEN NULL ELSE seen END,
              flagged = CASE WHEN ?6 THEN NULL ELSE flagged END
          WHERE account_id=?1 AND folder=?2 AND uid=?3
            AND (?4 IS NULL OR uid_validity=?4)",
-        params![account, folder, uid, validity, clear_seen, clear_flagged],
-    )?;
+    )?
+    .execute(params![
+        account,
+        folder,
+        uid,
+        validity,
+        clear_seen,
+        clear_flagged
+    ])?;
     if !gm_msgid.is_empty() {
-        tx.execute(
+        tx.prepare_cached(
             "UPDATE mail_pending_flags SET
                  seen = CASE WHEN ?3 THEN NULL ELSE seen END,
                  flagged = CASE WHEN ?4 THEN NULL ELSE flagged END
-             WHERE account_id=?1 AND gm_msgid=?2",
-            params![account, gm_msgid, clear_seen, clear_flagged],
-        )?;
+             WHERE account_id=?1 AND gm_msgid=?2 AND gm_msgid != ''",
+        )?
+        .execute(params![account, gm_msgid, clear_seen, clear_flagged])?;
     }
-    tx.execute(
+    tx.prepare_cached(
         "DELETE FROM mail_pending_flags WHERE account_id=?1 AND seen IS NULL AND flagged IS NULL",
-        [account],
-    )?;
+    )?
+    .execute([account])?;
     Ok(())
 }
 
@@ -272,6 +314,7 @@ impl SearchIndex {
         let mut missing = Vec::new();
         let mut staged: Vec<StagedRowUpdate> = Vec::new();
         let mut sibling_folders: HashSet<String> = HashSet::new();
+        let mut sidebar_changed = false;
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         {
@@ -333,7 +376,8 @@ impl SearchIndex {
                     sync_starred_label(&mut summary.gm_labels, next_flagged);
                     labels_changed = summary.gm_labels != before_labels;
                 }
-                if next_seen != summary.seen || next_flagged != summary.flagged || labels_changed {
+                let flagged_changed = next_flagged != summary.flagged;
+                if next_seen != summary.seen || flagged_changed || labels_changed {
                     summary.seen = next_seen;
                     summary.flagged = next_flagged;
                     let labels_col = serialize_gm_labels(&summary.gm_labels);
@@ -356,6 +400,9 @@ impl SearchIndex {
                         gm_msgid,
                         labels_col,
                     ])?;
+                    if flagged_changed || labels_changed {
+                        sidebar_changed = true;
+                    }
                 }
                 staged.push(StagedRowUpdate {
                     folder: folder.to_string(),
@@ -371,7 +418,7 @@ impl SearchIndex {
                     let siblings: Vec<(String, u32, u32, String)> = {
                         let mut sib_stmt = tx.prepare_cached(
                             "SELECT folder, uid_validity, uid, summary FROM mail_index
-                             WHERE account_id = ?1 AND gm_msgid = ?2
+                             WHERE account_id = ?1 AND gm_msgid = ?2 AND gm_msgid != ''
                                AND NOT (folder = ?3 AND uid = ?4)",
                         )?;
                         let rows = sib_stmt
@@ -390,10 +437,9 @@ impl SearchIndex {
                         if flagged.is_some() {
                             sync_starred_label(&mut sib_summary.gm_labels, sib_flagged);
                         }
-                        if sib_seen != sib_summary.seen
-                            || sib_flagged != sib_summary.flagged
-                            || sib_summary.gm_labels != before_labels
-                        {
+                        let sib_flagged_or_labels_changed = sib_flagged != sib_summary.flagged
+                            || sib_summary.gm_labels != before_labels;
+                        if sib_seen != sib_summary.seen || sib_flagged_or_labels_changed {
                             sib_summary.seen = sib_seen;
                             sib_summary.flagged = sib_flagged;
                             let sib_labels_col = serialize_gm_labels(&sib_summary.gm_labels);
@@ -414,6 +460,9 @@ impl SearchIndex {
                                 i64::from(sib_flagged),
                                 sib_labels_col,
                             ])?;
+                            if sib_flagged_or_labels_changed {
+                                sidebar_changed = true;
+                            }
                             sibling_folders.insert(sib_folder.clone());
                             staged.push(StagedRowUpdate {
                                 folder: sib_folder,
@@ -482,6 +531,10 @@ impl SearchIndex {
                 }
             }
         }
+        drop(revisions);
+        if sidebar_changed {
+            self.bump_sidebar_account_rev(account_id);
+        }
         Ok((primary_rev, updates))
     }
 
@@ -528,7 +581,7 @@ impl SearchIndex {
 
         let any_unread_sibling = if !gm_msgid.is_empty() {
             tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM mail_index WHERE account_id=?1 AND gm_msgid=?2 AND seen=0)",
+                "SELECT EXISTS(SELECT 1 FROM mail_index WHERE account_id=?1 AND gm_msgid=?2 AND gm_msgid != '' AND seen=0)",
                 params![storage, gm_msgid],
                 |r| r.get::<_, bool>(0),
             )?
@@ -591,9 +644,9 @@ impl SearchIndex {
 
         if !gm_msgid.is_empty() {
             let siblings: Vec<(String, u32, u32, String)> = {
-                let mut stmt = tx.prepare(
+                let mut stmt = tx.prepare_cached(
                     "SELECT folder, uid_validity, uid, summary FROM mail_index
-                     WHERE account_id=?1 AND gm_msgid=?2
+                     WHERE account_id=?1 AND gm_msgid=?2 AND gm_msgid != ''
                        AND NOT (folder=?3 AND uid=?4)",
                 )?;
                 let rows = stmt
@@ -608,16 +661,16 @@ impl SearchIndex {
                 };
                 if !sib_summary.seen {
                     sib_summary.seen = true;
-                    tx.execute(
+                    tx.prepare_cached(
                         "UPDATE mail_index SET summary=?4, seen=1
                          WHERE account_id=?1 AND folder=?2 AND uid=?3",
-                        params![
-                            storage,
-                            sib_folder,
-                            sib_uid,
-                            serde_json::to_string(&sib_summary)?,
-                        ],
-                    )?;
+                    )?
+                    .execute(params![
+                        storage,
+                        sib_folder,
+                        sib_uid,
+                        serde_json::to_string(&sib_summary)?,
+                    ])?;
                     sibling_folders.insert(sib_folder.clone());
                     staged.push(StagedRowUpdate {
                         folder: sib_folder,
@@ -633,7 +686,7 @@ impl SearchIndex {
             // Clear any conflicting sibling seen=0 pending entries and bind this canonical write
             tx.execute(
                 "UPDATE mail_pending_flags SET seen = NULL
-                 WHERE account_id=?1 AND gm_msgid=?2
+                 WHERE account_id=?1 AND gm_msgid=?2 AND gm_msgid != ''
                    AND NOT (folder=?3 AND uid_validity=?4 AND uid=?5)",
                 params![
                     storage,
@@ -900,7 +953,9 @@ impl SearchIndex {
     pub fn sibling_sources_by_gm_msgid(&self, source: &MessageRef) -> Result<Vec<MessageRef>> {
         source.validate()?;
         let storage = namespace(&source.account_id, source.receive_epoch);
-        let conn = self.lock();
+        let conn = self.read_lock();
+        let tx = conn.unchecked_transaction()?;
+        let conn: &Connection = &tx;
         let gm_msgid: Option<String> = conn
             .query_row(
                 "SELECT gm_msgid FROM mail_index
@@ -913,9 +968,9 @@ impl SearchIndex {
         let Some(gm_msgid) = gm_msgid else {
             return Ok(Vec::new());
         };
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT folder, uid_validity, uid FROM mail_index
-             WHERE account_id=?1 AND gm_msgid=?2 AND uid_validity > 0 AND uid > 0
+             WHERE account_id=?1 AND gm_msgid=?2 AND gm_msgid != '' AND uid_validity > 0 AND uid > 0
                AND NOT (folder=?3 AND uid_validity=?4 AND uid=?5)
              ORDER BY
                CASE
@@ -1007,9 +1062,9 @@ impl SearchIndex {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         let targets: Vec<(String, u32, u32, String)> = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT folder, uid_validity, uid, gm_labels FROM mail_index
-                 WHERE account_id=?1 AND gm_msgid=?2",
+                 WHERE account_id=?1 AND gm_msgid=?2 AND gm_msgid != ''",
             )?;
             let rows = stmt.query_map(params![storage, gm_msgid], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -1040,6 +1095,8 @@ impl SearchIndex {
         }
         invalidate_gmail_label_sidebar_status(&tx, storage, &touched_labels)?;
         let now = chrono::Utc::now().timestamp_millis();
+        let any_removed = !removed_per_folder.is_empty();
+        let any_labels = !touched_labels.is_empty();
         let mut affected = Vec::new();
         for ((folder, uv), removed) in removed_per_folder {
             tx.execute(
@@ -1060,6 +1117,11 @@ impl SearchIndex {
             }
         }
         tx.commit()?;
+        drop(conn);
+        drop(revisions);
+        if any_removed || any_labels {
+            self.bump_sidebar_account_rev(storage);
+        }
         Ok(affected)
     }
 
@@ -1109,9 +1171,9 @@ impl SearchIndex {
             .unwrap_or(col_gm);
 
         let rows: Vec<(String, u32, u32, String)> = if !gm_msgid.is_empty() {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT folder, uid_validity, uid, summary FROM mail_index
-                 WHERE account_id=?1 AND gm_msgid=?2",
+                 WHERE account_id=?1 AND gm_msgid=?2 AND gm_msgid != ''",
             )?;
             let mapped = stmt.query_map(params![storage, gm_msgid], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -1197,6 +1259,7 @@ impl SearchIndex {
 
         let touched_label_set: HashSet<String> =
             add_norm.iter().chain(remove_norm.iter()).cloned().collect();
+        let sidebar_changed = !touched_folders.is_empty() || !touched_label_set.is_empty();
         invalidate_gmail_label_sidebar_status(&tx, &storage, &touched_label_set)?;
 
         tx.commit()?;
@@ -1234,6 +1297,10 @@ impl SearchIndex {
                 }
             })
             .collect();
+        drop(flags_revs);
+        if sidebar_changed {
+            self.bump_sidebar_account_rev(&storage);
+        }
         Ok((primary_rev, updates))
     }
 
@@ -1297,21 +1364,86 @@ impl SearchIndex {
 
         let mut staged: Vec<StagedRowUpdate> = Vec::new();
         let mut sibling_folders: HashSet<String> = HashSet::new();
+        let mut sidebar_changed = false;
+        let pending_lookup = PendingFlagLookup::load(&tx, account)?;
+
+        // For large flag batches (e.g. non-CONDSTORE full INBOX refresh), load lightweight
+        // indexed columns once instead of N per-UID queries; for small batches (CHANGEDSINCE),
+        // use cached point lookups.
+        let mut bulk_rows: Option<HashMap<u32, (bool, bool, String, String)>> = if flags.len() > 32
+        {
+            let any_incoming_gm = flags.iter().any(|f| {
+                f.gm_msgid.as_deref().is_some_and(|s| !s.is_empty()) || f.gm_labels.is_some()
+            });
+            let has_gm_in_account: bool = any_incoming_gm
+                || tx
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM mail_index WHERE account_id=?1 AND gm_msgid != '')",
+                    )?
+                    .query_row([account], |r| r.get(0))?;
+            let mut map = HashMap::new();
+            if !has_gm_in_account {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT uid, seen, flagged FROM mail_index
+                     WHERE account_id=?1 AND folder=?2 AND uid_validity=?3",
+                )?;
+                let rows = stmt.query_map(params![account, folder, validity], |r| {
+                    Ok((
+                        r.get::<_, u32>(0)?,
+                        r.get::<_, i64>(1)? != 0,
+                        r.get::<_, i64>(2)? != 0,
+                    ))
+                })?;
+                for row in rows {
+                    let (uid, seen, flagged) = row?;
+                    map.insert(uid, (seen, flagged, String::new(), String::new()));
+                }
+            } else {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT uid, seen, flagged, gm_msgid, gm_labels FROM mail_index
+                     WHERE account_id=?1 AND folder=?2 AND uid_validity=?3",
+                )?;
+                let rows = stmt.query_map(params![account, folder, validity], |r| {
+                    Ok((
+                        r.get::<_, u32>(0)?,
+                        r.get::<_, i64>(1)? != 0,
+                        r.get::<_, i64>(2)? != 0,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (uid, seen, flagged, gm, lbls) = row?;
+                    map.insert(uid, (seen, flagged, gm, lbls));
+                }
+            }
+            Some(map)
+        } else {
+            None
+        };
 
         for item in flags {
-            let stored: Option<(String, String)> = tx
-                .prepare_cached(
-                    "SELECT summary, gm_msgid FROM mail_index
-                     WHERE account_id=?1 AND folder=?2 AND uid_validity=?3 AND uid=?4",
-                )?
-                .query_row(params![account, folder, validity, item.uid], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
-                .optional()?;
+            let stored_meta: Option<(bool, bool, String, String)> = match bulk_rows.as_ref() {
+                Some(map) => map.get(&item.uid).cloned(),
+                None => tx
+                    .prepare_cached(
+                        "SELECT seen, flagged, gm_msgid, gm_labels FROM mail_index
+                         WHERE account_id=?1 AND folder=?2 AND uid_validity=?3 AND uid=?4",
+                    )?
+                    .query_row(params![account, folder, validity, item.uid], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)? != 0,
+                            r.get::<_, i64>(1)? != 0,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })
+                    .optional()?,
+            };
             let incoming_gm = item.gm_msgid.as_deref().unwrap_or("");
-            let Some((json, col_gm)) = stored else {
+            let Some((col_seen, col_flagged, col_gm, col_labels)) = stored_meta else {
                 let (p_seen, p_flagged) =
-                    effective_pending_flags(&tx, account, folder, validity, item.uid, incoming_gm)?;
+                    pending_lookup.effective(folder, validity, item.uid, incoming_gm);
                 if let Some(pending) = self.unindexed_flags.lock().unwrap().get_mut(&(
                     account.into(),
                     folder.into(),
@@ -1323,118 +1455,205 @@ impl SearchIndex {
                 }
                 continue;
             };
-            let mut summary: Summary = serde_json::from_str(&json)?;
-            let gm_msgid = if !incoming_gm.is_empty() {
+            let col_gm_was_empty = col_gm.is_empty();
+            let gm_msgid: String = if !incoming_gm.is_empty() {
                 incoming_gm.to_string()
             } else {
-                summary
-                    .gm_msgid
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(col_gm)
+                col_gm
             };
-            if !gm_msgid.is_empty() && summary.gm_msgid.is_none() {
-                summary.gm_msgid = Some(gm_msgid.clone());
-            }
+            let gm_msgid_backfilled = col_gm_was_empty && !gm_msgid.is_empty();
 
             let (pending_seen, pending_flagged) =
-                effective_pending_flags(&tx, account, folder, validity, item.uid, &gm_msgid)?;
+                pending_lookup.effective(folder, validity, item.uid, &gm_msgid);
             let next_seen = pending_seen.unwrap_or(item.seen);
             let next_flagged = pending_flagged.unwrap_or(item.flagged);
-            let mut next_labels = match &item.gm_labels {
-                Some(labels) => labels
-                    .iter()
-                    .map(|l| imap::normalize_gmail_label(l))
-                    .collect(),
-                None => summary.gm_labels.clone(),
-            };
-            if !gm_msgid.is_empty() && (pending_flagged.is_some() || item.gm_labels.is_none()) {
-                sync_starred_label(&mut next_labels, next_flagged);
-            }
 
-            if summary.seen != next_seen
-                || summary.flagged != next_flagged
-                || summary.gm_labels != next_labels
-            {
-                summary.seen = next_seen;
-                summary.flagged = next_flagged;
-                summary.gm_labels = next_labels.clone();
-                let labels_col = serialize_gm_labels(&summary.gm_labels);
-                tx.prepare_cached(
-                    "UPDATE mail_index SET
-                         summary=?5, seen=?6, flagged=?7,
-                         gm_msgid=CASE WHEN ?8 != '' THEN ?8 ELSE gm_msgid END,
-                         gm_labels=?9
-                     WHERE account_id=?1 AND folder=?2 AND uid_validity=?3 AND uid=?4",
-                )?
-                .execute(params![
-                    account,
-                    folder,
-                    validity,
-                    item.uid,
-                    serde_json::to_string(&summary)?,
-                    i64::from(next_seen),
-                    i64::from(next_flagged),
-                    gm_msgid,
-                    labels_col,
-                ])?;
-                staged.push(StagedRowUpdate {
-                    folder: folder.to_string(),
-                    uid_validity: validity,
-                    uid: item.uid,
-                    seen: next_seen,
-                    flagged: next_flagged,
-                    gm_msgid: (!gm_msgid.is_empty()).then(|| gm_msgid.clone()),
-                    gm_labels: (!gm_msgid.is_empty()).then(|| next_labels.clone()),
+            let normalized_incoming_labels: Option<(Vec<String>, String)> =
+                item.gm_labels.as_ref().map(|labels| {
+                    let mut normalized: Vec<String> = labels
+                        .iter()
+                        .map(|l| imap::normalize_gmail_label(l))
+                        .collect();
+                    if !gm_msgid.is_empty() && pending_flagged.is_some() {
+                        sync_starred_label(&mut normalized, next_flagged);
+                    }
+                    let col = serialize_gm_labels(&normalized);
+                    (normalized, col)
                 });
+
+            let primary_needs_update = col_seen != next_seen
+                || col_flagged != next_flagged
+                || gm_msgid_backfilled
+                || match &normalized_incoming_labels {
+                    Some((_, next_labels_col)) => col_labels != *next_labels_col,
+                    None => {
+                        !gm_msgid.is_empty()
+                            && gm_labels_need_starred_sync(&col_labels, next_flagged)
+                    }
+                };
+
+            let mut final_primary_labels_col = col_labels;
+            if primary_needs_update {
+                let json: String = tx
+                    .prepare_cached(
+                        "SELECT summary FROM mail_index
+                         WHERE account_id=?1 AND folder=?2 AND uid_validity=?3 AND uid=?4",
+                    )?
+                    .query_row(params![account, folder, validity, item.uid], |r| r.get(0))?;
+                let mut summary: Summary = serde_json::from_str(&json)?;
+                if !gm_msgid.is_empty() && summary.gm_msgid.is_none() {
+                    summary.gm_msgid = Some(gm_msgid.clone());
+                }
+                let next_labels = match &normalized_incoming_labels {
+                    Some((labels, _)) => labels.clone(),
+                    None => {
+                        let mut cur = summary.gm_labels.clone();
+                        if !gm_msgid.is_empty() {
+                            sync_starred_label(&mut cur, next_flagged);
+                        }
+                        cur
+                    }
+                };
+                let flagged_or_labels_changed = summary.flagged != next_flagged
+                    || summary.gm_labels != next_labels
+                    || gm_msgid_backfilled;
+                if summary.seen != next_seen || flagged_or_labels_changed {
+                    summary.seen = next_seen;
+                    summary.flagged = next_flagged;
+                    summary.gm_labels = next_labels.clone();
+                    let labels_col = serialize_gm_labels(&summary.gm_labels);
+                    tx.prepare_cached(
+                        "UPDATE mail_index SET
+                             summary=?5, seen=?6, flagged=?7,
+                             gm_msgid=CASE WHEN ?8 != '' THEN ?8 ELSE gm_msgid END,
+                             gm_labels=?9
+                         WHERE account_id=?1 AND folder=?2 AND uid_validity=?3 AND uid=?4",
+                    )?
+                    .execute(params![
+                        account,
+                        folder,
+                        validity,
+                        item.uid,
+                        serde_json::to_string(&summary)?,
+                        i64::from(next_seen),
+                        i64::from(next_flagged),
+                        gm_msgid,
+                        labels_col,
+                    ])?;
+                    if flagged_or_labels_changed {
+                        sidebar_changed = true;
+                    }
+                    final_primary_labels_col = labels_col;
+                    staged.push(StagedRowUpdate {
+                        folder: folder.to_string(),
+                        uid_validity: validity,
+                        uid: item.uid,
+                        seen: next_seen,
+                        flagged: next_flagged,
+                        gm_msgid: (!gm_msgid.is_empty()).then(|| gm_msgid.clone()),
+                        gm_labels: (!gm_msgid.is_empty()).then(|| next_labels.clone()),
+                    });
+                }
+                if let Some(map) = bulk_rows.as_mut() {
+                    map.insert(
+                        item.uid,
+                        (
+                            next_seen,
+                            next_flagged,
+                            gm_msgid.clone(),
+                            final_primary_labels_col,
+                        ),
+                    );
+                }
             }
 
             if !gm_msgid.is_empty() {
-                let siblings: Vec<(String, u32, u32, String)> = {
-                    let mut sib_stmt = tx.prepare(
-                        "SELECT folder, uid_validity, uid, summary FROM mail_index
-                         WHERE account_id=?1 AND gm_msgid=?2
+                let expected_sib_labels: Option<(Vec<String>, String)> =
+                    normalized_incoming_labels.as_ref().map(|(labels, _)| {
+                        let mut sib_labels = labels.clone();
+                        sync_starred_label(&mut sib_labels, next_flagged);
+                        let col = serialize_gm_labels(&sib_labels);
+                        (sib_labels, col)
+                    });
+                let siblings: Vec<(String, u32, u32, bool, bool, String)> = {
+                    let mut sib_stmt = tx.prepare_cached(
+                        "SELECT folder, uid_validity, uid, seen, flagged, gm_labels FROM mail_index
+                         WHERE account_id=?1 AND gm_msgid=?2 AND gm_msgid != ''
                            AND NOT (folder=?3 AND uid=?4)",
                     )?;
-                    let rows = sib_stmt
-                        .query_map(params![account, gm_msgid, folder, item.uid], |r| {
-                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    let rows =
+                        sib_stmt.query_map(params![account, gm_msgid, folder, item.uid], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, u32>(1)?,
+                                r.get::<_, u32>(2)?,
+                                r.get::<_, i64>(3)? != 0,
+                                r.get::<_, i64>(4)? != 0,
+                                r.get::<_, String>(5)?,
+                            ))
                         })?;
                     rows.collect::<rusqlite::Result<Vec<_>>>()?
                 };
-                for (sib_folder, sib_uv, sib_uid, sib_json) in siblings {
+                for (sib_folder, sib_uv, sib_uid, sib_seen, sib_flagged, sib_col_labels) in siblings
+                {
+                    let sib_needs_update = sib_seen != next_seen
+                        || sib_flagged != next_flagged
+                        || match &expected_sib_labels {
+                            Some((_, expected_col)) => sib_col_labels != *expected_col,
+                            None => gm_labels_need_starred_sync(&sib_col_labels, next_flagged),
+                        };
+                    if !sib_needs_update {
+                        continue;
+                    }
+                    let sib_json: String = tx
+                        .prepare_cached(
+                            "SELECT summary FROM mail_index
+                             WHERE account_id=?1 AND folder=?2 AND uid=?3",
+                        )?
+                        .query_row(params![account, sib_folder, sib_uid], |r| r.get(0))?;
                     let Ok(mut sib_summary) = serde_json::from_str::<Summary>(&sib_json) else {
                         continue;
                     };
-                    let mut sib_labels = if item.gm_labels.is_some() {
-                        next_labels.clone()
-                    } else {
-                        let mut cur = sib_summary.gm_labels.clone();
-                        sync_starred_label(&mut cur, next_flagged);
-                        cur
+                    let sib_labels = match &expected_sib_labels {
+                        Some((labels, _)) => labels.clone(),
+                        None => {
+                            let mut cur = sib_summary.gm_labels.clone();
+                            sync_starred_label(&mut cur, next_flagged);
+                            cur
+                        }
                     };
-                    sync_starred_label(&mut sib_labels, next_flagged);
-                    if sib_summary.seen != next_seen
-                        || sib_summary.flagged != next_flagged
-                        || sib_summary.gm_labels != sib_labels
-                    {
+                    let sib_flagged_or_labels_changed =
+                        sib_summary.flagged != next_flagged || sib_summary.gm_labels != sib_labels;
+                    if sib_summary.seen != next_seen || sib_flagged_or_labels_changed {
                         sib_summary.seen = next_seen;
                         sib_summary.flagged = next_flagged;
                         sib_summary.gm_labels = sib_labels.clone();
                         let sib_labels_col = serialize_gm_labels(&sib_summary.gm_labels);
-                        tx.execute(
+                        tx.prepare_cached(
                             "UPDATE mail_index SET summary=?4, seen=?5, flagged=?6, gm_labels=?7
                              WHERE account_id=?1 AND folder=?2 AND uid=?3",
-                            params![
-                                account,
-                                sib_folder,
+                        )?
+                        .execute(params![
+                            account,
+                            sib_folder,
+                            sib_uid,
+                            serde_json::to_string(&sib_summary)?,
+                            i64::from(next_seen),
+                            i64::from(next_flagged),
+                            sib_labels_col,
+                        ])?;
+                        if sib_flagged_or_labels_changed {
+                            sidebar_changed = true;
+                        }
+                        if sib_folder == folder
+                            && sib_uv == validity
+                            && let Some(map) = bulk_rows.as_mut()
+                        {
+                            map.insert(
                                 sib_uid,
-                                serde_json::to_string(&sib_summary)?,
-                                i64::from(next_seen),
-                                i64::from(next_flagged),
-                                sib_labels_col,
-                            ],
-                        )?;
+                                (next_seen, next_flagged, gm_msgid.clone(), sib_labels_col),
+                            );
+                        }
                         sibling_folders.insert(sib_folder.clone());
                         staged.push(StagedRowUpdate {
                             folder: sib_folder,
@@ -1476,6 +1695,10 @@ impl SearchIndex {
                 }
             })
             .collect();
+        drop(revisions);
+        if sidebar_changed {
+            self.bump_sidebar_account_rev(account);
+        }
         Ok((true, updates))
     }
 
@@ -1527,19 +1750,20 @@ impl SearchIndex {
         }
         {
             let conn = self.lock();
+            let pending_lookup = PendingFlagLookup::load(&conn, account)?;
             for summary in summaries.iter_mut() {
                 if revision != Some(current_revision) {
-                    let old: Option<String> = conn
-                        .query_row(
-                            "SELECT summary FROM mail_index WHERE account_id=?1 AND folder=?2 AND uid_validity=?3 AND uid=?4",
-                            params![account, folder, validity, summary.uid],
-                            |r| r.get(0),
-                        )
+                    let old: Option<(bool, bool)> = conn
+                        .prepare_cached(
+                            "SELECT seen, flagged FROM mail_index WHERE account_id=?1 AND folder=?2 AND uid_validity=?3 AND uid=?4",
+                        )?
+                        .query_row(params![account, folder, validity, summary.uid], |r| {
+                            Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)? != 0))
+                        })
                         .optional()?;
-                    if let Some(old) = old {
-                        let old: Summary = serde_json::from_str(&old)?;
-                        summary.seen = old.seen;
-                        summary.flagged = old.flagged;
+                    if let Some((old_seen, old_flagged)) = old {
+                        summary.seen = old_seen;
+                        summary.flagged = old_flagged;
                         if !summary.gm_labels.is_empty() || summary.gm_msgid.is_some() {
                             sync_starred_label(&mut summary.gm_labels, summary.flagged);
                         }
@@ -1567,14 +1791,8 @@ impl SearchIndex {
                     }
                 }
                 let gm_msgid = summary.gm_msgid.as_deref().unwrap_or("");
-                let (p_seen, p_flagged) = effective_pending_flags(
-                    &conn,
-                    account,
-                    folder,
-                    validity,
-                    summary.uid,
-                    gm_msgid,
-                )?;
+                let (p_seen, p_flagged) =
+                    pending_lookup.effective(folder, validity, summary.uid, gm_msgid);
                 if let Some(seen) = p_seen {
                     summary.seen = seen;
                 }
@@ -1589,6 +1807,11 @@ impl SearchIndex {
         self.record_snapshot(account, folder, validity)?;
         self.upsert_summaries(account, folder, validity, summaries)?;
         let mut sibling_folders = HashSet::new();
+        let mut sibling_sidebar_changed = false;
+        if revision == Some(current_revision)
+            && summaries
+                .iter()
+                .any(|s| s.gm_msgid.as_deref().is_some_and(|g| !g.is_empty()))
         {
             let mut conn = self.lock();
             let tx = conn.transaction()?;
@@ -1597,42 +1820,59 @@ impl SearchIndex {
                     continue;
                 };
                 // Propagate newly observed flags/labels to existing siblings unless guarded by pending_flags
-                let siblings: Vec<(String, u32, String)> = {
-                    let mut stmt = tx.prepare(
-                        "SELECT folder, uid, summary FROM mail_index
-                         WHERE account_id=?1 AND gm_msgid=?2
+                let siblings: Vec<(String, u32, bool, bool)> = {
+                    let mut stmt = tx.prepare_cached(
+                        "SELECT folder, uid, seen, flagged FROM mail_index
+                         WHERE account_id=?1 AND gm_msgid=?2 AND gm_msgid != ''
                            AND NOT (folder=?3 AND uid=?4)",
                     )?;
-                    let rows = stmt
-                        .query_map(params![account, gm_msgid, folder, summary.uid], |r| {
-                            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    let rows =
+                        stmt.query_map(params![account, gm_msgid, folder, summary.uid], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, u32>(1)?,
+                                r.get::<_, i64>(2)? != 0,
+                                r.get::<_, i64>(3)? != 0,
+                            ))
                         })?;
                     rows.collect::<rusqlite::Result<Vec<_>>>()?
                 };
-                for (sib_folder, sib_uid, sib_json) in siblings {
+                for (sib_folder, sib_uid, sib_seen, sib_flagged) in siblings {
+                    if sib_seen == summary.seen && sib_flagged == summary.flagged {
+                        continue;
+                    }
+                    let sib_json: String = tx
+                        .prepare_cached(
+                            "SELECT summary FROM mail_index
+                             WHERE account_id=?1 AND folder=?2 AND uid=?3",
+                        )?
+                        .query_row(params![account, sib_folder, sib_uid], |r| r.get(0))?;
                     let Ok(mut sib) = serde_json::from_str::<Summary>(&sib_json) else {
                         continue;
                     };
-                    if revision == Some(current_revision)
-                        && (sib.seen != summary.seen || sib.flagged != summary.flagged)
-                    {
+                    if sib.seen != summary.seen || sib.flagged != summary.flagged {
+                        let before_labels = sib.gm_labels.clone();
+                        let sib_flagged_changed = sib.flagged != summary.flagged;
                         sib.seen = summary.seen;
                         sib.flagged = summary.flagged;
                         sync_starred_label(&mut sib.gm_labels, sib.flagged);
                         let sib_labels_col = serialize_gm_labels(&sib.gm_labels);
-                        tx.execute(
+                        tx.prepare_cached(
                             "UPDATE mail_index SET summary=?4, seen=?5, flagged=?6, gm_labels=?7
                              WHERE account_id=?1 AND folder=?2 AND uid=?3",
-                            params![
-                                account,
-                                sib_folder,
-                                sib_uid,
-                                serde_json::to_string(&sib)?,
-                                i64::from(sib.seen),
-                                i64::from(sib.flagged),
-                                sib_labels_col,
-                            ],
-                        )?;
+                        )?
+                        .execute(params![
+                            account,
+                            sib_folder,
+                            sib_uid,
+                            serde_json::to_string(&sib)?,
+                            i64::from(sib.seen),
+                            i64::from(sib.flagged),
+                            sib_labels_col,
+                        ])?;
+                        if sib_flagged_changed || sib.gm_labels != before_labels {
+                            sibling_sidebar_changed = true;
+                        }
                         sibling_folders.insert(sib_folder);
                     }
                 }
@@ -1644,9 +1884,15 @@ impl SearchIndex {
                 *revisions.entry((account.into(), sib_folder)).or_default() += 1;
             }
         }
-        let mut pending = self.unindexed_flags.lock().unwrap();
-        for summary in summaries {
-            pending.remove(&(account.into(), folder.into(), validity, summary.uid));
+        {
+            let mut pending = self.unindexed_flags.lock().unwrap();
+            for summary in summaries {
+                pending.remove(&(account.into(), folder.into(), validity, summary.uid));
+            }
+        }
+        drop(revisions);
+        if sibling_sidebar_changed {
+            self.bump_sidebar_account_rev(account);
         }
         Ok(true)
     }
@@ -2192,5 +2438,228 @@ mod tests {
             .unwrap();
         assert_eq!(removed, vec!["[Gmail]/All Mail"]);
         assert_eq!(index.count(&key, "[Gmail]/All Mail").unwrap(), 0);
+    }
+
+    #[test]
+    fn sibling_and_pending_flag_queries_use_partial_gm_msgid_indexes() {
+        let index = SearchIndex::in_memory().unwrap();
+        let key = namespace("g", 1);
+        let conn = index.lock();
+
+        let sib_plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT folder, uid_validity, uid, seen, flagged, gm_labels
+                 FROM mail_index
+                 WHERE account_id=?1 AND gm_msgid=?2 AND gm_msgid != ''
+                   AND NOT (folder=?3 AND uid=?4)",
+            )
+            .unwrap()
+            .query_map(params![key, "12345", "INBOX", 1u32], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            sib_plan
+                .iter()
+                .any(|line| line.contains("USING INDEX mail_index_gm_msgid")),
+            "sibling lookup must use partial index mail_index_gm_msgid, got: {sib_plan:?}"
+        );
+
+        let pend_plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 UPDATE mail_pending_flags SET seen = NULL
+                 WHERE account_id=?1 AND gm_msgid=?2 AND gm_msgid != ''",
+            )
+            .unwrap()
+            .query_map(params![key, "12345"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            pend_plan
+                .iter()
+                .any(|line| line.contains("USING INDEX mail_pending_flags_gm_msgid")),
+            "pending flags gm_msgid lookup must use mail_pending_flags_gm_msgid, got: {pend_plan:?}"
+        );
+    }
+
+    #[test]
+    fn update_flag_states_fast_path_skips_unchanged_writes_and_heals_out_of_sync_siblings() {
+        let index = SearchIndex::in_memory().unwrap();
+        let non_gm = namespace("std", 1);
+        index.record_snapshot(&non_gm, "INBOX", 7).unwrap();
+        let std_batch: Vec<Summary> = (1..=45u32)
+            .map(|uid| Summary {
+                account_id: "std".into(),
+                receive_epoch: 1,
+                folder: "INBOX".into(),
+                uid_validity: 7,
+                uid,
+                seen: uid % 2 == 0,
+                flagged: uid % 5 == 0,
+                ..Default::default()
+            })
+            .collect();
+        index
+            .upsert_summaries(&non_gm, "INBOX", 7, &std_batch)
+            .unwrap();
+
+        let rev_before: u64 = index
+            .lock()
+            .query_row(
+                "SELECT revision FROM mail_index_revision WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let std_flags: Vec<imap::FlagState> = std_batch
+            .iter()
+            .map(|m| imap::FlagState {
+                uid: m.uid,
+                seen: m.seen,
+                flagged: m.flagged,
+                gm_msgid: None,
+                gm_labels: None,
+            })
+            .collect();
+        let f_rev = index.flags_revision(&non_gm, "INBOX");
+        let (applied, updates) = index
+            .update_flag_states_if_current(&non_gm, "INBOX", 7, f_rev, &std_flags)
+            .unwrap();
+        assert!(applied);
+        assert!(updates.is_empty());
+        let rev_after: u64 = index
+            .lock()
+            .query_row(
+                "SELECT revision FROM mail_index_revision WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rev_after, rev_before,
+            "unchanged bulk (>32) non-Gmail flag sync must perform 0 UPDATEs"
+        );
+
+        // Gmail bulk (>32) test: unchanged INBOX row must STILL heal an out-of-sync All Mail sibling
+        // and honor mail_pending_flags!
+        let gm_key = namespace("g", 1);
+        index.record_snapshot(&gm_key, "INBOX", 7).unwrap();
+        index
+            .record_snapshot(&gm_key, "[Gmail]/All Mail", 9)
+            .unwrap();
+        let gm_inbox: Vec<Summary> = (1..=40u32)
+            .map(|uid| Summary {
+                account_id: "g".into(),
+                receive_epoch: 1,
+                folder: "INBOX".into(),
+                uid_validity: 7,
+                uid,
+                seen: uid == 10,
+                flagged: false,
+                gm_msgid: Some(format!("gm-{uid}")),
+                gm_labels: vec!["\\Inbox".into()],
+                ..Default::default()
+            })
+            .collect();
+        let gm_all: Vec<Summary> = (1..=40u32)
+            .map(|uid| Summary {
+                account_id: "g".into(),
+                receive_epoch: 1,
+                folder: "[Gmail]/All Mail".into(),
+                uid_validity: 9,
+                uid: 1000 + uid,
+                // uid 10 intentionally out of sync (seen=false in All Mail, seen=true in INBOX)
+                seen: false,
+                flagged: false,
+                gm_msgid: Some(format!("gm-{uid}")),
+                gm_labels: vec!["\\Inbox".into()],
+                ..Default::default()
+            })
+            .collect();
+        index
+            .upsert_summaries(&gm_key, "INBOX", 7, &gm_inbox)
+            .unwrap();
+        index
+            .upsert_summaries(&gm_key, "[Gmail]/All Mail", 9, &gm_all)
+            .unwrap();
+
+        // Queue a pending auto-read on uid 15 so server seen=false must NOT revert it
+        let ref_15 = MessageRef {
+            account_id: "g".into(),
+            receive_epoch: 1,
+            folder: "INBOX".into(),
+            uid_validity: 7,
+            uid: 15,
+        };
+        index.mark_auto_read_local(&ref_15).unwrap();
+
+        let gm_flags: Vec<imap::FlagState> = (1..=40u32)
+            .map(|uid| imap::FlagState {
+                uid,
+                seen: uid == 10, // uid 10 already seen=true in INBOX; uid 15 server says false
+                flagged: false,
+                gm_msgid: Some(format!("gm-{uid}")),
+                gm_labels: Some(vec!["\\Inbox".into()]),
+            })
+            .collect();
+        let inbox_rev = index.flags_revision(&gm_key, "INBOX");
+        let all_rev_before = index.flags_revision(&gm_key, "[Gmail]/All Mail");
+        let (ok, propagated) = index
+            .update_flag_states_if_current(&gm_key, "INBOX", 7, inbox_rev, &gm_flags)
+            .unwrap();
+        assert!(ok);
+        assert_eq!(
+            propagated.len(),
+            1,
+            "only the out-of-sync All Mail sibling (uid 1010) should be updated"
+        );
+        assert_eq!(propagated[0].folder, "[Gmail]/All Mail");
+        assert_eq!(propagated[0].uid, 1010);
+        assert!(propagated[0].seen);
+        assert!(index.flags_revision(&gm_key, "[Gmail]/All Mail") > all_rev_before);
+
+        // Pending auto-read on uid 15 must remain seen=true on both INBOX and All Mail
+        assert!(index.snapshot_summary(&ref_15).unwrap().seen);
+        assert!(
+            index
+                .snapshot_summary(&MessageRef {
+                    account_id: "g".into(),
+                    receive_epoch: 1,
+                    folder: "[Gmail]/All Mail".into(),
+                    uid_validity: 9,
+                    uid: 1015,
+                })
+                .unwrap()
+                .seen
+        );
+
+        // Second identical pass must now produce 0 updates and 0 revision changes
+        let rev_before_2: u64 = index
+            .lock()
+            .query_row(
+                "SELECT revision FROM mail_index_revision WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (ok2, propagated2) = index
+            .update_flag_states_if_current(&gm_key, "INBOX", 7, inbox_rev, &gm_flags)
+            .unwrap();
+        assert!(ok2);
+        assert!(propagated2.is_empty());
+        let rev_after_2: u64 = index
+            .lock()
+            .query_row(
+                "SELECT revision FROM mail_index_revision WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rev_after_2, rev_before_2);
     }
 }

@@ -59,11 +59,21 @@
   }
 
   /** Keep row identities fixed during gestures; callers restore the returned anchor. */
+  const DISPLAYED_DEPARTED_CAP = 200;
+  const ARRIVALS_UNMATCHED_CAP = 500;
   function createListSnapshot(key) {
     let scope, items=[], initialized=false;
     const displayed=new Set(), arrivals=new Map();
+    const pruneUnmatchedArrivals = () => {
+      if (arrivals.size <= ARRIVALS_UNMATCHED_CAP) return;
+      for (const [id, matched] of arrivals) {
+        if (arrivals.size <= ARRIVALS_UNMATCHED_CAP) break;
+        if (!matched) arrivals.delete(id);
+      }
+    };
     return {
       reset() { initialized=false; items=[]; scope=undefined; displayed.clear(); arrivals.clear(); },
+      get displayedSize() { return displayed.size; },
       // Only an explicit receive event identifies new mail. Index completion,
       // pagination and refreshed search results merely fill the existing list.
       markNew(messages) {
@@ -72,6 +82,7 @@
           const id=key(message);
           if (!displayed.has(id) && !arrivals.has(id)) arrivals.set(id,false);
         }
+        pruneUnmatchedArrivals();
       },
       acknowledge(message) {
         if (!initialized) return;
@@ -99,6 +110,19 @@
         // Visibility and arrival navigation are independent: reading does not
         // hide new rows, and showing a row does not acknowledge the new mail.
         for (const item of items) displayed.add(key(item));
+        // Bound displayed within the same scope: always retain current list + pending
+        // arrivals, plus a bounded tail of recently departed keys (so brief flickers
+        // cannot re-trigger a new-mail prompt).
+        const maxDisplayed = next.size + arrivals.size + DISPLAYED_DEPARTED_CAP;
+        if (displayed.size > maxDisplayed) {
+          let excess = displayed.size - maxDisplayed;
+          for (const id of displayed) {
+            if (excess <= 0) break;
+            if (next.has(id) || arrivals.has(id)) continue;
+            displayed.delete(id);
+            excess--;
+          }
+        }
         const currentArrivals=incoming.filter(item=>arrivals.has(key(item)));
         scope=options.scope; initialized=true;
         return {items:items.slice(),pending:currentArrivals.length,arrivals:currentArrivals,anchorIndex:anchor==null?-1:items.findIndex(item=>key(item)===anchor),offset};

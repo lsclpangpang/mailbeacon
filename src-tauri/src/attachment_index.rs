@@ -203,7 +203,7 @@ pub(crate) fn replace_prepared(
     source: &MessageRef,
     hash: &str,
     items: &[Item],
-) -> Result<()> {
+) -> Result<bool> {
     source.validate()?;
     let key = namespace(&source.account_id, source.receive_epoch);
     let exists: bool = conn.query_row(
@@ -225,7 +225,7 @@ pub(crate) fn replace_prepared(
         .as_ref()
         .is_some_and(|(h, v)| h == hash && *v == PARSER_VERSION)
     {
-        return Ok(());
+        return Ok(false);
     }
     conn.execute(
         "DELETE FROM attachment_metadata WHERE storage_account=?1 AND folder=?2 AND uid_validity=?3 AND uid=?4",
@@ -265,7 +265,7 @@ pub(crate) fn replace_prepared(
         "UPDATE attachment_revision SET revision=revision+1 WHERE id=1",
         [],
     )?;
-    Ok(())
+    Ok(true)
 }
 
 /// Replace one proven message's metadata inside the caller's database transaction.
@@ -274,7 +274,7 @@ pub fn replace(
     source: &MessageRef,
     raw: &[u8],
     fallback_date: i64,
-) -> Result<()> {
+) -> Result<bool> {
     source.validate()?;
     if raw.len() > crate::body_store::MAX_FILE {
         bail!("邮件超过附件元数据解析上限");
@@ -290,7 +290,7 @@ pub fn replace(
         .as_ref()
         .is_some_and(|(h, v)| h == &hash && *v == PARSER_VERSION)
     {
-        return Ok(());
+        return Ok(false);
     }
     let items = parse_with_hash(source, raw, fallback_date, &hash)?;
     conn.execute("DELETE FROM attachment_metadata WHERE storage_account=?1 AND folder=?2 AND uid_validity=?3 AND uid=?4",params![key,source.folder,source.uid_validity,source.uid])?;
@@ -328,7 +328,7 @@ pub fn replace(
         "UPDATE attachment_revision SET revision=revision+1 WHERE id=1",
         [],
     )?;
-    Ok(())
+    Ok(true)
 }
 
 /// Validate source/part/content together before any preview or export reads decoded bytes.
@@ -462,12 +462,7 @@ pub fn query(conn: &Connection, input: &Query) -> Result<Page> {
                        ORDER BY
                            CASE
                                WHEN upper(a.folder) = 'INBOX' THEN 0
-                               WHEN EXISTS (
-                                   SELECT 1 FROM mail_folder_snapshot fs
-                                   WHERE fs.account_id = a.storage_account
-                                     AND fs.folder = a.folder
-                                     AND fs.role = 'all'
-                               ) THEN 1
+                               WHEN fs.role = 'all' THEN 1
                                ELSE 2
                            END ASC,
                            a.uid DESC
@@ -482,6 +477,9 @@ pub fn query(conn: &Connection, input: &Query) -> Result<Page> {
               ON i.account_id = m.account_id
              AND i.folder = m.folder
              AND i.uid_validity = m.uid_validity
+            LEFT JOIN mail_folder_snapshot fs
+              ON fs.account_id = a.storage_account
+             AND fs.folder = a.folder
             {filter_sql}
         )
         SELECT item FROM matched
@@ -615,5 +613,219 @@ mod tests {
             .unwrap();
         assert_eq!(second_page.revision, first_page.revision);
         assert_eq!(second_page.items.len(), 2);
+    }
+
+    #[test]
+    fn query_left_join_folder_snapshot_dedup_priority_and_eqp() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = crate::search_index::SearchIndex::open(&dir.path().join("local.db")).unwrap();
+        index
+            .save_folders(
+                "g",
+                1,
+                &[
+                    crate::imap::Folder {
+                        path: "INBOX".into(),
+                        name: "Inbox".into(),
+                        role: "inbox".into(),
+                    },
+                    crate::imap::Folder {
+                        path: "[Gmail]/All Mail".into(),
+                        name: "All Mail".into(),
+                        role: "all".into(),
+                    },
+                    crate::imap::Folder {
+                        path: "Work".into(),
+                        name: "Work".into(),
+                        role: "other".into(),
+                    },
+                    crate::imap::Folder {
+                        path: "[Gmail]/Trash".into(),
+                        name: "Trash".into(),
+                        role: "trash".into(),
+                    },
+                    crate::imap::Folder {
+                        path: "[Gmail]/Spam".into(),
+                        name: "Spam".into(),
+                        role: "junk".into(),
+                    },
+                ],
+            )
+            .unwrap();
+        let key = namespace("g", 1);
+        let bytes = raw();
+        let seed = |folder: &str, uid: u32, date: i64, gm: &str| {
+            let src = MessageRef {
+                account_id: "g".into(),
+                receive_epoch: 1,
+                folder: folder.into(),
+                uid_validity: 7,
+                uid,
+            };
+            let summary = crate::imap::Summary {
+                account_id: "g".into(),
+                receive_epoch: 1,
+                uid_validity: 7,
+                folder: folder.into(),
+                uid,
+                subject: format!("att-{folder}-{uid}"),
+                date,
+                attachment: true,
+                gm_msgid: Some(gm.into()),
+                ..Default::default()
+            };
+            index.record_snapshot(&key, folder, 7).unwrap();
+            index.upsert_summaries(&key, folder, 7, &[summary]).unwrap();
+            index.index_attachments(&src, &bytes).unwrap();
+        };
+
+        // 1. INBOX beats All Mail / Work / Trash / Spam / Unlisted (missing snapshot row)
+        for (folder, uid) in [
+            ("INBOX", 2),
+            ("[Gmail]/All Mail", 200),
+            ("Work", 300),
+            ("[Gmail]/Trash", 400),
+            ("[Gmail]/Spam", 500),
+            ("Unlisted", 600),
+        ] {
+            seed(folder, uid, 3000, "gm-1");
+        }
+        // 2. All Mail beats Work / Trash / Spam / Unlisted when INBOX absent
+        for (folder, uid) in [
+            ("[Gmail]/All Mail", 5),
+            ("Work", 301),
+            ("[Gmail]/Trash", 401),
+            ("[Gmail]/Spam", 501),
+            ("Unlisted", 601),
+        ] {
+            seed(folder, uid, 2000, "gm-2");
+        }
+        // 3. Among rank-2 folders (other/trash/junk/missing), highest UID wins
+        for (folder, uid) in [
+            ("Work", 10),
+            ("[Gmail]/Trash", 20),
+            ("[Gmail]/Spam", 30),
+            ("Unlisted", 40),
+        ] {
+            seed(folder, uid, 1000, "gm-3");
+        }
+
+        let targets = vec![
+            SearchTarget {
+                account_id: "g".into(),
+                receive_epoch: 1,
+                folder: "INBOX".into(),
+            },
+            SearchTarget {
+                account_id: "g".into(),
+                receive_epoch: 1,
+                folder: "[Gmail]/All Mail".into(),
+            },
+            SearchTarget {
+                account_id: "g".into(),
+                receive_epoch: 1,
+                folder: "Work".into(),
+            },
+            SearchTarget {
+                account_id: "g".into(),
+                receive_epoch: 1,
+                folder: "[Gmail]/Trash".into(),
+            },
+            SearchTarget {
+                account_id: "g".into(),
+                receive_epoch: 1,
+                folder: "[Gmail]/Spam".into(),
+            },
+            SearchTarget {
+                account_id: "g".into(),
+                receive_epoch: 1,
+                folder: "Unlisted".into(),
+            },
+        ];
+        let page = index
+            .attachment_page(&Query {
+                targets,
+                page_size: 50,
+                ..Default::default()
+            })
+            .unwrap();
+        // Each message has 2 attachment parts, so 3 deduplicated messages => 6 items
+        assert_eq!(page.items.len(), 6);
+        let mut by_source: Vec<(String, u32)> = page
+            .items
+            .iter()
+            .map(|i| (i.reference.source.folder.clone(), i.reference.source.uid))
+            .collect();
+        by_source.dedup();
+        assert_eq!(
+            by_source,
+            vec![
+                ("INBOX".into(), 2),
+                ("Unlisted".into(), 40),
+                ("[Gmail]/All Mail".into(), 5),
+            ]
+        );
+
+        // Verify EQP uses LEFT JOIN mail_folder_snapshot with zero correlated subqueries
+        let conn = index.read_lock();
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 WITH matched AS (
+                     SELECT a.item AS item,
+                            a.message_date AS message_date,
+                            a.storage_account AS storage_account,
+                            a.folder AS folder,
+                            a.uid_validity AS uid_validity,
+                            a.uid AS uid,
+                            a.part_id AS part_id,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY a.storage_account,
+                                    CASE WHEN i.gm_msgid != '' THEN 'gm:' || i.gm_msgid
+                                         ELSE 'raw:' || a.folder || char(31) || a.uid_validity || char(31) || a.uid
+                                    END,
+                                    a.part_id
+                                ORDER BY
+                                    CASE
+                                        WHEN upper(a.folder) = 'INBOX' THEN 0
+                                        WHEN fs.role = 'all' THEN 1
+                                        ELSE 2
+                                    END ASC,
+                                    a.uid DESC
+                            ) AS rn
+                     FROM attachment_metadata a
+                     JOIN mail_index i
+                       ON a.storage_account = i.account_id
+                      AND a.folder = i.folder
+                      AND a.uid_validity = i.uid_validity
+                      AND a.uid = i.uid
+                     JOIN mail_index_meta m
+                       ON i.account_id = m.account_id
+                      AND i.folder = m.folder
+                      AND i.uid_validity = m.uid_validity
+                     LEFT JOIN mail_folder_snapshot fs
+                       ON fs.account_id = a.storage_account
+                      AND fs.folder = a.folder
+                     WHERE (a.storage_account=?1 AND a.folder=?2)
+                 )
+                 SELECT item FROM matched
+                 WHERE rn = 1
+                 ORDER BY message_date DESC, storage_account, folder, uid_validity, uid DESC, part_id
+                 LIMIT 20 OFFSET 0",
+            )
+            .unwrap()
+            .query_map(params![key, "INBOX"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let joined = plan.join("\n");
+        assert!(
+            !joined.contains("CORRELATED SCALAR SUBQUERY"),
+            "attachment_index::query must not run correlated subquery, got:\n{joined}"
+        );
+        assert!(
+            joined.contains("fs USING") && joined.contains("mail_folder_snapshot"),
+            "attachment_index::query must LEFT JOIN mail_folder_snapshot via index, got:\n{joined}"
+        );
     }
 }

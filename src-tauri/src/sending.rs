@@ -38,10 +38,12 @@ fn endpoint(acct: &Account) -> String {
 fn changed(app: &AppHandle, record: &Record) {
     let _ = app.emit("send-record-changed", record);
     if record.status == Status::Accepted {
-        if let Ok(store) = app.state::<AppState>().sending() {
-            if let Ok(Some(reminder)) = store.get_reminder(&format!("followup-{}", record.id)) {
-                let _ = app.emit("mail-reminder-changed", &reminder);
-            }
+        let state = app.state::<AppState>();
+        if let Ok(store) = state.sending()
+            && let Ok(Some(reminder)) = store.get_reminder(&format!("followup-{}", record.id))
+        {
+            let _ = app.emit("mail-reminder-changed", &reminder);
+            state.mail_reminders_wake.notify_one();
         }
     }
 }
@@ -403,11 +405,7 @@ pub(crate) async fn send_scheduled(
     let existing = store.scheduled_records(account_id, id, &base_key)?;
     if existing.iter().any(|r| r.status == Status::Accepted) {
         let _ = state.outbox.remove(account_id, id);
-        state
-            .outbox_sent
-            .lock()
-            .unwrap()
-            .insert((account_id.into(), id));
+        state.mark_outbox_sent(account_id.into(), id);
         outbox_changed(app, account_id, id, "sent", &item.subject);
         return Ok(());
     }
@@ -456,11 +454,7 @@ pub(crate) async fn send_scheduled(
             if let Err(e) = state.outbox.remove(account_id, id) {
                 eprintln!("已发送，但清理定时入口失败：{e:#}");
             }
-            state
-                .outbox_sent
-                .lock()
-                .unwrap()
-                .insert((account_id.into(), id));
+            state.mark_outbox_sent(account_id.into(), id);
             outbox_changed(app, account_id, id, "sent", &item.subject);
             Ok(())
         }
@@ -1241,11 +1235,7 @@ pub(crate) async fn verify_unknown_send_record(
     let _ = state.db().and_then(|db| db.record_sent(&recipients));
     if let Some(scheduled_id) = updated.scheduled_id {
         let _ = state.outbox.remove(&updated.account_id, scheduled_id);
-        state
-            .outbox_sent
-            .lock()
-            .unwrap()
-            .insert((updated.account_id.clone(), scheduled_id));
+        state.mark_outbox_sent(updated.account_id.clone(), scheduled_id);
     }
     state.send_records_wake.notify_one();
     Ok(updated)
@@ -1290,45 +1280,135 @@ pub(crate) async fn send_buffered_now(
 /// Deadline-driven worker. SMTP runs independently so one slow message cannot block cancellation.
 pub(crate) async fn buffer_worker(app: AppHandle) {
     loop {
-        let state = app.state::<AppState>();
-        let mut delay = Duration::from_secs(30);
-        if let Ok(store) = state.sending() {
-            if let Ok(records) = store.reconcile_buffer_candidates() {
-                for mut record in records {
-                    if matches!(record.status, Status::Buffered | Status::Paused)
-                        && state.configured_account(&record.account_id).is_err()
-                    {
-                        if let Ok(cancelled) = store.cancel_buffered(&record.id) {
-                            changed(&app, &cancelled);
-                            record = cancelled;
-                        }
-                    }
-                    if record.status == Status::Cancelled {
-                        let _ = restore_local_buffer(Some(&app), &state, &record.id).await;
-                    }
-                }
-            }
-            match store.pending_buffers() {
-                Ok(records) => {
-                    for record in records {
-                        let wait = record.deadline.unwrap_or(i64::MAX).saturating_sub(now_ms());
-                        if wait <= 0 {
-                            let app = app.clone();
-                            tauri::async_runtime::spawn(async move {
-                                if let Err(e) = submit_buffer(&app, &record.id, false, None).await {
-                                    eprintln!("缓冲发送未完成：{e:#}");
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
+        let store = state.send_records.as_ref().ok().cloned();
+        let mut next_delay: Option<Duration> = None;
+        let bump_retry = |next: &mut Option<Duration>| {
+            let retry = Duration::from_secs(30);
+            *next = Some(next.map_or(retry, |old| old.min(retry)));
+        };
+        if let Some(store) = store {
+            let fetched = tokio::task::spawn_blocking(move || {
+                let reconcile = store.reconcile_buffer_candidates();
+                let pending = store.pending_buffers();
+                (store, reconcile, pending)
+            })
+            .await;
+            match fetched {
+                Ok((store, reconcile, pending)) => {
+                    match reconcile {
+                        Ok(records) => {
+                            for mut record in records {
+                                if matches!(record.status, Status::Buffered | Status::Paused)
+                                    && state.configured_account(&record.account_id).is_err()
+                                {
+                                    let s = store.clone();
+                                    let id = record.id.clone();
+                                    match tokio::task::spawn_blocking(move || {
+                                        s.cancel_buffered(&id)
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(cancelled)) => {
+                                            changed(&app, &cancelled);
+                                            record = cancelled;
+                                        }
+                                        Ok(Err(e)) => {
+                                            eprintln!("取消已移除账号的缓冲发送失败：{e:#}");
+                                            bump_retry(&mut next_delay);
+                                        }
+                                        Err(e) => {
+                                            eprintln!("取消已移除账号的缓冲发送任务中断：{e}");
+                                            bump_retry(&mut next_delay);
+                                        }
+                                    }
                                 }
-                            });
-                            delay = delay.min(Duration::from_millis(100));
-                        } else {
-                            delay = delay.min(Duration::from_millis(wait as u64));
+                                if record.status == Status::Cancelled {
+                                    if state.configured_account(&record.account_id).is_err() {
+                                        let s = store.clone();
+                                        let id = record.id.clone();
+                                        match tokio::task::spawn_blocking(move || {
+                                            s.clear_restore_requested(&id)
+                                        })
+                                        .await
+                                        {
+                                            Ok(Ok(_)) => {}
+                                            Ok(Err(e)) => {
+                                                eprintln!(
+                                                    "清理已移除账号的草稿恢复标记失败：{e:#}"
+                                                );
+                                                bump_retry(&mut next_delay);
+                                            }
+                                            Err(e) => {
+                                                eprintln!("清理草稿恢复标记任务中断：{e}");
+                                                bump_retry(&mut next_delay);
+                                            }
+                                        }
+                                    } else if restore_local_buffer(Some(&app), &state, &record.id)
+                                        .await
+                                        .is_err()
+                                    {
+                                        bump_retry(&mut next_delay);
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("读取待对账缓冲队列失败：{e:#}");
+                            bump_retry(&mut next_delay);
+                        }
+                    }
+                    match pending {
+                        Ok(records) => {
+                            for record in records {
+                                if state.configured_account(&record.account_id).is_err() {
+                                    continue;
+                                }
+                                let wait =
+                                    record.deadline.unwrap_or(i64::MAX).saturating_sub(now_ms());
+                                if wait <= 0 {
+                                    let app = app.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        if let Err(e) =
+                                            submit_buffer(&app, &record.id, false, None).await
+                                        {
+                                            eprintln!("缓冲发送未完成：{e:#}");
+                                        }
+                                    });
+                                    let d = Duration::from_millis(100);
+                                    next_delay = Some(next_delay.map_or(d, |old| old.min(d)));
+                                } else {
+                                    let d = Duration::from_millis(wait as u64)
+                                        .min(Duration::from_secs(30));
+                                    next_delay = Some(next_delay.map_or(d, |old| old.min(d)));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("读取待发送队列失败：{e:#}");
+                            bump_retry(&mut next_delay);
                         }
                     }
                 }
-                Err(e) => eprintln!("读取待发送队列失败：{e:#}"),
+                Err(e) => {
+                    eprintln!("读取待发送任务中断：{e}");
+                    bump_retry(&mut next_delay);
+                }
             }
         }
-        tokio::select! {_=tokio::time::sleep(delay)=>{},_=state.send_buffer_wake.notified()=>{}}
+        match next_delay {
+            Some(delay) => {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = state.send_buffer_wake.notified() => {}
+                }
+            }
+            None => {
+                state.send_buffer_wake.notified().await;
+            }
+        }
     }
 }
 #[tauri::command]
@@ -1397,6 +1477,7 @@ pub(crate) async fn set_mail_snooze(
         )
         .map_err(err)?;
     let _ = app.emit("mail-reminder-changed", &r);
+    state.mail_reminders_wake.notify_one();
     Ok(r)
 }
 #[tauri::command]
@@ -1414,6 +1495,7 @@ pub(crate) fn update_mail_reminder(
         .change_reminder(&id, expected_version, &action, due_at, now_ms())
         .map_err(err)?;
     let _ = app.emit("mail-reminder-changed", &r);
+    state.mail_reminders_wake.notify_one();
     Ok(r)
 }
 
@@ -1523,6 +1605,7 @@ async fn check_reminder_account(app: &AppHandle, account_id: &str) -> Result<()>
                 ) {
                     Ok(r) => {
                         let _ = app.emit("mail-reminder-changed", &r);
+                        state.mail_reminders_wake.notify_one();
                     }
                     Err(e) => {
                         eprintln!("提醒核对结果未写回：{e:#}");
@@ -1589,71 +1672,150 @@ pub(crate) fn cancel_mail_reminder_scan(state: State<'_, AppState>, account_id: 
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
+fn compute_reminder_sleep(
+    reminders: &[reminders::Reminder],
+    now: i64,
+    next_scan: i64,
+) -> Option<Duration> {
+    let mut has_active = false;
+    let mut earliest_due: Option<i64> = None;
+    for r in reminders {
+        if !r.active() {
+            continue;
+        }
+        has_active = true;
+        let needs_tick = r.state == reminders::ReminderState::Scheduled
+            || (r.state == reminders::ReminderState::Due && r.notified_at.is_none());
+        if needs_tick {
+            earliest_due = Some(earliest_due.map_or(r.due_at, |old| old.min(r.due_at)));
+        }
+    }
+    if !has_active {
+        return None;
+    }
+    let scan_wait = next_scan.saturating_sub(now).max(1_000);
+    let wait_ms = match earliest_due {
+        Some(due) => due.saturating_sub(now).max(100).min(scan_wait),
+        None => scan_wait,
+    };
+    Some(Duration::from_millis(wait_ms as u64))
+}
+
 /// The durable list is authoritative; aggregate system delivery is deliberately best effort.
 pub(crate) async fn reminder_worker(app: AppHandle) {
-    let mut next_scan = 0;
+    let mut next_scan = 0i64;
     loop {
-        let state = app.state::<AppState>();
-        if let Ok(store) = state.sending() {
-            if let Ok(tasks) = store.list_reminders(None) {
-                for task in tasks.into_iter().filter(|r| r.active()) {
-                    match state.configured_account(&task.account_id) {
-                        Ok(account) if account.receive_epoch != task.receive_epoch => {
-                            let _ = store.invalidate_reminders(
-                                &task.account_id,
-                                task.receive_epoch,
-                                false,
-                            );
-                        }
-                        Err(_) => {
-                            let _ = store.invalidate_reminders(
-                                &task.account_id,
-                                task.receive_epoch,
-                                true,
-                            );
-                        }
-                        _ => {}
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
+        let store = state.send_records.as_ref().ok().cloned();
+        let mut sleep_for: Option<Duration> = None;
+        if let Some(store) = store {
+            let app_for_blocking = app.clone();
+            let now = now_ms();
+            let step =
+                tokio::task::spawn_blocking(move || {
+                    let tasks = store.list_reminders(None)?;
+                    let has_any_active = tasks.iter().any(|r| r.active());
+                    if !has_any_active {
+                        return Ok::<
+                            (Vec<reminders::Reminder>, Vec<reminders::Reminder>),
+                            anyhow::Error,
+                        >((Vec::new(), Vec::new()));
                     }
-                }
-            }
-            match store.tick_reminders(now_ms()) {
-                Ok(records) => {
+                    // Snapshot configured account epochs *after* reading reminders so a newly
+                    // added account or upgraded epoch created concurrently can never be falsely
+                    // treated as missing/stale and tombstoned in `mail_reminder_invalid_epochs`.
+                    let Some(state) = app_for_blocking.try_state::<AppState>() else {
+                        return Ok((Vec::new(), Vec::new()));
+                    };
+                    let configured_epochs: HashMap<String, u64> = state
+                        .store
+                        .lock()
+                        .unwrap()
+                        .accounts
+                        .iter()
+                        .map(|a| (a.id.clone(), a.receive_epoch))
+                        .collect();
+                    for task in tasks.into_iter().filter(|r| r.active()) {
+                        match configured_epochs.get(&task.account_id).copied() {
+                            Some(epoch) if epoch != task.receive_epoch => {
+                                let _ = store.invalidate_reminders(
+                                    &task.account_id,
+                                    task.receive_epoch,
+                                    false,
+                                );
+                            }
+                            None => {
+                                let _ = store.invalidate_reminders(
+                                    &task.account_id,
+                                    task.receive_epoch,
+                                    true,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    let notified = store.tick_reminders(now)?;
+                    let after = store.list_reminders(None)?;
+                    Ok((notified, after))
+                })
+                .await;
+
+            match step {
+                Ok(Ok((records, after))) => {
                     for r in &records {
                         let _ = app.emit("mail-reminder-changed", r);
                     }
                     if !records.is_empty() {
-                        let _ = app
-                            .notification()
-                            .builder()
-                            .title("MailBeacon 待跟进")
-                            .body(format!(
-                                "{} 项邮件提醒已到期，请打开待跟进查看",
-                                records.len()
-                            ))
-                            .show();
+                        let body = format!("{} 项邮件提醒已到期，请打开待跟进查看", records.len());
+                        crate::show_system_notification(&app, "MailBeacon 待跟进", &body, None);
+                    }
+                    let active_accounts: std::collections::HashSet<String> = after
+                        .iter()
+                        .filter(|r| r.active())
+                        .map(|r| r.account_id.clone())
+                        .collect();
+                    if active_accounts.is_empty() {
+                        next_scan = 0;
+                    } else {
+                        let now_after = now_ms();
+                        if now_after >= next_scan {
+                            next_scan = now_after + 120_000;
+                            for account_id in active_accounts {
+                                let app = app.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    if let Err(e) = check_reminder_account(&app, &account_id).await
+                                    {
+                                        eprintln!("后台跟进核对未完成：{e:#}");
+                                    }
+                                });
+                            }
+                        }
+                        sleep_for = compute_reminder_sleep(&after, now_after, next_scan);
                     }
                 }
-                Err(e) => eprintln!("提醒调度失败：{e:#}"),
-            }
-            if now_ms() >= next_scan {
-                next_scan = now_ms() + 120_000;
-                if let Ok(tasks) = store.list_reminders(None) {
-                    let mut accounts = std::collections::HashSet::new();
-                    for task in tasks.into_iter().filter(|r| r.active()) {
-                        if accounts.insert(task.account_id.clone()) {
-                            let app = app.clone();
-                            tauri::async_runtime::spawn(async move {
-                                if let Err(e) = check_reminder_account(&app, &task.account_id).await
-                                {
-                                    eprintln!("后台跟进核对未完成：{e:#}");
-                                }
-                            });
-                        }
-                    }
+                Ok(Err(e)) => {
+                    eprintln!("提醒调度失败：{e:#}");
+                    sleep_for = Some(Duration::from_secs(15));
+                }
+                Err(e) => {
+                    eprintln!("提醒调度任务中断：{e}");
+                    sleep_for = Some(Duration::from_secs(15));
                 }
             }
         }
-        tokio::time::sleep(Duration::from_secs(15)).await;
+        match sleep_for {
+            Some(delay) => {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = state.mail_reminders_wake.notified() => {}
+                }
+            }
+            None => {
+                state.mail_reminders_wake.notified().await;
+            }
+        }
     }
 }
 
@@ -1798,5 +1960,109 @@ mod endpoint_tests {
         assert!(!valid_search_message_id("no-angles@example.com"));
         assert!(!valid_search_message_id("<bad space@example.com>"));
         assert!(!valid_search_message_id("<bad\"quote@example.com>"));
+    }
+
+    #[test]
+    fn compute_reminder_sleep_parks_when_idle_and_honors_deadlines_without_spinning() {
+        let make = |kind: reminders::ReminderKind,
+                    state: reminders::ReminderState,
+                    due_at: i64,
+                    notified_at: Option<i64>| reminders::Reminder {
+            id: "r1".into(),
+            kind,
+            account_id: "a1".into(),
+            receive_epoch: 1,
+            source: None,
+            send_record_id: None,
+            anchor_message_id: String::new(),
+            thread_root_message_id: String::new(),
+            anchors: vec![],
+            accepted_at: None,
+            due_at,
+            state,
+            version: 1,
+            created_at: 0,
+            notified_at,
+            last_verified_at: None,
+            scope: vec![],
+            coverage: vec![],
+            error: None,
+        };
+
+        // Empty or only inactive reminders -> park indefinitely on Notify.
+        assert_eq!(compute_reminder_sleep(&[], 10_000, 130_000), None);
+        assert_eq!(
+            compute_reminder_sleep(
+                &[make(
+                    reminders::ReminderKind::Snooze,
+                    reminders::ReminderState::Completed,
+                    5_000,
+                    Some(5_000)
+                )],
+                10_000,
+                130_000
+            ),
+            None
+        );
+
+        // Scheduled reminder due in 8s (< 120s scan) wakes in 8s.
+        assert_eq!(
+            compute_reminder_sleep(
+                &[make(
+                    reminders::ReminderKind::Snooze,
+                    reminders::ReminderState::Scheduled,
+                    18_000,
+                    None
+                )],
+                10_000,
+                130_000
+            ),
+            Some(Duration::from_secs(8))
+        );
+
+        // Checking followup past due_at does NOT spin at 100ms; sleeps until next_scan.
+        assert_eq!(
+            compute_reminder_sleep(
+                &[make(
+                    reminders::ReminderKind::Followup,
+                    reminders::ReminderState::Checking,
+                    5_000,
+                    None
+                )],
+                10_000,
+                130_000
+            ),
+            Some(Duration::from_secs(120))
+        );
+
+        // Un-notified Due followup wakes promptly (100ms) so OS notification fires right away.
+        assert_eq!(
+            compute_reminder_sleep(
+                &[make(
+                    reminders::ReminderKind::Followup,
+                    reminders::ReminderState::Due,
+                    5_000,
+                    None
+                )],
+                10_000,
+                130_000
+            ),
+            Some(Duration::from_millis(100))
+        );
+
+        // Already-notified Due reminder sleeps until next_scan (120s), not 100ms.
+        assert_eq!(
+            compute_reminder_sleep(
+                &[make(
+                    reminders::ReminderKind::Followup,
+                    reminders::ReminderState::Due,
+                    5_000,
+                    Some(5_000)
+                )],
+                10_000,
+                130_000
+            ),
+            Some(Duration::from_secs(120))
+        );
     }
 }

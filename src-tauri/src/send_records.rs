@@ -3,6 +3,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     future::Future,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -91,6 +92,7 @@ pub struct NewRecord {
 pub struct Store {
     conn: Mutex<Connection>,
     dir: PathBuf,
+    account_revs: Mutex<HashMap<String, u64>>,
 }
 fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -226,6 +228,12 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(10))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(
+            None,
+            "journal_size_limit",
+            crate::search_index::WAL_JOURNAL_SIZE_LIMIT,
+        )
+        .ok();
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS send_records (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, created_at INTEGER NOT NULL, previous_id TEXT UNIQUE, record TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS send_records_account ON send_records(account_id, created_at DESC);
@@ -241,6 +249,7 @@ impl Store {
         let store = Self {
             conn: Mutex::new(conn),
             dir,
+            account_revs: Mutex::default(),
         };
         let interrupted: Vec<Record> = {
             let c = store.conn.lock().map_err(|_| anyhow!("发送记录锁不可用"))?;
@@ -328,6 +337,8 @@ impl Store {
             drafts_cleaned: true,
         };
         conn.execute("INSERT INTO send_records(id,account_id,created_at,previous_id,record) VALUES(?1,?2,?3,?4,?5)", params![record.id, record.account_id, record.created_at, record.previous_id, serde_json::to_string(&record)?])?;
+        drop(conn);
+        self.bump_account_rev(&record.account_id);
         Ok(record)
     }
     pub fn attach_draft_refs(
@@ -419,6 +430,18 @@ impl Store {
             [account],
             |r| r.get(0),
         )?)
+    }
+    pub fn account_revision(&self, account: &str) -> u64 {
+        self.account_revs
+            .lock()
+            .unwrap()
+            .get(account)
+            .copied()
+            .unwrap_or(0)
+    }
+    pub(crate) fn bump_account_rev(&self, account: &str) {
+        let mut revs = self.account_revs.lock().unwrap();
+        *revs.entry(account.to_owned()).or_default() += 1;
     }
     pub fn raw(&self, id: &str) -> Result<Vec<u8>> {
         let record = self.get(id)?.ok_or_else(|| anyhow!("发送记录不存在"))?;
@@ -599,3 +622,23 @@ mod reminder_tests;
 pub(crate) mod reminders;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wal_pragma_tests {
+    use super::*;
+
+    #[test]
+    fn send_records_sets_wal_size_limit_and_keeps_synchronous_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let limit: i64 = conn
+            .pragma_query_value(None, "journal_size_limit", |r| r.get(0))
+            .unwrap();
+        let sync_mode: i64 = conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        assert_eq!(limit, crate::search_index::WAL_JOURNAL_SIZE_LIMIT);
+        assert_eq!(sync_mode, 2, "send_records must keep synchronous=FULL");
+    }
+}

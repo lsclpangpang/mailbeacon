@@ -344,6 +344,24 @@ impl Store {
     /// Atomically record due notifications; OS delivery is best effort, persistent inbox is authoritative.
     pub fn tick_reminders(&self, at: i64) -> Result<Vec<Reminder>> {
         let mut c = self.conn.lock().map_err(|_| anyhow!("提醒锁不可用"))?;
+        // Read-only pre-check avoids opening a BEGIN IMMEDIATE write transaction
+        // when no reminders are due (e.g. empty table or all deadlines in the future).
+        let has_due: bool = c.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM mail_reminders
+                WHERE json_extract(record, '$.state') IN ('scheduled', 'due')
+                  AND json_extract(record, '$.dueAt') <= ?1
+                  AND (
+                      json_extract(record, '$.state') = 'scheduled'
+                      OR json_extract(record, '$.notifiedAt') IS NULL
+                  )
+            )",
+            [at],
+            |r| r.get(0),
+        )?;
+        if !has_due {
+            return Ok(vec![]);
+        }
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut notified = vec![];
         for mut r in all(&tx, None)? {
@@ -783,5 +801,62 @@ impl Store {
         }
         tx.commit()?;
         Ok(changed)
+    }
+}
+
+#[cfg(test)]
+mod tick_read_only_tests {
+    use super::*;
+
+    #[test]
+    fn tick_reminders_opens_zero_write_transactions_when_nothing_is_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        // Hold an exclusive write lock from a second connection on local.db.
+        // If tick_reminders opened BEGIN IMMEDIATE, it would block/fail with SQLITE_BUSY.
+        let mut locker = Connection::open(dir.path().join("local.db")).unwrap();
+        let lock_tx = locker
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        {
+            let c = store.conn.lock().unwrap();
+            c.busy_timeout(std::time::Duration::from_millis(0)).unwrap();
+        }
+
+        // Empty table: read-only EXISTS returns false without taking a write lock.
+        assert!(store.tick_reminders(10_000).unwrap().is_empty());
+
+        // Release lock to insert a future scheduled reminder, then re-lock and verify again.
+        drop(lock_tx);
+        let source = MessageRef {
+            account_id: "acct-1".into(),
+            receive_epoch: 1,
+            folder: "INBOX".into(),
+            uid_validity: 7,
+            uid: 42,
+        };
+        store
+            .set_snooze(source, 50_000, None, None, 10_000, vec!["<m1@x>".into()])
+            .unwrap();
+
+        let lock_tx = locker
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        assert!(store.tick_reminders(49_999).unwrap().is_empty());
+        drop(lock_tx);
+
+        // Once due, tick_reminders transitions Scheduled -> Due and notifies once.
+        let notified = store.tick_reminders(50_000).unwrap();
+        assert_eq!(notified.len(), 1);
+        assert_eq!(notified[0].state, ReminderState::Due);
+        assert_eq!(notified[0].notified_at, Some(50_000));
+
+        // Already-notified Due reminder also requires zero write transactions on subsequent ticks.
+        let lock_tx = locker
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        assert!(store.tick_reminders(60_000).unwrap().is_empty());
+        drop(lock_tx);
     }
 }

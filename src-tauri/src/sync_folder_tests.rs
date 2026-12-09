@@ -1208,3 +1208,192 @@ async fn standard_imap_never_receives_gmail_or_condstore_tokens_across_sync_read
         "standard IMAP server must never receive Gmail or CONDSTORE extensions: {cmds:?}"
     );
 }
+
+#[tokio::test]
+async fn inbox_flag_suppression_tracks_remote_expunge_gmail_labels_and_pending_auto_read() {
+    let server = test_imap::state(
+        "IMAP4rev1 MOVE UIDPLUS CONDSTORE X-GM-EXT-1",
+        &[("INBOX", 7), ("[Gmail]/All Mail", 9)],
+    );
+    {
+        let mut s = server.lock().unwrap();
+        s.set_mailbox_attrs("[Gmail]/All Mail", &["\\All"]);
+        for i in 1..=3 {
+            let m = raw(&format!("mail-{i}"), 0);
+            s.add_gmail("INBOX", &m, &[], 5000 + i, 6000 + i, &["\\Inbox"]);
+            s.add_gmail(
+                "[Gmail]/All Mail",
+                &m,
+                &[],
+                5000 + i,
+                6000 + i,
+                &["\\Inbox"],
+            );
+        }
+    }
+
+    let index = crate::search_index::SearchIndex::in_memory().unwrap();
+    let storage = crate::mail_ref::namespace("a", 1);
+    let mut session = test_imap::session(server.clone()).await;
+    let caps = imap::server_caps(&mut session).await.unwrap();
+    let (folders, _) = imap::list_folders_with_status_info(&mut session, Some(caps))
+        .await
+        .unwrap();
+    index.save_folders("a", 1, &folders).unwrap();
+    for folder in ["INBOX", "[Gmail]/All Mail"] {
+        crate::search_index::index_headers_resilient(
+            || {
+                let server = server.clone();
+                async move { Ok(test_imap::session(server).await) }
+            },
+            &index,
+            &storage,
+            folder,
+        )
+        .await
+        .unwrap();
+    }
+
+    session.select("INBOX").await.unwrap();
+    let mut cursor = Cursor {
+        uid_validity: 7,
+        min_uid: 1,
+        last_uid: 3,
+        ..Default::default()
+    };
+
+    async fn poll_once(
+        index: &crate::search_index::SearchIndex,
+        storage: &str,
+        caps: imap::ServerCaps,
+        session: &mut async_imap::Session<tokio::io::DuplexStream>,
+        cursor: &mut Cursor,
+    ) -> (Option<Vec<imap::FlagState>>, Option<usize>) {
+        let rev = index.flags_revision(storage, "INBOX");
+        let full_caps = imap::ServerCaps {
+            condstore: false,
+            ..caps
+        };
+        let mut items =
+            imap::fetch_flags_with_caps(session, &format!("{}:*", cursor.min_uid), full_caps, None)
+                .await
+                .unwrap();
+        let (current, updates) = index
+            .update_flag_states_if_current(storage, "INBOX", cursor.uid_validity, rev, &items)
+            .unwrap();
+        assert!(current);
+        for u in updates {
+            if imap::mailbox_eq(&u.folder, "INBOX")
+                && let Some(target) = items.iter_mut().find(|i| i.uid == u.uid)
+            {
+                target.seen = u.seen;
+                target.flagged = u.flagged;
+                if u.gm_labels.is_some() {
+                    target.gm_labels = u.gm_labels;
+                }
+            }
+        }
+        let emitted_flags = cursor.take_flags_to_emit(Some(rev), items);
+        let unseen = session
+            .status("INBOX", "(UNSEEN)")
+            .await
+            .unwrap()
+            .unseen
+            .unwrap() as usize;
+        let emitted_unread = cursor
+            .should_emit_unread(unseen, Some(rev))
+            .then_some(unseen);
+        (emitted_flags, emitted_unread)
+    }
+
+    // 1. Initial sync emits both Flags and Unread; quiet repeat suppresses both
+    let (flags1, unread1) = poll_once(&index, &storage, caps, &mut session, &mut cursor).await;
+    assert_eq!(flags1.as_ref().map(Vec::len), Some(3));
+    assert_eq!(unread1, Some(3));
+
+    let (flags2, unread2) = poll_once(&index, &storage, caps, &mut session, &mut cursor).await;
+    assert!(flags2.is_none(), "quiet repeat must suppress Event::Flags");
+    assert!(
+        unread2.is_none(),
+        "quiet repeat must suppress Event::Unread"
+    );
+
+    // 2. Remote Gmail label change triggers Event::Flags while unread stays suppressed
+    crate::download_protocol::checked_command(
+        &mut session,
+        "UID STORE 2 +X-GM-LABELS.SILENT (\\Important)",
+    )
+    .await
+    .unwrap();
+    let (flags3, unread3) = poll_once(&index, &storage, caps, &mut session, &mut cursor).await;
+    assert!(
+        flags3.is_some(),
+        "remote Gmail label change must emit Event::Flags"
+    );
+    assert!(
+        unread3.is_none(),
+        "label change without unread change must suppress Event::Unread"
+    );
+
+    // 3. Remote expunge of UID 1 triggers both Event::Flags (missing UID) and Event::Unread (3 -> 2)
+    crate::download_protocol::checked_command(
+        &mut session,
+        "UID STORE 1 +FLAGS.SILENT (\\Deleted)",
+    )
+    .await
+    .unwrap();
+    crate::download_protocol::checked_command(&mut session, "UID EXPUNGE 1")
+        .await
+        .unwrap();
+    let (flags4, unread4) = poll_once(&index, &storage, caps, &mut session, &mut cursor).await;
+    assert_eq!(
+        flags4
+            .as_ref()
+            .map(|items| items.iter().map(|i| i.uid).collect::<Vec<_>>()),
+        Some(vec![2, 3]),
+        "remote expunge must emit updated FlagState list"
+    );
+    assert_eq!(unread4, Some(2));
+
+    // 4. Remote flag flip (\Seen on UID 3) triggers both Event::Flags and Event::Unread (2 -> 1)
+    crate::download_protocol::checked_command(&mut session, "UID STORE 3 +FLAGS.SILENT (\\Seen)")
+        .await
+        .unwrap();
+    let (flags4b, unread4b) = poll_once(&index, &storage, caps, &mut session, &mut cursor).await;
+    assert!(
+        flags4b
+            .as_ref()
+            .and_then(|items| items.iter().find(|f| f.uid == 3))
+            .is_some_and(|f| f.seen),
+        "remote \\Seen flag flip must emit updated FlagState"
+    );
+    assert_eq!(unread4b, Some(1));
+
+    // 5. Local auto-read bumps flags_revision, shields SQLite seen=true, and re-emits on rev bump
+    let msg2 = crate::mail_ref::MessageRef {
+        account_id: "a".into(),
+        receive_epoch: 1,
+        folder: "INBOX".into(),
+        uid_validity: 7,
+        uid: 2,
+    };
+    let (_, _) = index.mark_auto_read_local(&msg2).unwrap();
+    let (flags5, unread5) = poll_once(&index, &storage, caps, &mut session, &mut cursor).await;
+    assert!(
+        flags5.is_some(),
+        "flags_revision bump must re-emit Event::Flags"
+    );
+    assert!(
+        index.snapshot_summary(&msg2).unwrap().seen,
+        "pending auto-read override must shield local SQLite seen=true against passive server refresh"
+    );
+    assert!(
+        unread5.is_some(),
+        "flags_revision bump must re-emit Event::Unread"
+    );
+
+    // 6. Repeat at same revision suppresses again
+    let (flags6, unread6) = poll_once(&index, &storage, caps, &mut session, &mut cursor).await;
+    assert!(flags6.is_none());
+    assert!(unread6.is_none());
+}

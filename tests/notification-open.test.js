@@ -66,7 +66,7 @@ test('app boot will listen for open-mail and open or focus from the payload', ()
   );
 });
 
-test('sync notify attaches click extras from notification_payloads', () => {
+test('sync notify attaches click targets via show_system_notification from notification_payloads', () => {
   const sync = fs.readFileSync(require.resolve('../src-tauri/src/sync.rs'), 'utf8');
   const start = sync.indexOf('fn notify(');
   assert.ok(start >= 0, 'sync.rs must define notify');
@@ -77,9 +77,24 @@ test('sync notify attaches click extras from notification_payloads', () => {
     /notifications_for\(/,
     'notify should not use title/body-only notifications_for once payloads exist',
   );
-  assert.match(slice, /\.extra\(\s*["']accountId["']/, 'builder must set accountId extra');
-  assert.match(slice, /\.extra\(\s*["']folder["']/, 'builder must set folder extra');
-  assert.match(slice, /\.extra\(\s*["']uid["']/, 'builder must set uid extra when present');
+  assert.match(
+    slice,
+    /crate::show_system_notification\s*\(/,
+    'non-Windows notify must route click target through show_system_notification',
+  );
+
+  const lib = fs.readFileSync(require.resolve('../src-tauri/src/lib.rs'), 'utf8');
+  const showStart = lib.indexOf('fn show_system_notification(');
+  assert.ok(showStart >= 0, 'lib.rs must define show_system_notification');
+  const showSlice = lib
+    .slice(showStart)
+    .split(/\n(?:#\[[^\]]+\]\n)*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+/, 1)[0];
+  assert.match(showSlice, /macos_notify::show\s*\(/, 'macOS must route through macos_notify::show');
+  assert.match(showSlice, /\.extra\(\s*["']accountId["']/, 'non-macOS builder must set accountId extra');
+  assert.match(showSlice, /\.extra\(\s*["']folder["']/, 'non-macOS builder must set folder extra');
+  assert.match(showSlice, /\.extra\(\s*["']uid["']/, 'non-macOS builder must set uid extra when present');
+  assert.match(showSlice, /\.extra\(\s*["']receiveEpoch["']/, 'non-macOS builder must set receiveEpoch extra');
+  assert.match(showSlice, /\.extra\(\s*["']uidValidity["']/, 'non-macOS builder must set uidValidity extra');
 });
 
 test('planOpenFromNotification switches view without implying go() cancel', () => {
@@ -109,26 +124,61 @@ test('app opens notification mail via openFromNotification not go()+openMessage 
   assert.doesNotMatch(slice, /\bgo\(/, 'open-mail path must not call go() (openSeq cancel race)');
 });
 
-test('vendored notify-rust waits for click on sync macOS send (tap root cause)', () => {
-  const src = fs.readFileSync(
-    path.join(__dirname, '../vendor/notify-rust/src/macos/nsusernotifications.rs'),
+test('macOS notifications use event-driven NSUserNotificationCenterDelegate without vendored notify-rust', () => {
+  const macos = fs.readFileSync(
+    path.join(__dirname, '../src-tauri/src/macos_notify.rs'),
     'utf8',
   );
-  const fnStart = src.indexOf('fn send_mac_notification');
-  assert.ok(fnStart >= 0, 'send_mac_notification must exist');
-  const slice = src.slice(fnStart, fnStart + 4500);
   assert.match(
-    slice,
-    /wait_for_click\s*\(\s*true\s*\)/,
-    'sync path must call wait_for_click(true) so needs_response is true without action buttons',
+    macos,
+    /NSUserNotificationCenterDelegate/,
+    'macOS notifications must register a single NSUserNotificationCenterDelegate',
   );
-  // Must be gated to the !asynchronous branch, not fire-and-forget.
-  const asyncBranch = slice.indexOf('if asynchronous');
-  const waitCall = slice.indexOf('wait_for_click(true)');
-  assert.ok(asyncBranch >= 0 && waitCall > asyncBranch, 'wait_for_click belongs after the async branch');
-  const patch = fs.readFileSync(path.join(__dirname, '../Cargo.toml'), 'utf8');
-  assert.match(patch, /\[patch\.crates-io\]/, 'workspace must patch crates.io notify-rust');
-  assert.match(patch, /vendor\/notify-rust/, 'patch must point at vendored notify-rust');
+  assert.match(
+    macos,
+    /userNotificationCenter:didActivateNotification:/,
+    'delegate must handle click activation via didActivateNotification:',
+  );
+  assert.match(
+    macos,
+    /setUserInfo\s*\(/,
+    'macOS notification must attach target metadata via userInfo',
+  );
+  assert.match(
+    macos,
+    /deliver_notification_target\s*\(/,
+    'click handler must route activated targets through deliver_notification_target',
+  );
+
+  const lib = fs.readFileSync(require.resolve('../src-tauri/src/lib.rs'), 'utf8');
+  assert.match(
+    lib,
+    /macos_notify::install\s*\(/,
+    'app setup must install the macOS notification delegate',
+  );
+
+  const rootCargo = fs.readFileSync(path.join(__dirname, '../Cargo.toml'), 'utf8');
+  assert.doesNotMatch(
+    rootCargo,
+    /vendor\/notify-rust/,
+    'workspace Cargo.toml must not patch vendored notify-rust',
+  );
+  assert.equal(
+    fs.existsSync(path.join(__dirname, '../vendor/notify-rust')),
+    false,
+    'vendor/notify-rust directory should be removed',
+  );
+  const appCargo = fs.readFileSync(path.join(__dirname, '../src-tauri/Cargo.toml'), 'utf8');
+  assert.match(
+    appCargo,
+    /\[target\.'cfg\(not\(target_os = "macos"\)\)'\.dependencies\][^\[]*tauri-plugin-notification/,
+    'tauri-plugin-notification must be declared inside the non-macOS target dependencies section',
+  );
+  assert.equal(
+    (appCargo.match(/\btauri-plugin-notification\b/g) || []).length,
+    1,
+    'tauri-plugin-notification must not also appear in unconditional dependencies',
+  );
 });
 
 test('notification readiness defers cold-start navigation until accounts and listeners are ready', async () => {

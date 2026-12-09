@@ -79,6 +79,12 @@ impl Store {
         // 沿用共享库日志模式；这里切换 WAL 会与并发初始化的锁升级冲突。
         // 凭据提交成功后必须落盘，不能依赖其他连接的同步设置。
         conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(
+            None,
+            "journal_size_limit",
+            crate::search_index::WAL_JOURNAL_SIZE_LIMIT,
+        )
+        .ok();
         // 两个首次启动的实例串行初始化，避免分别生成不同密钥。
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(SCHEMA)?;
@@ -430,3 +436,31 @@ fn read_key_bytes(path: &Path) -> Result<Vec<u8>> {
 #[cfg(test)]
 #[path = "credentials_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wal_pragma_tests {
+    use super::*;
+
+    #[test]
+    fn credentials_sets_journal_size_limit_without_forcing_wal_or_weakening_synchronous() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let limit: i64 = conn
+            .pragma_query_value(None, "journal_size_limit", |r| r.get(0))
+            .unwrap();
+        let sync_mode: i64 = conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert_eq!(limit, crate::search_index::WAL_JOURNAL_SIZE_LIMIT);
+        assert_eq!(sync_mode, 2, "credentials must keep synchronous=FULL");
+        assert_ne!(
+            mode.to_ascii_lowercase(),
+            "wal",
+            "credentials::Store::open must not alter journal_mode"
+        );
+    }
+}

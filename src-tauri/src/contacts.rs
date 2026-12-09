@@ -723,8 +723,15 @@ impl Db {
     }
 
     pub(crate) fn init(mut conn: Connection) -> Result<Self> {
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.pragma_update(None, "journal_mode", "WAL").ok();
+        conn.pragma_update(
+            None,
+            "journal_size_limit",
+            crate::search_index::WAL_JOURNAL_SIZE_LIMIT,
+        )
+        .ok();
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version > SCHEMA_VERSION {
             bail!("本地数据库来自更新版本的 MailBeacon，请升级后再打开");
@@ -1528,6 +1535,17 @@ mod tests {
         let db = Db::open(&path).unwrap();
         assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(db.list_contacts("").unwrap().len(), 1);
+        let (busy_timeout, journal_limit): (i64, i64) = {
+            let conn = db.conn.lock().unwrap();
+            (
+                conn.pragma_query_value(None, "busy_timeout", |r| r.get(0))
+                    .unwrap(),
+                conn.pragma_query_value(None, "journal_size_limit", |r| r.get(0))
+                    .unwrap(),
+            )
+        };
+        assert_eq!(busy_timeout, 5000);
+        assert_eq!(journal_limit, crate::search_index::WAL_JOURNAL_SIZE_LIMIT);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
