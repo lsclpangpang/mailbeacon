@@ -1,7 +1,7 @@
 //! 定时发送：到时间之前，组好的邮件原文存在本地「定时发送」里，后台到点用 SMTP 发出。
 //! MailBeacon 关着的时候发不了，下次打开时补发已经到时间的邮件。
 
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf, sync::Mutex};
 
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -97,7 +97,8 @@ impl Item {
 pub struct Outbox {
     dir: PathBuf,
     /// 读写文件时串行，避免后台发送和界面操作同时改同一封
-    lock: std::sync::Mutex<()>,
+    lock: Mutex<()>,
+    revs: Mutex<HashMap<String, u64>>,
 }
 
 /// 原子写入：先写临时文件再改名，断电时不会留下半个文件。
@@ -110,7 +111,22 @@ impl Outbox {
         Self {
             dir,
             lock: Default::default(),
+            revs: Mutex::default(),
         }
+    }
+
+    pub fn account_revision(&self, account_id: &str) -> u64 {
+        self.revs
+            .lock()
+            .unwrap()
+            .get(account_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_revision(&self, account_id: &str) {
+        let mut revs = self.revs.lock().unwrap();
+        *revs.entry(account_id.to_owned()).or_default() += 1;
     }
 
     fn account_dir(&self, account_id: &str) -> Result<PathBuf> {
@@ -163,6 +179,8 @@ impl Outbox {
             &dir.join(format!("{next}.json")),
             &serde_json::to_vec(&item)?,
         )?;
+        drop(_guard);
+        self.bump_revision(&item.account_id);
         Ok(item)
     }
 
@@ -222,12 +240,17 @@ impl Outbox {
             }
         }
         // 先删描述文件：中途失败时剩下的原文不会再被当成待发邮件
+        let mut removed_any = false;
         for ext in ["json", "eml", "draft"] {
             match std::fs::remove_file(self.file(account_id, id, ext)?) {
-                Ok(()) => {}
+                Ok(()) => removed_any = true,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
+        }
+        drop(_guard);
+        if removed_any {
+            self.bump_revision(account_id);
         }
         Ok(())
     }
@@ -298,6 +321,8 @@ impl Outbox {
         if let Ok(dir) = self.account_dir(account_id) {
             let _ = std::fs::remove_dir_all(dir);
         }
+        drop(_guard);
+        self.bump_revision(account_id);
     }
 }
 

@@ -343,6 +343,7 @@ static LOCAL_DRAFT_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub struct LocalDrafts {
     dir: PathBuf,
+    revs: Mutex<HashMap<String, u64>>,
 }
 
 pub(crate) fn safe_account(account_id: &str) -> Result<&str> {
@@ -359,7 +360,24 @@ pub(crate) fn safe_account(account_id: &str) -> Result<&str> {
 
 impl LocalDrafts {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            revs: Mutex::default(),
+        }
+    }
+
+    pub fn account_revision(&self, account_id: &str) -> u64 {
+        self.revs
+            .lock()
+            .unwrap()
+            .get(account_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_revision(&self, account_id: &str) {
+        let mut revs = self.revs.lock().unwrap();
+        *revs.entry(account_id.to_owned()).or_default() += 1;
     }
 
     fn account_dir(&self, account_id: &str) -> Result<PathBuf> {
@@ -405,6 +423,8 @@ impl LocalDrafts {
         if let Some(old) = replace.filter(|old| *old != id) {
             let _ = std::fs::remove_file(dir.join(format!("{old}.eml")));
         }
+        drop(_guard);
+        self.bump_revision(account_id);
         Ok(id)
     }
 
@@ -460,6 +480,8 @@ impl LocalDrafts {
         }
         write(&path, raw)?;
         write(&reservation, &serde_json::to_vec(&(id, true))?)?;
+        drop(_guard);
+        self.bump_revision(account_id);
         Ok(id)
     }
 
@@ -470,7 +492,10 @@ impl LocalDrafts {
 
     pub fn delete(&self, account_id: &str, id: u32) -> Result<()> {
         match std::fs::remove_file(self.account_dir(account_id)?.join(format!("{id}.eml"))) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.bump_revision(account_id);
+                Ok(())
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
         }
@@ -520,6 +545,7 @@ impl LocalDrafts {
         if let Ok(dir) = self.account_dir(account_id) {
             let _ = std::fs::remove_dir_all(dir);
         }
+        self.bump_revision(account_id);
     }
 }
 

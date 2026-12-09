@@ -17,7 +17,7 @@ use std::{
     future::Future,
     path::Path,
     sync::Mutex,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -40,6 +40,8 @@ mod sidebar_query;
 pub use flag_query::{PendingFlagRow, PropagatedFlagUpdate};
 #[allow(unused_imports)]
 pub use query::{Coverage, SearchPage, SearchRequest, SearchTarget, SnapshotPage};
+#[allow(unused_imports)]
+pub use sidebar_query::SidebarAccountSqlCounts;
 
 pub(crate) fn serialize_gm_labels(labels: &[String]) -> String {
     if labels.is_empty() {
@@ -125,6 +127,13 @@ pub struct Progress {
     pub error: Option<String>,
 }
 
+#[derive(Default)]
+struct SidebarAccountRevs {
+    next_rev: u64,
+    by_storage: HashMap<String, u64>,
+    removed_by_account: HashMap<String, u64>,
+}
+
 pub struct SearchIndex {
     conn: Mutex<Connection>,
     /// WAL 模式下独立的只读连接：UI 搜索、分页、侧栏计数与后台写事务零锁竞争并发执行。
@@ -136,6 +145,12 @@ pub struct SearchIndex {
     flags_revisions: Mutex<HashMap<(String, String), u64>>,
     // An online page can be actionable before its first summary reaches the index.
     unindexed_flags: Mutex<HashMap<(String, String, u32, u32), flag_query::PendingFlags>>,
+    // Per-storage-namespace revision bumped after committed DB mutations affecting sidebar counts.
+    // Leaf lock: NEVER hold while acquiring flags_revisions / revisions / conn / read_conn.
+    sidebar_account_revs: Mutex<SidebarAccountRevs>,
+    // In-memory freshness check timestamp for no-op STATUS checks, avoiding SQLite WAL writes.
+    // Key: (storage_account, folder) -> (uid_validity, Instant). Leaf lock.
+    meta_checked_at: Mutex<HashMap<(String, String), (u32, Instant)>>,
 }
 
 #[derive(Debug)]
@@ -288,6 +303,8 @@ impl SearchIndex {
             revisions: Mutex::default(),
             flags_revisions: Mutex::default(),
             unindexed_flags: Mutex::default(),
+            sidebar_account_revs: Mutex::default(),
+            meta_checked_at: Mutex::default(),
         })
     }
 
@@ -302,6 +319,8 @@ impl SearchIndex {
             revisions: Mutex::default(),
             flags_revisions: Mutex::default(),
             unindexed_flags: Mutex::default(),
+            sidebar_account_revs: Mutex::default(),
+            meta_checked_at: Mutex::default(),
         })
     }
 
@@ -341,6 +360,37 @@ impl SearchIndex {
             .unwrap_or(0)
     }
 
+    pub(crate) fn sidebar_account_revision(&self, account: &str, epoch: u64) -> u64 {
+        let key = crate::mail_ref::namespace(account, epoch);
+        let revs = self.sidebar_account_revs.lock().unwrap();
+        let storage_rev = revs.by_storage.get(&key).copied().unwrap_or(0);
+        let removed_rev = revs.removed_by_account.get(account).copied().unwrap_or(0);
+        storage_rev.max(removed_rev)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sidebar_storage_revision(&self, storage: &str) -> u64 {
+        let (account, _) = parse_storage_namespace(storage);
+        let revs = self.sidebar_account_revs.lock().unwrap();
+        let storage_rev = revs.by_storage.get(storage).copied().unwrap_or(0);
+        let removed_rev = revs.removed_by_account.get(account).copied().unwrap_or(0);
+        storage_rev.max(removed_rev)
+    }
+
+    pub(super) fn bump_sidebar_account_rev(&self, storage: &str) {
+        let mut revs = self.sidebar_account_revs.lock().unwrap();
+        revs.next_rev = revs.next_rev.wrapping_add(1);
+        let next = revs.next_rev;
+        revs.by_storage.insert(storage.to_owned(), next);
+    }
+
+    pub(super) fn clear_meta_checked_at(&self, storage: &str, folder: &str) {
+        self.meta_checked_at
+            .lock()
+            .unwrap()
+            .remove(&(storage.to_owned(), folder.to_owned()));
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap()
     }
@@ -348,18 +398,23 @@ impl SearchIndex {
     /// A move or explicit refresh makes the previous UID enumeration untrustworthy.
     /// Preserve cached mail for offline reading, but never serve it as a complete list.
     pub fn invalidate_folder(&self, account_id: &str, folder: &str) -> Result<()> {
-        let mut revisions = self.revisions.lock().unwrap();
-        *revisions
-            .entry((account_id.to_owned(), folder.to_owned()))
-            .or_default() += 1;
-        self.lock().execute(
-            "UPDATE mail_index_meta SET complete=0,total=0,highest_modseq=0 WHERE account_id=?1 AND folder=?2",
-            params![account_id, folder],
-        )?;
-        self.lock().execute(
-            "DELETE FROM mail_sidebar_status WHERE account_id=?1 AND folder=?2",
-            params![account_id, folder],
-        )?;
+        {
+            let mut revisions = self.revisions.lock().unwrap();
+            *revisions
+                .entry((account_id.to_owned(), folder.to_owned()))
+                .or_default() += 1;
+            let conn = self.lock();
+            conn.execute(
+                "UPDATE mail_index_meta SET complete=0,total=0,highest_modseq=0 WHERE account_id=?1 AND folder=?2",
+                params![account_id, folder],
+            )?;
+            conn.execute(
+                "DELETE FROM mail_sidebar_status WHERE account_id=?1 AND folder=?2",
+                params![account_id, folder],
+            )?;
+        }
+        self.clear_meta_checked_at(account_id, folder);
+        self.bump_sidebar_account_rev(account_id);
         Ok(())
     }
 
@@ -371,27 +426,33 @@ impl SearchIndex {
         validity: u32,
         uid: u32,
     ) -> Result<()> {
-        let mut revisions = self.revisions.lock().unwrap();
-        *revisions
-            .entry((account.to_owned(), folder.to_owned()))
-            .or_default() += 1;
-        let mut conn = self.lock();
-        let tx = conn.transaction()?;
-        let removed = tx.execute(
-            "DELETE FROM mail_index WHERE account_id=?1 AND folder=?2 AND uid_validity=?3 AND uid=?4",
-            params![account, folder, validity, uid],
-        )?;
-        // A zero total on an incomplete folder is the invalidation marker; never clear it here.
-        tx.execute(
-            "UPDATE mail_index_meta SET
-                complete=CASE WHEN complete=1 OR (total>0 AND indexed=total AND total=?4) THEN 1 ELSE 0 END,
-                total=MAX(0,total-?4),
-                indexed=(SELECT COUNT(*) FROM mail_index WHERE account_id=?1 AND folder=?2),
-                body_indexed=(SELECT COALESCE(SUM(has_body),0) FROM mail_index WHERE account_id=?1 AND folder=?2)
-             WHERE account_id=?1 AND folder=?2 AND uid_validity=?3",
-            params![account, folder, validity, removed],
-        )?;
-        tx.commit()?;
+        let removed = {
+            let mut revisions = self.revisions.lock().unwrap();
+            *revisions
+                .entry((account.to_owned(), folder.to_owned()))
+                .or_default() += 1;
+            let mut conn = self.lock();
+            let tx = conn.transaction()?;
+            let removed = tx.execute(
+                "DELETE FROM mail_index WHERE account_id=?1 AND folder=?2 AND uid_validity=?3 AND uid=?4",
+                params![account, folder, validity, uid],
+            )?;
+            // A zero total on an incomplete folder is the invalidation marker; never clear it here.
+            tx.execute(
+                "UPDATE mail_index_meta SET
+                    complete=CASE WHEN complete=1 OR (total>0 AND indexed=total AND total=?4) THEN 1 ELSE 0 END,
+                    total=MAX(0,total-?4),
+                    indexed=(SELECT COUNT(*) FROM mail_index WHERE account_id=?1 AND folder=?2),
+                    body_indexed=(SELECT COALESCE(SUM(has_body),0) FROM mail_index WHERE account_id=?1 AND folder=?2)
+                 WHERE account_id=?1 AND folder=?2 AND uid_validity=?3",
+                params![account, folder, validity, removed],
+            )?;
+            tx.commit()?;
+            removed
+        };
+        if removed > 0 {
+            self.bump_sidebar_account_rev(account);
+        }
         Ok(())
     }
 
@@ -447,7 +508,7 @@ impl SearchIndex {
         )?)
     }
 
-    fn save_meta(
+    pub(crate) fn save_meta(
         &self,
         account_id: &str,
         folder: &str,
@@ -483,58 +544,98 @@ impl SearchIndex {
         uid_next: Option<u32>,
         highest_modseq: Option<u64>,
     ) -> Result<()> {
-        self.lock().execute(
-            "INSERT INTO mail_index_meta
-                 (account_id, folder, uid_validity, complete, indexed, total, body_indexed, updated_at, uid_next, highest_modseq)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(account_id, folder) DO UPDATE SET
-                 uid_validity = excluded.uid_validity,
-                 complete = excluded.complete,
-                 indexed = excluded.indexed,
-                 total = excluded.total,
-                 body_indexed = excluded.body_indexed,
-                 updated_at = excluded.updated_at,
-                 uid_next = CASE WHEN excluded.uid_next > 0 THEN excluded.uid_next ELSE mail_index_meta.uid_next END,
-                 highest_modseq = CASE WHEN excluded.highest_modseq > 0 THEN excluded.highest_modseq ELSE mail_index_meta.highest_modseq END
-                 WHERE mail_index_meta.uid_validity = excluded.uid_validity",
-            params![
-                account_id,
-                folder,
-                uid_validity,
-                i64::from(complete),
-                indexed,
-                total,
-                body_indexed,
-                chrono::Utc::now().timestamp_millis(),
-                uid_next.unwrap_or(0),
-                highest_modseq.unwrap_or(0),
-            ],
-        )?;
+        let (changed, sidebar_changed) = {
+            let conn = self.lock();
+            let old: Option<(u32, bool, u32, u32, i64)> = conn
+                .query_row(
+                    "SELECT uid_validity, complete != 0, indexed, total, updated_at
+                     FROM mail_index_meta WHERE account_id=?1 AND folder=?2",
+                    params![account_id, folder],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let changed = conn.execute(
+                "INSERT INTO mail_index_meta
+                     (account_id, folder, uid_validity, complete, indexed, total, body_indexed, updated_at, uid_next, highest_modseq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(account_id, folder) DO UPDATE SET
+                     uid_validity = excluded.uid_validity,
+                     complete = excluded.complete,
+                     indexed = excluded.indexed,
+                     total = excluded.total,
+                     body_indexed = excluded.body_indexed,
+                     updated_at = excluded.updated_at,
+                     uid_next = CASE WHEN excluded.uid_next > 0 THEN excluded.uid_next ELSE mail_index_meta.uid_next END,
+                     highest_modseq = CASE WHEN excluded.highest_modseq > 0 THEN excluded.highest_modseq ELSE mail_index_meta.highest_modseq END
+                     WHERE mail_index_meta.uid_validity = excluded.uid_validity",
+                params![
+                    account_id,
+                    folder,
+                    uid_validity,
+                    i64::from(complete),
+                    indexed,
+                    total,
+                    body_indexed,
+                    chrono::Utc::now().timestamp_millis(),
+                    uid_next.unwrap_or(0),
+                    highest_modseq.unwrap_or(0),
+                ],
+            )?;
+            let sidebar_changed = changed > 0
+                && match old {
+                    None => true,
+                    Some((old_uv, old_complete, old_indexed, old_total, old_updated_at)) => {
+                        old_uv != uid_validity
+                            || old_complete != complete
+                            || old_indexed != indexed
+                            || old_total != total
+                            || old_updated_at == 0
+                    }
+                };
+            (changed, sidebar_changed)
+        };
+        if changed > 0 {
+            self.clear_meta_checked_at(account_id, folder);
+        }
+        if sidebar_changed {
+            self.bump_sidebar_account_rev(account_id);
+        }
         Ok(())
     }
 
     /// 返回文件夹 `mail_index_meta.updated_at` 距今的时长；从未记录或时间戳为 0 时返回 `None`（视为需校验）。
     #[allow(dead_code)]
     pub fn meta_age(&self, account_id: &str, folder: &str) -> Result<Option<Duration>> {
-        let updated_at: Option<i64> = self
-            .lock()
-            .query_row(
-                "SELECT updated_at FROM mail_index_meta WHERE account_id=?1 AND folder=?2 AND uid_validity > 0",
+        let row: Option<(u32, i64)> = {
+            let conn = self.read_lock();
+            conn.query_row(
+                "SELECT uid_validity, updated_at FROM mail_index_meta WHERE account_id=?1 AND folder=?2 AND uid_validity > 0",
                 params![account_id, folder],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()?;
-        let Some(updated_at) = updated_at.filter(|&ts| ts > 0) else {
+            .optional()?
+        };
+        let Some((db_uid_validity, updated_at)) = row.filter(|&(_, ts)| ts > 0) else {
             return Ok(None);
         };
         let elapsed_ms = chrono::Utc::now()
             .timestamp_millis()
             .saturating_sub(updated_at)
             .max(0) as u64;
-        Ok(Some(Duration::from_millis(elapsed_ms)))
+        let mut age = Duration::from_millis(elapsed_ms);
+        if let Some(&(checked_uv, checked_at)) = self
+            .meta_checked_at
+            .lock()
+            .unwrap()
+            .get(&(account_id.to_owned(), folder.to_owned()))
+            && checked_uv == db_uid_validity
+        {
+            age = age.min(checked_at.elapsed());
+        }
+        Ok(Some(age))
     }
 
-    /// 轻量刷新 `mail_index_meta.updated_at`（例如 `STATUS` 校验确认无新信/变更后重置新鲜度计时）。
+    /// 轻量刷新内存中的新鲜度计时（例如 `STATUS` 校验确认无新信/变更后），避免无变更时写入 SQLite WAL。
     #[allow(dead_code)]
     pub fn touch_meta_updated_at(
         &self,
@@ -545,16 +646,10 @@ impl SearchIndex {
         if uid_validity == 0 {
             return Ok(());
         }
-        self.lock().execute(
-            "UPDATE mail_index_meta SET updated_at=?4
-             WHERE account_id=?1 AND folder=?2 AND uid_validity=?3",
-            params![
-                account_id,
-                folder,
-                uid_validity,
-                chrono::Utc::now().timestamp_millis(),
-            ],
-        )?;
+        self.meta_checked_at.lock().unwrap().insert(
+            (account_id.to_owned(), folder.to_owned()),
+            (uid_validity, Instant::now()),
+        );
         Ok(())
     }
 
@@ -614,12 +709,17 @@ impl SearchIndex {
                 params![account_id, folder],
             )?;
         }
-        if existing.is_none() || replaced {
+        let mutated = existing.is_none() || replaced;
+        if mutated {
             tx.execute("INSERT INTO mail_index_meta (account_id,folder,uid_validity,complete,indexed,total,body_indexed,updated_at) VALUES (?1,?2,?3,0,0,0,0,?4)",
                 params![account_id, folder, uid_validity, chrono::Utc::now().timestamp_millis()])?;
         }
         tx.commit()?;
         drop(conn);
+        if mutated {
+            self.clear_meta_checked_at(account_id, folder);
+            self.bump_sidebar_account_rev(account_id);
+        }
         Ok((self.progress(account_id, folder)?, replaced))
     }
 
@@ -892,6 +992,7 @@ impl SearchIndex {
         if flags.is_empty() {
             return Ok(());
         }
+        let mut sidebar_changed = false;
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         {
@@ -920,10 +1021,9 @@ impl SearchIndex {
                 if !gm_msgid.is_empty() {
                     sync_starred_label(&mut summary.gm_labels, flagged);
                 }
-                if summary.seen == seen
-                    && summary.flagged == flagged
-                    && summary.gm_labels == before_labels
-                {
+                let flagged_or_labels_changed =
+                    summary.flagged != flagged || summary.gm_labels != before_labels;
+                if summary.seen == seen && !flagged_or_labels_changed {
                     continue;
                 }
                 summary.seen = seen;
@@ -938,9 +1038,16 @@ impl SearchIndex {
                     i64::from(flagged),
                     labels_col,
                 ])?;
+                if flagged_or_labels_changed {
+                    sidebar_changed = true;
+                }
             }
         }
         tx.commit()?;
+        drop(conn);
+        if sidebar_changed {
+            self.bump_sidebar_account_rev(account_id);
+        }
         Ok(())
     }
 
@@ -978,29 +1085,35 @@ impl SearchIndex {
         if uids.is_empty() {
             return Ok(());
         }
-        let mut revisions = self.revisions.lock().unwrap();
-        *revisions
-            .entry((account_id.to_owned(), folder.to_owned()))
-            .or_default() += 1;
-        let mut conn = self.lock();
-        let tx = conn.transaction()?;
-        let mut removed = 0;
-        {
-            let mut stmt = tx.prepare(
-                "DELETE FROM mail_index WHERE account_id = ?1 AND folder = ?2 AND uid = ?3",
-            )?;
-            for uid in uids {
-                removed += stmt.execute(params![account_id, folder, uid])?;
+        let removed = {
+            let mut revisions = self.revisions.lock().unwrap();
+            *revisions
+                .entry((account_id.to_owned(), folder.to_owned()))
+                .or_default() += 1;
+            let mut conn = self.lock();
+            let tx = conn.transaction()?;
+            let mut removed = 0;
+            {
+                let mut stmt = tx.prepare(
+                    "DELETE FROM mail_index WHERE account_id = ?1 AND folder = ?2 AND uid = ?3",
+                )?;
+                for uid in uids {
+                    removed += stmt.execute(params![account_id, folder, uid])?;
+                }
             }
+            tx.execute("UPDATE mail_index_meta SET
+                complete=CASE WHEN complete=1 OR (total>0 AND indexed=total AND total=?3) THEN 1 ELSE 0 END,
+                total=MAX(0,total-?3),
+                indexed=(SELECT COUNT(*) FROM mail_index WHERE account_id=?1 AND folder=?2),
+                body_indexed=(SELECT COALESCE(SUM(has_body),0) FROM mail_index WHERE account_id=?1 AND folder=?2),
+                updated_at=?4
+                WHERE account_id=?1 AND folder=?2",params![account_id,folder,removed,chrono::Utc::now().timestamp_millis()])?;
+            tx.commit()?;
+            removed
+        };
+        if removed > 0 {
+            self.bump_sidebar_account_rev(account_id);
         }
-        tx.execute("UPDATE mail_index_meta SET
-            complete=CASE WHEN complete=1 OR (total>0 AND indexed=total AND total=?3) THEN 1 ELSE 0 END,
-            total=MAX(0,total-?3),
-            indexed=(SELECT COUNT(*) FROM mail_index WHERE account_id=?1 AND folder=?2),
-            body_indexed=(SELECT COALESCE(SUM(has_body),0) FROM mail_index WHERE account_id=?1 AND folder=?2),
-            updated_at=?4
-            WHERE account_id=?1 AND folder=?2",params![account_id,folder,removed,chrono::Utc::now().timestamp_millis()])?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -1032,10 +1145,11 @@ impl SearchIndex {
         if current != uid_validity {
             anyhow::bail!("旧文件夹索引任务已过期，请重新同步");
         }
+        let mut sidebar_changed = false;
         {
-            let mut read_existing = tx.prepare(
-                "SELECT gm_msgid, gm_thrid, gm_labels FROM mail_index
-                 WHERE account_id = ?1 AND folder = ?2 AND uid = ?3 AND uid_validity = ?4",
+            let mut read_existing = tx.prepare_cached(
+                "SELECT uid_validity, flagged != 0, gm_msgid, gm_thrid, gm_labels FROM mail_index
+                 WHERE account_id = ?1 AND folder = ?2 AND uid = ?3",
             )?;
             let mut stmt = tx.prepare(
                 "INSERT INTO mail_index
@@ -1082,29 +1196,30 @@ impl SearchIndex {
             )?;
             for summary in summaries {
                 let mut merged = summary.clone();
+                let existing: Option<(u32, bool, String, String, String)> = read_existing
+                    .query_row(params![account_id, folder, summary.uid], |r| {
+                        Ok((
+                            r.get::<_, u32>(0)?,
+                            r.get::<_, bool>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    })
+                    .optional()?;
                 if merged.gm_msgid.as_deref().is_none_or(str::is_empty)
-                    && let Some((old_gm, old_thr, old_labels)) = read_existing
-                        .query_row(
-                            params![account_id, folder, summary.uid, uid_validity],
-                            |r| {
-                                Ok((
-                                    r.get::<_, String>(0)?,
-                                    r.get::<_, String>(1)?,
-                                    r.get::<_, String>(2)?,
-                                ))
-                            },
-                        )
-                        .optional()?
+                    && let Some((old_uv, _, old_gm, old_thr, old_labels)) = existing.as_ref()
+                    && *old_uv == uid_validity
                 {
                     if !old_gm.is_empty() {
-                        merged.gm_msgid = Some(old_gm);
+                        merged.gm_msgid = Some(old_gm.clone());
                     }
                     if merged.gm_thrid.as_deref().is_none_or(str::is_empty) && !old_thr.is_empty() {
-                        merged.gm_thrid = Some(old_thr);
+                        merged.gm_thrid = Some(old_thr.clone());
                     }
                     if merged.gm_labels.is_empty()
                         && !old_labels.is_empty()
-                        && let Ok(parsed) = serde_json::from_str::<Vec<String>>(&old_labels)
+                        && let Ok(parsed) = serde_json::from_str::<Vec<String>>(old_labels)
                     {
                         merged.gm_labels = parsed;
                     }
@@ -1117,7 +1232,7 @@ impl SearchIndex {
                 let gm_msgid_col = merged.gm_msgid.as_deref().unwrap_or("");
                 let gm_thrid_col = merged.gm_thrid.as_deref().unwrap_or("");
                 let gm_labels_col = serialize_gm_labels(&merged.gm_labels);
-                stmt.execute(params![
+                let written = stmt.execute(params![
                     account_id,
                     folder,
                     merged.uid,
@@ -1132,9 +1247,42 @@ impl SearchIndex {
                     gm_thrid_col,
                     gm_labels_col,
                 ])?;
+                if written > 0 {
+                    match existing {
+                        None => sidebar_changed = true,
+                        Some((old_uv, old_flagged, old_gm, _, old_labels)) => {
+                            let next_gm = if !gm_msgid_col.is_empty() {
+                                gm_msgid_col
+                            } else if old_uv == uid_validity {
+                                old_gm.as_str()
+                            } else {
+                                ""
+                            };
+                            let next_labels = if !gm_labels_col.is_empty() || !gm_msgid_col.is_empty()
+                            {
+                                gm_labels_col.as_str()
+                            } else if old_uv == uid_validity {
+                                old_labels.as_str()
+                            } else {
+                                ""
+                            };
+                            if old_uv != uid_validity
+                                || old_flagged != merged.flagged
+                                || old_gm != next_gm
+                                || old_labels != next_labels
+                            {
+                                sidebar_changed = true;
+                            }
+                        }
+                    }
+                }
             }
         }
         tx.commit()?;
+        drop(conn);
+        if sidebar_changed {
+            self.bump_sidebar_account_rev(account_id);
+        }
         Ok(())
     }
 
@@ -1237,6 +1385,8 @@ impl SearchIndex {
             }
         }
         tx.commit()?;
+        drop(conn);
+        self.bump_sidebar_account_rev(account_id);
         Ok(())
     }
 
@@ -1305,6 +1455,18 @@ impl SearchIndex {
             .lock()
             .unwrap()
             .retain(|(account, _, _, _), _| account != account_id && !account.starts_with(&prefix));
+        self.meta_checked_at
+            .lock()
+            .unwrap()
+            .retain(|(account, _), _| account != account_id && !account.starts_with(&prefix));
+        {
+            let mut revs = self.sidebar_account_revs.lock().unwrap();
+            revs.by_storage
+                .retain(|k, _| k.as_str() != account_id && !k.starts_with(&prefix));
+            revs.next_rev = revs.next_rev.wrapping_add(1);
+            let next = revs.next_rev;
+            revs.removed_by_account.insert(account_id.to_owned(), next);
+        }
         Ok(())
     }
 }
@@ -1603,20 +1765,24 @@ where
 
     let stale: Vec<u32> = stored_set.difference(&all_set).copied().collect();
     if !stale.is_empty() {
-        pass.write(|index| {
+        let removed = pass.write(|index| {
             let mut conn = index.lock();
             let tx = conn.transaction()?;
+            let mut removed = 0usize;
             {
                 let mut stmt = tx.prepare_cached(
                     "DELETE FROM mail_index WHERE account_id=?1 AND folder=?2 AND uid=?3 AND uid_validity=?4",
                 )?;
                 for uid in &stale {
-                    stmt.execute(params![account_id, folder, uid, uid_validity])?;
+                    removed += stmt.execute(params![account_id, folder, uid, uid_validity])?;
                 }
             }
             tx.commit()?;
-            Ok(())
+            Ok(removed)
         })?;
+        if removed > 0 {
+            index.bump_sidebar_account_rev(account_id);
+        }
     }
 
     // 摘要阶段：从最新和最旧两端交替，两端都能较快搜到。
@@ -3380,6 +3546,122 @@ mod tests {
         assert_eq!(send_store.count("acct").unwrap(), 0);
         assert!(cred_store.load("acct").unwrap().is_none());
         index.checkpoint_on_exit();
+    }
+
+    #[test]
+    fn meta_checked_at_respects_changed_modseq_and_avoids_sqlite_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.db");
+        let wal_path = dir.path().join("local.db-wal");
+        let index = SearchIndex::open(&path).unwrap();
+        let key = crate::mail_ref::namespace("acct", 1);
+
+        index.record_snapshot(&key, "INBOX", 9).unwrap();
+        index
+            .save_meta_with_cursors(&key, "INBOX", 9, true, 1, 1, 1, Some(2), Some(100))
+            .unwrap();
+        let old_ts = chrono::Utc::now().timestamp_millis() - 120_000;
+        index
+            .lock()
+            .execute(
+                "UPDATE mail_index_meta SET updated_at=?3 WHERE account_id=?1 AND folder=?2",
+                params![key, "INBOX", old_ts],
+            )
+            .unwrap();
+        // Checkpoint so WAL size is deterministic before touch_meta_updated_at
+        index.checkpoint_on_exit();
+        let wal_before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        let rev_before = index.sidebar_account_revision("acct", 1);
+
+        let age_before = index.meta_age(&key, "INBOX").unwrap().unwrap();
+        assert!(
+            age_before >= Duration::from_secs(100),
+            "expected old DB age before touch, got {age_before:?}"
+        );
+
+        // Touching with wrong uid_validity must NOT shorten meta_age
+        index.touch_meta_updated_at(&key, "INBOX", 8).unwrap();
+        assert!(
+            index.meta_age(&key, "INBOX").unwrap().unwrap() >= Duration::from_secs(100),
+            "mismatched uid_validity must not mask old DB age"
+        );
+
+        // Touching with matching uid_validity refreshes meta_age in memory with 0 SQLite writes
+        index.touch_meta_updated_at(&key, "INBOX", 9).unwrap();
+        let age_after_touch = index.meta_age(&key, "INBOX").unwrap().unwrap();
+        assert!(
+            age_after_touch < Duration::from_secs(5),
+            "matching touch_meta_updated_at must make meta_age fresh, got {age_after_touch:?}"
+        );
+        let db_ts_after: i64 = index
+            .lock()
+            .query_row(
+                "SELECT updated_at FROM mail_index_meta WHERE account_id=?1 AND folder='INBOX'",
+                [&key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(db_ts_after, old_ts, "touch_meta_updated_at must not write SQLite");
+        let wal_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(wal_after, wal_before, "touch_meta_updated_at must not grow WAL");
+        assert_eq!(
+            index.sidebar_account_revision("acct", 1),
+            rev_before,
+            "touch_meta_updated_at must not bump sidebar_account_rev"
+        );
+
+        // changed_modseq writes updated_at=0 in SQLite -> meta_age MUST return None (never masked!)
+        index
+            .record_sidebar_status_full("acct", 1, "INBOX", 9, 1, Some(2), Some(105))
+            .unwrap();
+        assert!(
+            index.meta_age(&key, "INBOX").unwrap().is_none(),
+            "changed_modseq updated_at=0 must return None from meta_age"
+        );
+        // Even a late touch_meta_updated_at while DB updated_at=0 must NEVER mask updated_at=0!
+        index.touch_meta_updated_at(&key, "INBOX", 9).unwrap();
+        assert!(
+            index.meta_age(&key, "INBOX").unwrap().is_none(),
+            "in-memory meta_checked_at must never mask DB updated_at=0"
+        );
+
+        // Restore updated_at > 0, touch, then verify invalidate_folder & begin_folder & remove_account evict it
+        index
+            .save_meta_with_cursors(&key, "INBOX", 9, true, 1, 1, 1, Some(2), Some(105))
+            .unwrap();
+        index
+            .lock()
+            .execute(
+                "UPDATE mail_index_meta SET updated_at=?3 WHERE account_id=?1 AND folder=?2",
+                params![key, "INBOX", old_ts],
+            )
+            .unwrap();
+        index.touch_meta_updated_at(&key, "INBOX", 9).unwrap();
+        assert!(index.meta_age(&key, "INBOX").unwrap().unwrap() < Duration::from_secs(5));
+
+        index.invalidate_folder(&key, "INBOX").unwrap();
+        assert!(
+            index.meta_age(&key, "INBOX").unwrap().unwrap() >= Duration::from_secs(100),
+            "invalidate_folder must evict meta_checked_at"
+        );
+
+        index.touch_meta_updated_at(&key, "INBOX", 9).unwrap();
+        index.begin_folder(&key, "INBOX", 10).unwrap();
+        assert!(
+            !index
+                .meta_checked_at
+                .lock()
+                .unwrap()
+                .contains_key(&(key.clone(), "INBOX".into())),
+            "begin_folder replacement must evict meta_checked_at"
+        );
+
+        index.touch_meta_updated_at(&key, "INBOX", 10).unwrap();
+        index.remove_account("acct").unwrap();
+        assert!(
+            index.meta_checked_at.lock().unwrap().is_empty(),
+            "remove_account must evict meta_checked_at"
+        );
     }
 }
 

@@ -670,6 +670,8 @@ impl SearchIndex {
             )?;
         }
         tx.commit()?;
+        drop(conn);
+        self.bump_sidebar_account_rev(&key);
         Ok(())
     }
     /// Return folder metadata without contacting the server, including partially indexed folders.
@@ -1213,8 +1215,13 @@ impl SearchIndex {
             }
         }
         tx.execute("UPDATE mail_index SET haystack=?5,has_body=1,body_coverage='full' WHERE account_id=?1 AND folder=?2 AND uid_validity=?3 AND uid=?4",params![key,source.folder,source.uid_validity,source.uid,haystack(&summary,&text)])?;
-        crate::attachment_index::replace_prepared(&tx, source, &hash, &parsed_attachments)?;
+        let attachments_changed =
+            crate::attachment_index::replace_prepared(&tx, source, &hash, &parsed_attachments)?;
         tx.commit()?;
+        drop(conn);
+        if attachments_changed {
+            self.bump_sidebar_account_rev(&key);
+        }
         Ok(())
     }
 
@@ -1280,10 +1287,15 @@ impl SearchIndex {
     }
     /// Incrementally index already-obtained complete MIME without touching server flags.
     pub fn index_attachments(&self, source: &MessageRef, raw: &[u8]) -> Result<()> {
+        let key = namespace(&source.account_id, source.receive_epoch);
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        crate::attachment_index::replace(&tx, source, raw, 0)?;
+        let attachments_changed = crate::attachment_index::replace(&tx, source, raw, 0)?;
         tx.commit()?;
+        drop(conn);
+        if attachments_changed {
+            self.bump_sidebar_account_rev(&key);
+        }
         Ok(())
     }
     /// Remember an unavailable prefix separately so skipped mail is never advertised as full text.

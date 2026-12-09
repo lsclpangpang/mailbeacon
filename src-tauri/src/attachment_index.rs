@@ -203,7 +203,7 @@ pub(crate) fn replace_prepared(
     source: &MessageRef,
     hash: &str,
     items: &[Item],
-) -> Result<()> {
+) -> Result<bool> {
     source.validate()?;
     let key = namespace(&source.account_id, source.receive_epoch);
     let exists: bool = conn.query_row(
@@ -225,7 +225,7 @@ pub(crate) fn replace_prepared(
         .as_ref()
         .is_some_and(|(h, v)| h == hash && *v == PARSER_VERSION)
     {
-        return Ok(());
+        return Ok(false);
     }
     conn.execute(
         "DELETE FROM attachment_metadata WHERE storage_account=?1 AND folder=?2 AND uid_validity=?3 AND uid=?4",
@@ -265,7 +265,7 @@ pub(crate) fn replace_prepared(
         "UPDATE attachment_revision SET revision=revision+1 WHERE id=1",
         [],
     )?;
-    Ok(())
+    Ok(true)
 }
 
 /// Replace one proven message's metadata inside the caller's database transaction.
@@ -274,7 +274,7 @@ pub fn replace(
     source: &MessageRef,
     raw: &[u8],
     fallback_date: i64,
-) -> Result<()> {
+) -> Result<bool> {
     source.validate()?;
     if raw.len() > crate::body_store::MAX_FILE {
         bail!("邮件超过附件元数据解析上限");
@@ -290,7 +290,7 @@ pub fn replace(
         .as_ref()
         .is_some_and(|(h, v)| h == &hash && *v == PARSER_VERSION)
     {
-        return Ok(());
+        return Ok(false);
     }
     let items = parse_with_hash(source, raw, fallback_date, &hash)?;
     conn.execute("DELETE FROM attachment_metadata WHERE storage_account=?1 AND folder=?2 AND uid_validity=?3 AND uid=?4",params![key,source.folder,source.uid_validity,source.uid])?;
@@ -328,7 +328,7 @@ pub fn replace(
         "UPDATE attachment_revision SET revision=revision+1 WHERE id=1",
         [],
     )?;
-    Ok(())
+    Ok(true)
 }
 
 /// Validate source/part/content together before any preview or export reads decoded bytes.

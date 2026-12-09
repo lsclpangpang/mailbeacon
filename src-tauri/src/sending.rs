@@ -405,11 +405,7 @@ pub(crate) async fn send_scheduled(
     let existing = store.scheduled_records(account_id, id, &base_key)?;
     if existing.iter().any(|r| r.status == Status::Accepted) {
         let _ = state.outbox.remove(account_id, id);
-        state
-            .outbox_sent
-            .lock()
-            .unwrap()
-            .insert((account_id.into(), id));
+        state.mark_outbox_sent(account_id.into(), id);
         outbox_changed(app, account_id, id, "sent", &item.subject);
         return Ok(());
     }
@@ -458,11 +454,7 @@ pub(crate) async fn send_scheduled(
             if let Err(e) = state.outbox.remove(account_id, id) {
                 eprintln!("已发送，但清理定时入口失败：{e:#}");
             }
-            state
-                .outbox_sent
-                .lock()
-                .unwrap()
-                .insert((account_id.into(), id));
+            state.mark_outbox_sent(account_id.into(), id);
             outbox_changed(app, account_id, id, "sent", &item.subject);
             Ok(())
         }
@@ -1243,11 +1235,7 @@ pub(crate) async fn verify_unknown_send_record(
     let _ = state.db().and_then(|db| db.record_sent(&recipients));
     if let Some(scheduled_id) = updated.scheduled_id {
         let _ = state.outbox.remove(&updated.account_id, scheduled_id);
-        state
-            .outbox_sent
-            .lock()
-            .unwrap()
-            .insert((updated.account_id.clone(), scheduled_id));
+        state.mark_outbox_sent(updated.account_id.clone(), scheduled_id);
     }
     state.send_records_wake.notify_one();
     Ok(updated)

@@ -672,3 +672,619 @@ fn sidebar_status_skips_redundant_write_when_unchanged_but_writes_new_cursors() 
     assert_eq!(stored_modseq, 101);
     assert_ne!(updated_at_3, 1234);
 }
+
+#[test]
+fn sidebar_account_counts_matches_per_folder_and_gmail_totals_bit_for_bit() {
+    let index = SearchIndex::in_memory().unwrap();
+
+    // --- Scenario A: Gmail account with plain, projected, duplicate gm_labels, 0-match projected,
+    // own-status/own-headers-ready non-projected, Trash, and virtual folders ---
+    let gm_catalog = vec![
+        crate::imap::Folder {
+            path: "INBOX".into(),
+            name: "收件箱".into(),
+            role: "inbox".into(),
+        },
+        crate::imap::Folder {
+            path: "[Gmail]/All Mail".into(),
+            name: "所有邮件".into(),
+            role: "all".into(),
+        },
+        crate::imap::Folder {
+            path: "[Gmail]/Important".into(),
+            name: "重要".into(),
+            role: "important".into(),
+        },
+        crate::imap::Folder {
+            path: "Work".into(),
+            name: "Work".into(),
+            role: "other".into(),
+        },
+        crate::imap::Folder {
+            path: "EmptyLabel".into(),
+            name: "EmptyLabel".into(),
+            role: "other".into(),
+        },
+        crate::imap::Folder {
+            path: "StatusOwned".into(),
+            name: "StatusOwned".into(),
+            role: "other".into(),
+        },
+        crate::imap::Folder {
+            path: "HeadersOwned".into(),
+            name: "HeadersOwned".into(),
+            role: "other".into(),
+        },
+        crate::imap::Folder {
+            path: "[Gmail]/Trash".into(),
+            name: "已删除".into(),
+            role: "trash".into(),
+        },
+        crate::imap::Folder {
+            path: "__starred".into(),
+            name: "星标".into(),
+            role: "starred".into(),
+        },
+    ];
+    index.save_folders("g", 1, &gm_catalog).unwrap();
+    let gkey = crate::mail_ref::namespace("g", 1);
+    for (folder, uv) in [
+        ("INBOX", 7),
+        ("[Gmail]/All Mail", 9),
+        ("HeadersOwned", 12),
+        ("[Gmail]/Trash", 11),
+    ] {
+        index.record_snapshot(&gkey, folder, uv).unwrap();
+    }
+
+    let mut m1_in = seeded("g", 1, "INBOX", 7, 1, "inbox dup");
+    m1_in.flagged = true;
+    m1_in.gm_msgid = Some("9001".into());
+    m1_in.gm_labels = vec!["\\Inbox".into(), "\\Important".into(), "\\Starred".into()];
+
+    let mut m1_all = seeded("g", 1, "[Gmail]/All Mail", 9, 101, "all dup");
+    m1_all.flagged = true;
+    m1_all.gm_msgid = Some("9001".into());
+    m1_all.gm_labels = vec!["\\Inbox".into(), "\\Important".into(), "\\Starred".into()];
+
+    let mut m2_all = seeded("g", 1, "[Gmail]/All Mail", 9, 102, "work duplicate labels");
+    m2_all.flagged = true;
+    m2_all.gm_msgid = Some("9002".into());
+    m2_all.gm_labels = vec!["Work".into(), "\\Starred".into()];
+
+    let mut m3_all = seeded("g", 1, "[Gmail]/All Mail", 9, 103, "unparsed work");
+    m3_all.gm_msgid = Some("9003".into());
+    m3_all.gm_labels = vec!["Work".into(), "StatusOwned".into(), "HeadersOwned".into()];
+
+    let mut m_owned = seeded("g", 1, "HeadersOwned", 12, 1, "local owned");
+    m_owned.gm_msgid = Some("9099".into());
+
+    let mut m_trash = seeded("g", 1, "[Gmail]/Trash", 11, 5, "trash");
+    m_trash.gm_msgid = Some("9005".into());
+
+    index.upsert_summaries(&gkey, "INBOX", 7, &[m1_in.clone()]).unwrap();
+    index.save_meta(&gkey, "INBOX", 7, true, 1, 1, 1).unwrap();
+    index
+        .upsert_summaries(
+            &gkey,
+            "[Gmail]/All Mail",
+            9,
+            &[m1_all.clone(), m2_all.clone(), m3_all.clone()],
+        )
+        .unwrap();
+    index
+        .save_meta(&gkey, "[Gmail]/All Mail", 9, true, 3, 3, 3)
+        .unwrap();
+    index
+        .upsert_summaries(&gkey, "HeadersOwned", 12, &[m_owned.clone()])
+        .unwrap();
+    index
+        .save_meta(&gkey, "HeadersOwned", 12, true, 1, 1, 1)
+        .unwrap();
+    index
+        .upsert_summaries(&gkey, "[Gmail]/Trash", 11, &[m_trash.clone()])
+        .unwrap();
+    index
+        .save_meta(&gkey, "[Gmail]/Trash", 11, true, 1, 1, 1)
+        .unwrap();
+    // StatusOwned has its own STATUS -> must NOT fall back to Gmail projection!
+    index
+        .record_sidebar_status("g", 1, "StatusOwned", 15, 42)
+        .unwrap();
+
+    // Inject legacy duplicate entries in gm_labels JSON on uid 102 ("Work" repeated twice)
+    // to verify (uid, label) deduplication for both message count and attachment count.
+    index
+        .lock()
+        .execute(
+            "UPDATE mail_index SET gm_labels = '[\"Work\",\"Work\",\"\\\\Starred\"]'
+             WHERE account_id=?1 AND folder='[Gmail]/All Mail' AND uid=102",
+            [&gkey],
+        )
+        .unwrap();
+
+    let raw_two_att = b"From: s@example.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhi\r\n--x\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=a.pdf\r\n\r\n%PDF1\r\n--x\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=b.pdf\r\n\r\n%PDF2\r\n--x--\r\n";
+    index
+        .index_full_body(&m1_in.message_ref().unwrap(), raw_two_att)
+        .unwrap();
+    index
+        .index_full_body(&m1_all.message_ref().unwrap(), raw_two_att)
+        .unwrap();
+    index
+        .index_full_body(&m2_all.message_ref().unwrap(), raw_two_att)
+        .unwrap();
+    index
+        .index_full_body(&m_trash.message_ref().unwrap(), raw_two_att)
+        .unwrap();
+
+    let batched_gm = index
+        .sidebar_account_counts("g", 1, &gm_catalog)
+        .unwrap();
+    let expected_gm_folders: Vec<crate::sidebar_counts::FolderCounts> = gm_catalog
+        .iter()
+        .filter(|f| !f.path.starts_with("__"))
+        .map(|f| index.sidebar_folder_counts("g", 1, &f.path).unwrap())
+        .collect();
+    let expected_gm_totals = index
+        .sidebar_gmail_starred_and_attachment_totals("g", 1)
+        .unwrap();
+    assert_eq!(batched_gm.folders, expected_gm_folders);
+    assert_eq!(batched_gm.gmail_totals, expected_gm_totals);
+    assert!(batched_gm.catalog_complete);
+
+    // Explicitly verify the 3 plan-verifier #9 Point 5 guardrails:
+    let work = batched_gm.folders.iter().find(|f| f.folder == "Work").unwrap();
+    assert_eq!(work.total.value, Some(2), "duplicate gm_labels must deduplicate (uid, label)");
+    assert_eq!(work.attachments.value, Some(2), "duplicate gm_labels must not double-count attachments");
+    assert!(!work.attachments.exact, "uid 103 unparsed keeps Work attachments partial");
+
+    let empty_lbl = batched_gm
+        .folders
+        .iter()
+        .find(|f| f.folder == "EmptyLabel")
+        .unwrap();
+    assert_eq!(empty_lbl.total.value, Some(0), "0-match projected folder must be exact 0");
+    assert!(empty_lbl.total.exact);
+    assert_eq!(empty_lbl.starred.value, Some(0));
+    assert!(empty_lbl.starred.exact);
+    assert_eq!(empty_lbl.attachments.value, Some(0));
+    assert!(empty_lbl.attachments.exact);
+    assert_eq!(empty_lbl.uid_validity, Some(9));
+
+    let status_owned = batched_gm
+        .folders
+        .iter()
+        .find(|f| f.folder == "StatusOwned")
+        .unwrap();
+    assert_eq!(status_owned.total.value, Some(42), "folder with own STATUS must not use Gmail projection");
+    assert_eq!(status_owned.uid_validity, Some(15));
+
+    let headers_owned = batched_gm
+        .folders
+        .iter()
+        .find(|f| f.folder == "HeadersOwned")
+        .unwrap();
+    assert_eq!(headers_owned.total.value, Some(1), "folder with own_headers_ready must not use Gmail projection");
+    assert_eq!(headers_owned.uid_validity, Some(12));
+
+    // --- Scenario B: Plain non-Gmail account with complete, empty, partial, status-only,
+    // contradicted, and unknown folders ---
+    let plain_catalog = vec![
+        crate::imap::Folder {
+            path: "INBOX".into(),
+            name: "收件箱".into(),
+            role: "inbox".into(),
+        },
+        crate::imap::Folder {
+            path: "Archive".into(),
+            name: "归档".into(),
+            role: "archive".into(),
+        },
+        crate::imap::Folder {
+            path: "Empty".into(),
+            name: "空".into(),
+            role: "other".into(),
+        },
+        crate::imap::Folder {
+            path: "Partial".into(),
+            name: "部分".into(),
+            role: "other".into(),
+        },
+        crate::imap::Folder {
+            path: "Contradicted".into(),
+            name: "矛盾".into(),
+            role: "other".into(),
+        },
+        crate::imap::Folder {
+            path: "Unknown".into(),
+            name: "未知".into(),
+            role: "other".into(),
+        },
+    ];
+    index.save_folders("p", 2, &plain_catalog).unwrap();
+    let pkey = crate::mail_ref::namespace("p", 2);
+
+    let mut p_inbox = seeded("p", 2, "INBOX", 3, 1, "starred");
+    p_inbox.flagged = true;
+    insert(&index, &p_inbox);
+    index.save_meta(&pkey, "INBOX", 3, true, 1, 1, 1).unwrap();
+    index
+        .index_full_body(&p_inbox.message_ref().unwrap(), raw_two_att)
+        .unwrap();
+
+    index.record_sidebar_status("p", 2, "Archive", 5, 19).unwrap();
+
+    index.record_snapshot(&pkey, "Empty", 6).unwrap();
+    index.save_meta(&pkey, "Empty", 6, true, 0, 0, 0).unwrap();
+
+    let p_partial = seeded("p", 2, "Partial", 8, 1, "half");
+    insert(&index, &p_partial);
+    index.save_meta(&pkey, "Partial", 8, false, 1, 5, 0).unwrap();
+
+    for uid in [1, 2] {
+        insert(&index, &seeded("p", 2, "Contradicted", 10, uid, "c"));
+    }
+    index
+        .save_meta(&pkey, "Contradicted", 10, false, 2, 2, 0)
+        .unwrap();
+    index
+        .record_sidebar_status("p", 2, "Contradicted", 10, 1)
+        .unwrap();
+
+    let batched_plain = index
+        .sidebar_account_counts("p", 2, &plain_catalog)
+        .unwrap();
+    let expected_plain_folders: Vec<crate::sidebar_counts::FolderCounts> = plain_catalog
+        .iter()
+        .map(|f| index.sidebar_folder_counts("p", 2, &f.path).unwrap())
+        .collect();
+    assert_eq!(batched_plain.folders, expected_plain_folders);
+    assert_eq!(batched_plain.gmail_totals, None);
+    assert!(batched_plain.catalog_complete);
+}
+
+#[tokio::test]
+async fn sidebar_account_rev_tracks_every_index_mutation_and_ignores_seen_only_and_noops() {
+    let index = SearchIndex::in_memory().unwrap();
+    let key = crate::mail_ref::namespace("g", 1);
+
+    // 1. save_folders bumps rev
+    let r0 = index.sidebar_account_revision("g", 1);
+    index
+        .save_folders(
+            "g",
+            1,
+            &[
+                crate::imap::Folder {
+                    path: "INBOX".into(),
+                    name: "收件箱".into(),
+                    role: "inbox".into(),
+                },
+                crate::imap::Folder {
+                    path: "[Gmail]/All Mail".into(),
+                    name: "所有邮件".into(),
+                    role: "all".into(),
+                },
+            ],
+        )
+        .unwrap();
+    let r1 = index.sidebar_account_revision("g", 1);
+    assert!(r1 > r0, "save_folders must bump sidebar_account_rev");
+
+    // 2. begin_folder (new) bumps rev; repeated begin_folder with same UV does NOT
+    index.record_snapshot(&key, "INBOX", 7).unwrap();
+    let r2 = index.sidebar_account_revision("g", 1);
+    assert!(r2 > r1, "new folder begin_folder must bump rev");
+    index.record_snapshot(&key, "INBOX", 7).unwrap();
+    assert_eq!(
+        index.sidebar_account_revision("g", 1),
+        r2,
+        "idempotent begin_folder must not bump rev"
+    );
+
+    // 3. upsert_summaries insert bumps rev; identical re-upsert and seen-only upsert do NOT
+    let mut m1 = seeded("g", 1, "INBOX", 7, 1, "m1");
+    m1.gm_msgid = Some("gm-1".into());
+    m1.gm_labels = vec!["\\Inbox".into()];
+    index.upsert_summaries(&key, "INBOX", 7, &[m1.clone()]).unwrap();
+    let r3 = index.sidebar_account_revision("g", 1);
+    assert!(r3 > r2, "upsert_summaries insert must bump rev");
+
+    index.upsert_summaries(&key, "INBOX", 7, &[m1.clone()]).unwrap();
+    assert_eq!(
+        index.sidebar_account_revision("g", 1),
+        r3,
+        "no-op upsert_summaries must not bump rev"
+    );
+
+    let mut m1_seen = m1.clone();
+    m1_seen.seen = true;
+    index.upsert_summaries(&key, "INBOX", 7, &[m1_seen]).unwrap();
+    assert_eq!(
+        index.sidebar_account_revision("g", 1),
+        r3,
+        "seen-only upsert_summaries must not bump rev"
+    );
+
+    // 4. seen-only confirm_source_flags, mark_auto_read_local, update_flags,
+    // and update_flag_states_if_current must NOT bump rev
+    let src1 = m1.message_ref().unwrap();
+    index.confirm_source_flags(&src1, Some(false), None).unwrap();
+    index.mark_auto_read_local(&src1).unwrap();
+    index.update_flags(&key, "INBOX", &[(1, false, false)]).unwrap();
+    let frev = index.flags_revision(&key, "INBOX");
+    let (applied, _) = index
+        .update_flag_states_if_current(
+            &key,
+            "INBOX",
+            7,
+            frev,
+            &[crate::imap::FlagState {
+                uid: 1,
+                seen: true,
+                flagged: false,
+                gm_msgid: Some("gm-1".into()),
+                gm_labels: Some(vec!["\\Inbox".into()]),
+            }],
+        )
+        .unwrap();
+    assert!(applied);
+    assert_eq!(
+        index.sidebar_account_revision("g", 1),
+        r3,
+        "seen-only flag mutations must not bump sidebar_account_rev"
+    );
+
+    // 5. flagged change via confirm_source_flags, update_flags, update_flag_states_if_current DO bump
+    index.confirm_source_flags(&src1, None, Some(true)).unwrap();
+    let r4 = index.sidebar_account_revision("g", 1);
+    assert!(r4 > r3, "flagged confirm_source_flags must bump rev");
+
+    index.update_flags(&key, "INBOX", &[(1, true, false)]).unwrap();
+    let r5 = index.sidebar_account_revision("g", 1);
+    assert!(r5 > r4, "flagged update_flags must bump rev");
+
+    let frev2 = index.flags_revision(&key, "INBOX");
+    index
+        .update_flag_states_if_current(
+            &key,
+            "INBOX",
+            7,
+            frev2,
+            &[crate::imap::FlagState {
+                uid: 1,
+                seen: true,
+                flagged: true,
+                gm_msgid: Some("gm-1".into()),
+                gm_labels: Some(vec!["\\Inbox".into(), "\\Starred".into(), "Work".into()]),
+            }],
+        )
+        .unwrap();
+    let r6 = index.sidebar_account_revision("g", 1);
+    assert!(r6 > r5, "flagged/gm_labels update_flag_states_if_current must bump rev");
+
+    // 6. update_gm_labels_for_source bumps rev
+    index
+        .update_gm_labels_for_source(&src1, &["Project".into()], &[])
+        .unwrap();
+    let r7 = index.sidebar_account_revision("g", 1);
+    assert!(r7 > r6, "update_gm_labels_for_source must bump rev");
+
+    // 7. upsert_snapshot_summaries sibling flagged update bumps rev
+    index.record_snapshot(&key, "[Gmail]/All Mail", 9).unwrap();
+    let mut m1_all = seeded("g", 1, "[Gmail]/All Mail", 9, 101, "m1 all");
+    m1_all.seen = true;
+    m1_all.flagged = true;
+    m1_all.gm_msgid = Some("gm-1".into());
+    m1_all.gm_labels = vec!["\\Inbox".into(), "\\Starred".into()];
+    index
+        .upsert_summaries(&key, "[Gmail]/All Mail", 9, &[m1_all.clone()])
+        .unwrap();
+    // Now unstar All Mail via upsert_snapshot_summaries -> sibling INBOX row flagged flips true -> false!
+    let mut m1_all_unstar = m1_all.clone();
+    m1_all_unstar.flagged = false;
+    m1_all_unstar.gm_labels = vec!["\\Inbox".into()];
+    // First make All Mail already have flagged=false without touching INBOX so upsert_summaries itself is a no-op,
+    // proving the sibling update in upsert_snapshot_summaries alone bumps sidebar_account_rev!
+    index
+        .lock()
+        .execute(
+            "UPDATE mail_index SET flagged=0, gm_labels='[\"\\\\Inbox\"]', summary=?2
+             WHERE account_id=?1 AND folder='[Gmail]/All Mail' AND uid=101",
+            params![key, serde_json::to_string(&m1_all_unstar).unwrap()],
+        )
+        .unwrap();
+    let r_before_sib = index.sidebar_account_revision("g", 1);
+    let all_frev = index.flags_revision(&key, "[Gmail]/All Mail");
+    let mut batch = vec![m1_all_unstar];
+    index
+        .upsert_snapshot_summaries(&key, "[Gmail]/All Mail", 9, Some(all_frev), &mut batch)
+        .unwrap();
+    let r_after_sib = index.sidebar_account_revision("g", 1);
+    assert!(
+        r_after_sib > r_before_sib,
+        "upsert_snapshot_summaries sibling flagged update must bump rev"
+    );
+
+    // 8. index_full_body & index_attachments: bump ONLY when raw hash changes
+    let raw_att = b"From: s@example.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhi\r\n--x\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=a.pdf\r\n\r\n%PDF\r\n--x--\r\n";
+    index.index_full_body(&src1, raw_att).unwrap();
+    let r_att1 = index.sidebar_account_revision("g", 1);
+    assert!(r_att1 > r_after_sib, "first index_full_body must bump rev");
+    index.index_full_body(&src1, raw_att).unwrap();
+    assert_eq!(
+        index.sidebar_account_revision("g", 1),
+        r_att1,
+        "unchanged hash index_full_body must NOT bump rev"
+    );
+    index.index_attachments(&src1, raw_att).unwrap();
+    assert_eq!(
+        index.sidebar_account_revision("g", 1),
+        r_att1,
+        "unchanged hash index_attachments must NOT bump rev"
+    );
+    let raw_att2 = b"From: s@example.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhi2\r\n--x\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=b.pdf\r\n\r\n%PDF2\r\n--x--\r\n";
+    index.index_attachments(&src1, raw_att2).unwrap();
+    let r_att2 = index.sidebar_account_revision("g", 1);
+    assert!(r_att2 > r_att1, "changed hash index_attachments must bump rev");
+
+    // 9. write_sidebar_status: bump on change, NOT on no-op
+    index
+        .record_sidebar_status_full("g", 1, "INBOX", 7, 1, Some(2), Some(50))
+        .unwrap();
+    let r_st1 = index.sidebar_account_revision("g", 1);
+    assert!(r_st1 > r_att2, "first write_sidebar_status must bump rev");
+    index
+        .record_sidebar_status_full("g", 1, "INBOX", 7, 1, Some(2), Some(50))
+        .unwrap();
+    assert_eq!(
+        index.sidebar_account_revision("g", 1),
+        r_st1,
+        "no-op write_sidebar_status must NOT bump rev"
+    );
+
+    // 10. save_meta: body_indexed-only update does NOT bump rev, total/complete change DOES
+    index.save_meta(&key, "INBOX", 7, false, 1, 1, 0).unwrap();
+    let r_meta1 = index.sidebar_account_revision("g", 1);
+    index.save_meta(&key, "INBOX", 7, false, 1, 1, 1).unwrap();
+    assert_eq!(
+        index.sidebar_account_revision("g", 1),
+        r_meta1,
+        "body_indexed-only save_meta must not bump rev"
+    );
+    index.save_meta(&key, "INBOX", 7, true, 1, 1, 1).unwrap();
+    let r_meta2 = index.sidebar_account_revision("g", 1);
+    assert!(r_meta2 > r_meta1, "complete change in save_meta must bump rev");
+
+    // 11. remove_gm_copies_except, remove_confirmed, remove_uids, invalidate_folder, upsert
+    index
+        .remove_gm_copies_except("g", 1, "gm-1", Some("INBOX"))
+        .unwrap();
+    let r_rm_gm = index.sidebar_account_revision("g", 1);
+    assert!(r_rm_gm > r_meta2, "remove_gm_copies_inner must bump rev");
+
+    index.remove_confirmed(&key, "INBOX", 7, 1).unwrap();
+    let r_rm_conf = index.sidebar_account_revision("g", 1);
+    assert!(r_rm_conf > r_rm_gm, "remove_confirmed must bump rev");
+
+    let m2 = seeded("g", 1, "INBOX", 7, 2, "m2");
+    index.upsert(&key, "INBOX", 7, &[(m2, "body".into())]).unwrap();
+    let r_upsert = index.sidebar_account_revision("g", 1);
+    assert!(r_upsert > r_rm_conf, "test helper upsert must bump rev");
+
+    index.remove_uids(&key, "INBOX", &[2]).unwrap();
+    let r_rm_uids = index.sidebar_account_revision("g", 1);
+    assert!(r_rm_uids > r_upsert, "remove_uids must bump rev");
+
+    index.invalidate_folder(&key, "INBOX").unwrap();
+    let r_inv = index.sidebar_account_revision("g", 1);
+    assert!(r_inv > r_rm_uids, "invalidate_folder must bump rev");
+
+    // 12. index_summaries stale UID DELETE alone bumps rev (isolated from save_meta via index_headers_resilient)
+    let server = crate::test_imap::state("IMAP4rev1", &[("Archive", 21)]);
+    server
+        .lock()
+        .unwrap()
+        .add("Archive", "From: a@x\r\nSubject: live\r\n\r\nhello", &[]);
+    index.record_snapshot(&key, "Archive", 21).unwrap();
+    let stale_mail = seeded("g", 1, "Archive", 21, 999, "stale uid");
+    let live_mail = seeded("g", 1, "Archive", 21, 1, "live");
+    index
+        .upsert_summaries(&key, "Archive", 21, &[stale_mail, live_mail])
+        .unwrap();
+    // Pre-set meta to (complete=false, indexed=1, total=1, body_indexed=0) so save_meta_with_cursors
+    // inside index_headers_resilient is a no-op for sidebar counts; ONLY stale UID 999 DELETE bumps rev!
+    index.save_meta(&key, "Archive", 21, false, 1, 1, 0).unwrap();
+    let r_before_stale = index.sidebar_storage_revision(&key);
+    index_headers_resilient(
+        || {
+            let server = server.clone();
+            async move { Ok(crate::test_imap::session(server).await) }
+        },
+        &index,
+        &key,
+        "Archive",
+    )
+    .await
+    .unwrap();
+    let r_after_stale = index.sidebar_storage_revision(&key);
+    assert_eq!(
+        r_after_stale,
+        r_before_stale + 1,
+        "stale UID DELETE alone must bump sidebar_account_rev by +1"
+    );
+    // Running index_headers_resilient again with 0 stale UIDs and unchanged meta/flags must NOT bump rev!
+    index_headers_resilient(
+        || {
+            let server = server.clone();
+            async move { Ok(crate::test_imap::session(server).await) }
+        },
+        &index,
+        &key,
+        "Archive",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        index.sidebar_storage_revision(&key),
+        r_after_stale,
+        "no-op index_headers_resilient without stale UIDs must not bump rev"
+    );
+
+    // 13. Backfilling gm_msgid from empty to non-empty on a seen-only update DOES bump rev
+    let rev_before_gm_backfill = index.sidebar_account_revision("g", 1);
+    let arch_frev = index.flags_revision(&key, "Archive");
+    index
+        .update_flag_states_if_current(
+            &key,
+            "Archive",
+            21,
+            arch_frev,
+            &[crate::imap::FlagState {
+                uid: 1,
+                seen: true,
+                flagged: false,
+                gm_msgid: Some("backfilled-gm-1".into()),
+                gm_labels: None,
+            }],
+        )
+        .unwrap();
+    assert!(
+        index.sidebar_account_revision("g", 1) > rev_before_gm_backfill,
+        "backfilling empty gm_msgid to non-empty must bump sidebar_account_rev"
+    );
+
+    // 14. Unrelated account mutation never affects account g
+    let r_before_other = index.sidebar_account_revision("g", 1);
+    index
+        .record_sidebar_status("other", 1, "INBOX", 3, 5)
+        .unwrap();
+    assert_eq!(
+        index.sidebar_account_revision("g", 1),
+        r_before_other,
+        "unrelated account mutation must not bump account g rev"
+    );
+
+    // 15. remove_account bumps rev across ALL epochs (including untouched epoch >= 2) and prunes by_storage
+    let r_epoch2_before = index.sidebar_account_revision("g", 2);
+    assert_eq!(r_epoch2_before, 0);
+    index.remove_account("g").unwrap();
+    assert!(
+        index.sidebar_account_revision("g", 1) > r_before_other,
+        "remove_account must bump rev for epoch 1"
+    );
+    assert!(
+        index.sidebar_account_revision("g", 2) > r_epoch2_before,
+        "remove_account must also bump rev for untouched epoch >= 2"
+    );
+    assert!(
+        !index
+            .sidebar_account_revs
+            .lock()
+            .unwrap()
+            .by_storage
+            .keys()
+            .any(|k| k == "g" || k.starts_with("g\u{1f}receive:")),
+        "remove_account must prune deleted account keys from by_storage"
+    );
+}
