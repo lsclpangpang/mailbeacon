@@ -172,6 +172,8 @@ impl Store {
             ],
         )?;
         tx.commit()?;
+        drop(conn);
+        self.bump_account_rev(&record.account_id);
         Ok(record)
     }
     /// Read only checked, immutable draft bytes; Bcc and receipt headers are preserved.
@@ -312,6 +314,7 @@ impl Store {
         for r in candidates {
             self.cancel_buffered(&r.id)?;
         }
+        self.bump_account_rev(account);
         Ok(())
     }
 }
@@ -432,6 +435,8 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        drop(conn);
+        self.bump_account_rev(&record.account_id);
         Ok(record)
     }
     /// All published sessions stay owned, including cancellation (recovery uses its separate draft).

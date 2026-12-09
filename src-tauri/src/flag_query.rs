@@ -315,6 +315,7 @@ impl SearchIndex {
         let mut missing = Vec::new();
         let mut staged: Vec<StagedRowUpdate> = Vec::new();
         let mut sibling_folders: HashSet<String> = HashSet::new();
+        let mut sidebar_changed = false;
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         {
@@ -376,7 +377,8 @@ impl SearchIndex {
                     sync_starred_label(&mut summary.gm_labels, next_flagged);
                     labels_changed = summary.gm_labels != before_labels;
                 }
-                if next_seen != summary.seen || next_flagged != summary.flagged || labels_changed {
+                let flagged_changed = next_flagged != summary.flagged;
+                if next_seen != summary.seen || flagged_changed || labels_changed {
                     summary.seen = next_seen;
                     summary.flagged = next_flagged;
                     let labels_col = serialize_gm_labels(&summary.gm_labels);
@@ -399,6 +401,9 @@ impl SearchIndex {
                         gm_msgid,
                         labels_col,
                     ])?;
+                    if flagged_changed || labels_changed {
+                        sidebar_changed = true;
+                    }
                 }
                 staged.push(StagedRowUpdate {
                     folder: folder.to_string(),
@@ -433,10 +438,9 @@ impl SearchIndex {
                         if flagged.is_some() {
                             sync_starred_label(&mut sib_summary.gm_labels, sib_flagged);
                         }
-                        if sib_seen != sib_summary.seen
-                            || sib_flagged != sib_summary.flagged
-                            || sib_summary.gm_labels != before_labels
-                        {
+                        let sib_flagged_or_labels_changed =
+                            sib_flagged != sib_summary.flagged || sib_summary.gm_labels != before_labels;
+                        if sib_seen != sib_summary.seen || sib_flagged_or_labels_changed {
                             sib_summary.seen = sib_seen;
                             sib_summary.flagged = sib_flagged;
                             let sib_labels_col = serialize_gm_labels(&sib_summary.gm_labels);
@@ -457,6 +461,9 @@ impl SearchIndex {
                                 i64::from(sib_flagged),
                                 sib_labels_col,
                             ])?;
+                            if sib_flagged_or_labels_changed {
+                                sidebar_changed = true;
+                            }
                             sibling_folders.insert(sib_folder.clone());
                             staged.push(StagedRowUpdate {
                                 folder: sib_folder,
@@ -524,6 +531,10 @@ impl SearchIndex {
                     flags.flagged = Some((primary_rev, flagged));
                 }
             }
+        }
+        drop(revisions);
+        if sidebar_changed {
+            self.bump_sidebar_account_rev(account_id);
         }
         Ok((primary_rev, updates))
     }
@@ -1083,6 +1094,8 @@ impl SearchIndex {
         }
         invalidate_gmail_label_sidebar_status(&tx, storage, &touched_labels)?;
         let now = chrono::Utc::now().timestamp_millis();
+        let any_removed = !removed_per_folder.is_empty();
+        let any_labels = !touched_labels.is_empty();
         let mut affected = Vec::new();
         for ((folder, uv), removed) in removed_per_folder {
             tx.execute(
@@ -1103,6 +1116,11 @@ impl SearchIndex {
             }
         }
         tx.commit()?;
+        drop(conn);
+        drop(revisions);
+        if any_removed || any_labels {
+            self.bump_sidebar_account_rev(storage);
+        }
         Ok(affected)
     }
 
@@ -1240,6 +1258,7 @@ impl SearchIndex {
 
         let touched_label_set: HashSet<String> =
             add_norm.iter().chain(remove_norm.iter()).cloned().collect();
+        let sidebar_changed = !touched_folders.is_empty() || !touched_label_set.is_empty();
         invalidate_gmail_label_sidebar_status(&tx, &storage, &touched_label_set)?;
 
         tx.commit()?;
@@ -1277,6 +1296,10 @@ impl SearchIndex {
                 }
             })
             .collect();
+        drop(flags_revs);
+        if sidebar_changed {
+            self.bump_sidebar_account_rev(&storage);
+        }
         Ok((primary_rev, updates))
     }
 
@@ -1340,6 +1363,7 @@ impl SearchIndex {
 
         let mut staged: Vec<StagedRowUpdate> = Vec::new();
         let mut sibling_folders: HashSet<String> = HashSet::new();
+        let mut sidebar_changed = false;
         let pending_lookup = PendingFlagLookup::load(&tx, account)?;
 
         // For large flag batches (e.g. non-CONDSTORE full INBOX refresh), load lightweight
@@ -1430,11 +1454,13 @@ impl SearchIndex {
                 }
                 continue;
             };
+            let col_gm_was_empty = col_gm.is_empty();
             let gm_msgid: String = if !incoming_gm.is_empty() {
                 incoming_gm.to_string()
             } else {
                 col_gm
             };
+            let gm_msgid_backfilled = col_gm_was_empty && !gm_msgid.is_empty();
 
             let (pending_seen, pending_flagged) =
                 pending_lookup.effective(folder, validity, item.uid, &gm_msgid);
@@ -1456,6 +1482,7 @@ impl SearchIndex {
 
             let primary_needs_update = col_seen != next_seen
                 || col_flagged != next_flagged
+                || gm_msgid_backfilled
                 || match &normalized_incoming_labels {
                     Some((_, next_labels_col)) => col_labels != *next_labels_col,
                     None => !gm_msgid.is_empty() && gm_labels_need_starred_sync(&col_labels, next_flagged),
@@ -1483,10 +1510,10 @@ impl SearchIndex {
                         cur
                     }
                 };
-                if summary.seen != next_seen
-                    || summary.flagged != next_flagged
+                let flagged_or_labels_changed = summary.flagged != next_flagged
                     || summary.gm_labels != next_labels
-                {
+                    || gm_msgid_backfilled;
+                if summary.seen != next_seen || flagged_or_labels_changed {
                     summary.seen = next_seen;
                     summary.flagged = next_flagged;
                     summary.gm_labels = next_labels.clone();
@@ -1509,6 +1536,9 @@ impl SearchIndex {
                         gm_msgid,
                         labels_col,
                     ])?;
+                    if flagged_or_labels_changed {
+                        sidebar_changed = true;
+                    }
                     final_primary_labels_col = labels_col;
                     staged.push(StagedRowUpdate {
                         folder: folder.to_string(),
@@ -1588,10 +1618,9 @@ impl SearchIndex {
                             cur
                         }
                     };
-                    if sib_summary.seen != next_seen
-                        || sib_summary.flagged != next_flagged
-                        || sib_summary.gm_labels != sib_labels
-                    {
+                    let sib_flagged_or_labels_changed =
+                        sib_summary.flagged != next_flagged || sib_summary.gm_labels != sib_labels;
+                    if sib_summary.seen != next_seen || sib_flagged_or_labels_changed {
                         sib_summary.seen = next_seen;
                         sib_summary.flagged = next_flagged;
                         sib_summary.gm_labels = sib_labels.clone();
@@ -1609,6 +1638,9 @@ impl SearchIndex {
                             i64::from(next_flagged),
                             sib_labels_col,
                         ])?;
+                        if sib_flagged_or_labels_changed {
+                            sidebar_changed = true;
+                        }
                         if sib_folder == folder
                             && sib_uv == validity
                             && let Some(map) = bulk_rows.as_mut()
@@ -1659,6 +1691,10 @@ impl SearchIndex {
                 }
             })
             .collect();
+        drop(revisions);
+        if sidebar_changed {
+            self.bump_sidebar_account_rev(account);
+        }
         Ok((true, updates))
     }
 
@@ -1767,6 +1803,7 @@ impl SearchIndex {
         self.record_snapshot(account, folder, validity)?;
         self.upsert_summaries(account, folder, validity, summaries)?;
         let mut sibling_folders = HashSet::new();
+        let mut sibling_sidebar_changed = false;
         if revision == Some(current_revision)
             && summaries
                 .iter()
@@ -1810,6 +1847,8 @@ impl SearchIndex {
                         continue;
                     };
                     if sib.seen != summary.seen || sib.flagged != summary.flagged {
+                        let before_labels = sib.gm_labels.clone();
+                        let sib_flagged_changed = sib.flagged != summary.flagged;
                         sib.seen = summary.seen;
                         sib.flagged = summary.flagged;
                         sync_starred_label(&mut sib.gm_labels, sib.flagged);
@@ -1827,6 +1866,9 @@ impl SearchIndex {
                             i64::from(sib.flagged),
                             sib_labels_col,
                         ])?;
+                        if sib_flagged_changed || sib.gm_labels != before_labels {
+                            sibling_sidebar_changed = true;
+                        }
                         sibling_folders.insert(sib_folder);
                     }
                 }
@@ -1838,9 +1880,15 @@ impl SearchIndex {
                 *revisions.entry((account.into(), sib_folder)).or_default() += 1;
             }
         }
-        let mut pending = self.unindexed_flags.lock().unwrap();
-        for summary in summaries {
-            pending.remove(&(account.into(), folder.into(), validity, summary.uid));
+        {
+            let mut pending = self.unindexed_flags.lock().unwrap();
+            for summary in summaries {
+                pending.remove(&(account.into(), folder.into(), validity, summary.uid));
+            }
+        }
+        drop(revisions);
+        if sibling_sidebar_changed {
+            self.bump_sidebar_account_rev(account);
         }
         Ok(true)
     }

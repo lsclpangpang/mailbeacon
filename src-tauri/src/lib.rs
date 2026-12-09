@@ -71,7 +71,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -436,7 +436,9 @@ pub struct AppState {
     lanes: lanes::Lanes<imap::ImapStream>,
     /// 每个账号最近一次打开邮件的序号
     turns: Arc<lanes::Turns>,
+    /// 所有写入须经 `set_cached_folders` / `clear_cached_folders` 以联动推进 `catalog_revs`。
     folders: Mutex<HashMap<String, Vec<Folder>>>,
+    catalog_revs: Mutex<HashMap<String, u64>>,
     live: Mutex<HashMap<String, Live>>,
     /// 摘要请求（部分 FETCH）出错过的账号，不再请求，避免反复断线重连
     no_preview: Mutex<std::collections::HashSet<String>>,
@@ -459,8 +461,10 @@ pub struct AppState {
     outbox_wake: tokio::sync::Notify,
     /// 后台到点发送和「立即发送」不能同时发同一封
     outbox_send: tokio::sync::Mutex<()>,
-    /// 已经发出、但本地副本没删掉的定时邮件：不能再发
+    /// 已经发出、但本地副本没删掉的定时邮件：不能再发。
+    /// 所有写入须经 `mark_outbox_sent` / `extend_outbox_sent` 以联动推进 `outbox_sent_rev`。
     outbox_sent: Mutex<std::collections::HashSet<(String, u32)>>,
+    outbox_sent_rev: AtomicU64,
     /// 本地数据库：通讯录、最近联系人等。打不开时为错误信息，其余功能照常使用。
     db: std::result::Result<contacts::Db, String>,
     /// 已记录过发件人的邮件（账号、文件夹、UID），同一封邮件只记一次
@@ -478,6 +482,8 @@ pub struct AppState {
     /// 每个「账号|文件夹」的索引进度（内存里，跨搜索复用）
     search_jobs: Arc<Mutex<HashMap<String, SearchJob>>>,
     sidebar_count_jobs: Mutex<HashMap<String, sidebar_counts::Refresh>>,
+    sidebar_counts_cache:
+        Mutex<HashMap<String, (sidebar_counts::AccountCountKey, sidebar_counts::AccountCounts)>>,
     /// 每个「账号|文件夹」的索引连续失败了几次（决定多久后自动再试），以及是否已经排了一次重试
     search_failures: Arc<Mutex<HashMap<String, (u32, bool)>>>,
     /// 打开没索引过的文件夹时，后台补建摘要索引的上次开始时间（防抖）
@@ -500,6 +506,8 @@ pub struct AppState {
     wake: broadcast::Sender<()>,
     /// 界面「收取」按钮的请求，交给各账号的收信连接处理
     checks: sync::CheckMail,
+    /// 主窗口当前是否可见（与前端 `document.hidden` 构成双信号挂起机制）。
+    main_window_visible: AtomicBool,
 }
 
 impl AppState {
@@ -517,6 +525,57 @@ impl AppState {
             id,
             self.configured_account(id)?.receive_epoch,
         ))
+    }
+
+    pub(crate) fn set_cached_folders(&self, account_id: &str, folders: Vec<Folder>) {
+        self.folders
+            .lock()
+            .unwrap()
+            .insert(account_id.to_owned(), folders);
+        let mut revs = self.catalog_revs.lock().unwrap();
+        *revs.entry(account_id.to_owned()).or_default() += 1;
+    }
+
+    pub(crate) fn clear_cached_folders(&self, account_id: &str) {
+        self.folders.lock().unwrap().remove(account_id);
+        let mut revs = self.catalog_revs.lock().unwrap();
+        *revs.entry(account_id.to_owned()).or_default() += 1;
+    }
+
+    pub(crate) fn catalog_revision(&self, account_id: &str) -> u64 {
+        self.catalog_revs
+            .lock()
+            .unwrap()
+            .get(account_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn mark_outbox_sent(&self, account_id: String, id: u32) {
+        let inserted = self.outbox_sent.lock().unwrap().insert((account_id, id));
+        if inserted {
+            self.outbox_sent_rev.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn extend_outbox_sent(&self, items: impl IntoIterator<Item = (String, u32)>) {
+        let changed = {
+            let mut sent = self.outbox_sent.lock().unwrap();
+            let before = sent.len();
+            sent.extend(items);
+            sent.len() != before
+        };
+        if changed {
+            self.outbox_sent_rev.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn outbox_sent_revision(&self) -> u64 {
+        self.outbox_sent_rev.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn evict_sidebar_counts_cache(&self, account_id: &str) {
+        self.sidebar_counts_cache.lock().unwrap().remove(account_id);
     }
 
     /// 接收端点变更后只撤销旧身份的会话数据；磁盘旧快照保留但不再注册为当前缓存。
@@ -580,7 +639,8 @@ impl AppState {
             .lock()
             .unwrap()
             .retain(|key, _| !key.starts_with(&prefix));
-        self.folders.lock().unwrap().remove(account_id);
+        self.clear_cached_folders(account_id);
+        self.evict_sidebar_counts_cache(account_id);
         self.live.lock().unwrap().remove(account_id);
         self.pop3.lock().unwrap().remove(account_id);
         self.rule_memory.lock().unwrap().remove(account_id);
@@ -1914,10 +1974,7 @@ impl AppState {
         if let Ok(index) = self.search_index() {
             index.save_folders(id, epoch, &list)?;
         }
-        self.folders
-            .lock()
-            .unwrap()
-            .insert(id.to_string(), list.clone());
+        self.set_cached_folders(id, list.clone());
         Ok(list)
     }
 
@@ -2267,11 +2324,7 @@ async fn run_gmail_all_mail_delta_once(app: &AppHandle, account_id: &str, epoch:
             .await
         {
             let (folders, found_all) = found;
-            state
-                .folders
-                .lock()
-                .unwrap()
-                .insert(account_id.to_string(), folders);
+            state.set_cached_folders(account_id, folders);
             all_mail_opt = found_all;
         }
     }
@@ -2600,6 +2653,7 @@ struct Snapshot {
     live: HashMap<String, Live>,
     auto_downloads: HashMap<String, auto_download::Status>,
     bulk_downloads: HashMap<String, bulk_download::Status>,
+    window_visible: bool,
 }
 
 #[tauri::command]
@@ -2615,6 +2669,7 @@ fn snapshot(state: State<'_, AppState>) -> Snapshot {
             .iter()
             .map(|(id, task)| (id.clone(), task.status.clone()))
             .collect(),
+        window_visible: state.main_window_visible.load(Ordering::Acquire),
     }
 }
 
@@ -2971,7 +3026,8 @@ async fn remove_account(state: State<'_, AppState>, account_id: String) -> CmdRe
     {
         handle.abort();
     }
-    state.folders.lock().unwrap().remove(&account_id);
+    state.clear_cached_folders(&account_id);
+    state.evict_sidebar_counts_cache(&account_id);
     state.live.lock().unwrap().remove(&account_id);
     state.secrets.lock().unwrap().remove(&account_id);
     let disk = {
@@ -3098,14 +3154,14 @@ async fn create_folder(
         return Err("POP3 只有收件箱，不支持创建文件夹".into());
     }
     // 即使 CREATE 后回读失败，也不能继续保留旧列表。
-    state.folders.lock().unwrap().remove(&account_id);
+    state.clear_cached_folders(&account_id);
     let (folder, folders) = state
         .with_cmd(&account_id, |c, _| {
             Box::pin(async move { imap::create_folder(&mut c.s, &name).await })
         })
         .await
         .map_err(err)?;
-    state.folders.lock().unwrap().insert(account_id, folders);
+    state.set_cached_folders(&account_id, folders);
     Ok(folder)
 }
 
@@ -5587,7 +5643,7 @@ async fn outbox_worker(app: AppHandle) {
         if let Ok(store) = state.send_records.as_ref() {
             let accounts = state.store.lock().unwrap().accounts.clone();
             match sending::recover_outbox(store, &state.outbox, &accounts) {
-                Ok(accepted) => state.outbox_sent.lock().unwrap().extend(accepted),
+                Ok(accepted) => state.extend_outbox_sent(accepted),
                 Err(e) => eprintln!("恢复定时发送记录失败：{e:#}"),
             }
         }
@@ -5969,11 +6025,7 @@ async fn move_messages(
                 })
                 .await
                 .map_err(err)?;
-            state
-                .folders
-                .lock()
-                .unwrap()
-                .insert(account_id.clone(), folders.clone());
+            state.set_cached_folders(&account_id, folders.clone());
             (
                 resolve_move_target(&folders, &folder, &role, target.as_deref()).map_err(err)?,
                 false,
@@ -5993,7 +6045,7 @@ async fn move_messages(
         .await;
     if let Err(e) = move_result {
         if used_cache {
-            state.folders.lock().unwrap().remove(&account_id);
+            state.clear_cached_folders(&account_id);
         }
         return Err(err(e));
     }
@@ -7920,12 +7972,51 @@ fn save_prefs(
     Ok(prefs)
 }
 
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+struct MainWindowVisibilityPayload {
+    visible: bool,
+}
+
+fn emit_main_window_visibility(app: &AppHandle, visible: bool) {
+    let _ = app.emit_to(
+        "main",
+        "main-window-visibility",
+        MainWindowVisibilityPayload { visible },
+    );
+}
+
+fn set_main_window_visibility(flag: &AtomicBool, visible: bool) {
+    flag.store(visible, Ordering::Release);
+}
+
+fn recover_main_window_visibility_on_focus(flag: &AtomicBool, label: &str, focused: bool) -> bool {
+    focused && label == "main" && !flag.swap(true, Ordering::AcqRel)
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn should_reopen_main_window(main_window_visible: bool, has_visible_windows: bool) -> bool {
+    !main_window_visible || !has_visible_windows
+}
+
+fn hide_main_window(app: &AppHandle, window: &tauri::Window) {
+    if let Some(state) = app.try_state::<AppState>() {
+        set_main_window_visibility(&state.main_window_visible, false);
+    }
+    emit_main_window_visibility(app, false);
+    // 仅调用 window.hide()（NSWindow::orderOut:），严禁调用 webview.hide() 以免 Cmd+H/Reopen 白屏。
+    let _ = window.hide();
+}
+
 pub(crate) fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
     }
+    if let Some(state) = app.try_state::<AppState>() {
+        set_main_window_visibility(&state.main_window_visible, true);
+    }
+    emit_main_window_visibility(app, true);
 }
 
 /// 按设置显示或去掉托盘图标（macOS 上是菜单栏图标）。
@@ -8331,6 +8422,10 @@ pub fn run() {
             let compose_recovery =
                 compose_recovery::ComposeRecovery::new(store.dir().join("compose-recovery"));
             let cache_arrivals = cache_arrival::Manager::new(store.dir().join("cache-arrivals"));
+            // 窗口创建时是隐藏的（tauri.conf.json），免得开机启动时闪一下。
+            // 开机启动时留在后台；没有托盘又不是 macOS 时找不回窗口，照常显示。
+            let stay_hidden = launched_hidden(std::env::args())
+                && close_hides_window("main", tray, cfg!(target_os = "macos"));
             app.manage(AppState {
                 compose_recovery,
                 send_buffer_wake: tokio::sync::Notify::new(),
@@ -8351,6 +8446,7 @@ pub fn run() {
                 lanes: lanes::Lanes::default(),
                 turns: Arc::default(),
                 folders: Mutex::default(),
+                catalog_revs: Mutex::default(),
                 live: Mutex::new(live),
                 no_preview: Mutex::default(),
                 no_text_first: Mutex::default(),
@@ -8369,6 +8465,7 @@ pub fn run() {
                 outbox_wake: tokio::sync::Notify::new(),
                 outbox_send: tokio::sync::Mutex::new(()),
                 outbox_sent: Mutex::default(),
+                outbox_sent_rev: AtomicU64::new(0),
                 db,
                 recorded_senders: Mutex::default(),
                 prefs: Mutex::new(prefs),
@@ -8378,6 +8475,7 @@ pub fn run() {
                 search_index,
                 search_jobs: Arc::default(),
                 sidebar_count_jobs: Mutex::default(),
+                sidebar_counts_cache: Mutex::default(),
                 search_failures: Arc::default(),
                 list_index_jobs: Mutex::default(),
                 body_validity: Mutex::default(),
@@ -8392,15 +8490,12 @@ pub fn run() {
                 freshness_jobs: Mutex::default(),
                 wake,
                 checks: sync::CheckMail::default(),
+                main_window_visible: AtomicBool::new(!stay_hidden),
             });
             #[cfg(target_os = "macos")]
             macos_notify::install(app.handle());
             #[cfg(windows)]
             notification_activation(app.handle(), &std::env::args().collect::<Vec<_>>(), true);
-            // 窗口创建时是隐藏的（tauri.conf.json），免得开机启动时闪一下。
-            // 开机启动时留在后台；没有托盘又不是 macOS 时找不回窗口，照常显示。
-            let stay_hidden = launched_hidden(std::env::args())
-                && close_hides_window("main", tray, cfg!(target_os = "macos"));
             if !stay_hidden && let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
             }
@@ -8595,13 +8690,25 @@ pub fn run() {
             // 其他平台从托盘图标找回。⌘Q / 菜单「退出」/ 托盘「退出」才真正退出。
             // 没有托盘的 Windows/Linux 关闭即退出，免得进程在后台找不回来。
             match event {
-                tauri::WindowEvent::Focused(_) => app_menu::refresh_for_focus(window.app_handle()),
+                tauri::WindowEvent::Focused(focused) => {
+                    let app = window.app_handle();
+                    if let Some(state) = app.try_state::<AppState>()
+                        && recover_main_window_visibility_on_focus(
+                            &state.main_window_visible,
+                            window.label(),
+                            *focused,
+                        )
+                    {
+                        emit_main_window_visibility(app, true);
+                    }
+                    app_menu::refresh_for_focus(app);
+                }
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     // 以托盘图标实际存在为准：创建失败时关闭窗口就退出，免得找不回来
                     let tray = window.app_handle().tray_by_id(TRAY_ID).is_some();
                     if close_hides_window(window.label(), tray, cfg!(target_os = "macos")) {
                         api.prevent_close();
-                        let _ = window.hide();
+                        hide_main_window(window.app_handle(), window);
                     }
                 }
                 // 拖进窗口的文件在这里登记成附件令牌，网页端拿不到路径。
@@ -8641,13 +8748,18 @@ pub fn run() {
                     }
                 }
             }
-            // 点 Dock 图标时把隐藏的主窗口找回来。
+            // 点 Dock 图标时把隐藏的主窗口找回来（即使「关于」等子窗口仍可见）。
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen {
-                has_visible_windows: false,
+                has_visible_windows,
                 ..
             } => {
-                show_main_window(app);
+                let visible = app
+                    .try_state::<AppState>()
+                    .is_none_or(|state| state.main_window_visible.load(Ordering::Acquire));
+                if should_reopen_main_window(visible, has_visible_windows) {
+                    show_main_window(app);
+                }
             }
             _ => {}
         });
@@ -9705,6 +9817,78 @@ mod command_tests {
             ["mailbeacon", "--hidden"].map(String::from)
         ));
         assert!(!launched_hidden(["mailbeacon"].map(String::from)));
+    }
+
+    #[test]
+    fn main_window_visibility_transitions_reopen_and_snapshot_serialization() {
+        // 1. Snapshot serializes window_visible as camelCase windowVisible
+        let snap_hidden = Snapshot {
+            accounts: vec![],
+            live: HashMap::new(),
+            auto_downloads: HashMap::new(),
+            bulk_downloads: HashMap::new(),
+            window_visible: false,
+        };
+        let v = serde_json::to_value(&snap_hidden).unwrap();
+        assert_eq!(v["windowVisible"], serde_json::json!(false));
+        let snap_visible = Snapshot {
+            window_visible: true,
+            ..snap_hidden
+        };
+        assert_eq!(
+            serde_json::to_value(&snap_visible).unwrap()["windowVisible"],
+            serde_json::json!(true)
+        );
+
+        // 2. Event payload serializes as { "visible": bool }
+        assert_eq!(
+            serde_json::to_value(MainWindowVisibilityPayload { visible: false }).unwrap(),
+            serde_json::json!({ "visible": false })
+        );
+        assert_eq!(
+            serde_json::to_value(MainWindowVisibilityPayload { visible: true }).unwrap(),
+            serde_json::json!({ "visible": true })
+        );
+
+        // 3. AtomicBool visibility transitions & Focused(true) recovery (Cmd+H / Cmd+Tab)
+        let visible = AtomicBool::new(true);
+        set_main_window_visibility(&visible, false);
+        assert!(!visible.load(Ordering::Acquire));
+
+        assert!(
+            !recover_main_window_visibility_on_focus(&visible, "main", false),
+            "unfocus must not recover visibility"
+        );
+        assert!(!visible.load(Ordering::Acquire));
+
+        assert!(
+            !recover_main_window_visibility_on_focus(&visible, "about", true),
+            "focusing about window must not mark main window visible"
+        );
+        assert!(!visible.load(Ordering::Acquire));
+
+        assert!(
+            recover_main_window_visibility_on_focus(&visible, "main", true),
+            "focusing main while marked hidden must recover visibility and request emit"
+        );
+        assert!(visible.load(Ordering::Acquire));
+
+        assert!(
+            !recover_main_window_visibility_on_focus(&visible, "main", true),
+            "focusing main while already visible must not re-emit"
+        );
+
+        // 4. Dock Reopen must restore main whenever main is hidden OR no windows are visible
+        assert!(
+            should_reopen_main_window(false, true),
+            "Dock reopen must show main even when about window is visible"
+        );
+        assert!(should_reopen_main_window(false, false));
+        assert!(
+            should_reopen_main_window(true, false),
+            "Dock reopen must restore main after Cmd+H"
+        );
+        assert!(!should_reopen_main_window(true, true));
     }
 
     #[test]

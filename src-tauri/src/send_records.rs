@@ -3,6 +3,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     future::Future,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -91,6 +92,7 @@ pub struct NewRecord {
 pub struct Store {
     conn: Mutex<Connection>,
     dir: PathBuf,
+    account_revs: Mutex<HashMap<String, u64>>,
 }
 fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -247,6 +249,7 @@ impl Store {
         let store = Self {
             conn: Mutex::new(conn),
             dir,
+            account_revs: Mutex::default(),
         };
         let interrupted: Vec<Record> = {
             let c = store.conn.lock().map_err(|_| anyhow!("发送记录锁不可用"))?;
@@ -334,6 +337,8 @@ impl Store {
             drafts_cleaned: true,
         };
         conn.execute("INSERT INTO send_records(id,account_id,created_at,previous_id,record) VALUES(?1,?2,?3,?4,?5)", params![record.id, record.account_id, record.created_at, record.previous_id, serde_json::to_string(&record)?])?;
+        drop(conn);
+        self.bump_account_rev(&record.account_id);
         Ok(record)
     }
     pub fn attach_draft_refs(
@@ -425,6 +430,18 @@ impl Store {
             [account],
             |r| r.get(0),
         )?)
+    }
+    pub fn account_revision(&self, account: &str) -> u64 {
+        self.account_revs
+            .lock()
+            .unwrap()
+            .get(account)
+            .copied()
+            .unwrap_or(0)
+    }
+    pub(crate) fn bump_account_rev(&self, account: &str) {
+        let mut revs = self.account_revs.lock().unwrap();
+        *revs.entry(account.to_owned()).or_default() += 1;
     }
     pub fn raw(&self, id: &str) -> Result<Vec<u8>> {
         let record = self.get(id)?.ok_or_else(|| anyhow!("发送记录不存在"))?;
