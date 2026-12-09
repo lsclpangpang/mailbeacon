@@ -954,7 +954,9 @@ impl SearchIndex {
     pub fn sibling_sources_by_gm_msgid(&self, source: &MessageRef) -> Result<Vec<MessageRef>> {
         source.validate()?;
         let storage = namespace(&source.account_id, source.receive_epoch);
-        let conn = self.lock();
+        let conn = self.read_lock();
+        let tx = conn.unchecked_transaction()?;
+        let conn: &Connection = &tx;
         let gm_msgid: Option<String> = conn
             .query_row(
                 "SELECT gm_msgid FROM mail_index
