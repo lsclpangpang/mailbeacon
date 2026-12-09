@@ -111,6 +111,8 @@ const BATCH_BODIES: usize = 20;
 const SEARCH_LIMIT: usize = 2000;
 /// 共享 `local.db` 的 WAL 文件大小上限（8 MB），PASSIVE 自动检查点在重置时会截断回此上限。
 pub(crate) const WAL_JOURNAL_SIZE_LIMIT: i64 = 8_388_608;
+/// WAL 独立只读连接的 SQLite 页缓存上限（16 MB），避免与写连接 32 MB 缓存重复占满 RSS。
+pub(crate) const READ_CONN_CACHE_SIZE: i64 = -16_000;
 
 /// 建索引的进度，会随 `searchIndex` 事件推给界面，也作为 search_messages 的返回值。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,7 +291,7 @@ impl SearchIndex {
             .map(|rc| {
                 let _ = rc.busy_timeout(Duration::from_secs(5));
                 let _ = rc.pragma_update(None, "temp_store", "MEMORY");
-                let _ = rc.pragma_update(None, "cache_size", -32000);
+                let _ = rc.pragma_update(None, "cache_size", READ_CONN_CACHE_SIZE);
                 let _ = rc.pragma_update(None, "mmap_size", 134_217_728i64);
                 let _ = rc.pragma_update(None, "query_only", true);
                 Mutex::new(rc)
@@ -729,8 +731,8 @@ impl SearchIndex {
         &self,
         storage_account: &str,
     ) -> HashMap<(String, u32, u32), (bool, bool)> {
-        let conn = self.lock();
-        let Ok(mut stmt) = conn.prepare(
+        let conn = self.read_lock();
+        let Ok(mut stmt) = conn.prepare_cached(
             "SELECT folder, uid_validity, uid, seen, flagged \
              FROM mail_index \
              WHERE account_id = ?1 \
@@ -1396,19 +1398,36 @@ impl SearchIndex {
         if needle.is_empty() {
             return Ok(Vec::new());
         }
-        let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT summary FROM mail_index
-             WHERE account_id = ?1 AND folder = ?2 AND instr(haystack, ?3) > 0
-             ORDER BY date DESC, uid DESC LIMIT ?4",
-        )?;
-        let rows = stmt.query_map(
-            params![account_id, folder, needle, SEARCH_LIMIT as i64],
-            |row| row.get::<_, String>(0),
-        )?;
-        let mut out = Vec::new();
-        for row in rows {
-            let json = row?;
+        let raw_rows: Vec<String> = {
+            let conn = self.read_lock();
+            if let Some(fts_expr) = query::fts5_trigram_match_expr(&needle) {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT summary FROM mail_index
+                     WHERE account_id = ?1 AND folder = ?2
+                       AND mail_index.rowid IN (SELECT rowid FROM mail_index_fts WHERE mail_index_fts MATCH ?3)
+                       AND instr(haystack, ?4) > 0
+                     ORDER BY date DESC, uid DESC LIMIT ?5",
+                )?;
+                stmt.query_map(
+                    params![account_id, folder, fts_expr, needle, SEARCH_LIMIT as i64],
+                    |row| row.get::<_, String>(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            } else {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT summary FROM mail_index
+                     WHERE account_id = ?1 AND folder = ?2 AND instr(haystack, ?3) > 0
+                     ORDER BY date DESC, uid DESC LIMIT ?4",
+                )?;
+                stmt.query_map(
+                    params![account_id, folder, needle, SEARCH_LIMIT as i64],
+                    |row| row.get::<_, String>(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            }
+        };
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for json in raw_rows {
             // 索引内容损坏时跳过这一封，不影响其他结果
             if let Ok(summary) = serde_json::from_str::<Summary>(&json) {
                 out.push(summary);
@@ -3661,6 +3680,207 @@ mod tests {
         assert!(
             index.meta_checked_at.lock().unwrap().is_empty(),
             "remove_account must evict meta_checked_at"
+        );
+    }
+
+    #[test]
+    fn read_conn_cache_size_is_16mb_while_writer_stays_32mb() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.db");
+        let index = SearchIndex::open(&path).unwrap();
+        assert!(
+            index.read_conn.is_some(),
+            "file-backed WAL SearchIndex must open a dedicated read_conn"
+        );
+        let writer_cache: i64 = index
+            .lock()
+            .pragma_query_value(None, "cache_size", |r| r.get(0))
+            .unwrap();
+        let reader_cache: i64 = index
+            .read_lock()
+            .pragma_query_value(None, "cache_size", |r| r.get(0))
+            .unwrap();
+        let reader_query_only: i64 = index
+            .read_lock()
+            .pragma_query_value(None, "query_only", |r| r.get(0))
+            .unwrap();
+        assert_eq!(writer_cache, -32_000, "writer conn cache_size must stay -32000");
+        assert_eq!(
+            reader_cache, READ_CONN_CACHE_SIZE,
+            "read_conn cache_size must be tuned to -16000 (16 MB)"
+        );
+        assert_eq!(reader_cache, -16_000);
+        assert_eq!(reader_query_only, 1);
+    }
+
+    #[test]
+    fn search_fts5_parity_across_ascii_cjk_short_and_special_chars_with_eqp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.db");
+        let index = SearchIndex::open(&path).unwrap();
+
+        let mk_row = |uid: u32, date: i64, subject: &str, from_name: &str, body: &str| {
+            let mut s = summary(uid, subject, from_name, "alice@example.test", "me@example.test");
+            s.date = date;
+            (s, body.to_string())
+        };
+        index
+            .upsert(
+                "acct",
+                "INBOX",
+                7,
+                &[
+                    mk_row(
+                        1,
+                        100,
+                        "Quarterly Invoice #2026",
+                        "Alice",
+                        "invoice-2026-alpha total $100",
+                    ),
+                    mk_row(
+                        2,
+                        200,
+                        r#"Quote "Hello" and """triple""" test"#,
+                        "Bob",
+                        "foo-bar_baz alpha*beta ***stars*** ---dashes---",
+                    ),
+                    mk_row(
+                        3,
+                        300,
+                        "Boolean THIS AND THAT OR NOT NEAR(a, b)",
+                        "Carol",
+                        "col:val (paren) ^caret +plus price: 50%",
+                    ),
+                    mk_row(
+                        4,
+                        400,
+                        "2026年度季度财务报表",
+                        "张三",
+                        "合同编号A1 发票已开好 报价单汇总",
+                    ),
+                    mk_row(5, 500, "简短中文：报价", "李四", "ab xy -a *b \"c"),
+                    mk_row(6, 500, "Same Date Tie Break", "王五", "quarterly invoice tie"),
+                ],
+            )
+            .unwrap();
+        // Isolation rows in other folder / account
+        index
+            .upsert(
+                "acct",
+                "Sent",
+                7,
+                &[mk_row(99, 999, "Quarterly Invoice #2026", "Alice", "报价单汇总")],
+            )
+            .unwrap();
+        index
+            .upsert(
+                "other",
+                "INBOX",
+                7,
+                &[mk_row(98, 998, "Quarterly Invoice #2026", "Alice", "报价单汇总")],
+            )
+            .unwrap();
+
+        let queries = [
+            // ASCII >= 3 chars (FTS5 path)
+            "invoice",
+            "INVOICE",
+            "  Quarterly Invoice  ",
+            "invoice-2026-alpha",
+            "foo-bar",
+            "alpha*beta",
+            "***",
+            "---",
+            r#""hello""#,
+            r#"""""#,
+            r#"triple"""#,
+            "AND",
+            "OR NOT",
+            "NEAR(a, b)",
+            "col:val",
+            "(paren)",
+            "^caret",
+            "+plus",
+            "50%",
+            "$100",
+            // CJK >= 3 chars (FTS5 path)
+            "季度财务",
+            "报价单",
+            "合同编号",
+            "发票已开好",
+            // Short < 3 chars (instr fallback path)
+            "ab",
+            "xy",
+            "a",
+            "-a",
+            "*b",
+            "\"c",
+            "OR",
+            "报价",
+            "张三",
+            "中",
+            "报",
+            // Edge / empty / NUL / non-matching
+            "",
+            "   ",
+            "foo\0bar",
+            "nonexistent-token-xyz",
+            "不存在词",
+        ];
+
+        for q in queries {
+            let actual: Vec<u32> = index
+                .search("acct", "INBOX", q)
+                .unwrap_or_else(|e| panic!("search failed for query {q:?}: {e}"))
+                .into_iter()
+                .map(|s| s.uid)
+                .collect();
+            let needle = q.trim().to_lowercase();
+            let expected: Vec<u32> = if needle.is_empty() {
+                Vec::new()
+            } else {
+                let conn = index.lock();
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT uid FROM mail_index
+                         WHERE account_id = ?1 AND folder = ?2 AND instr(haystack, ?3) > 0
+                         ORDER BY date DESC, uid DESC LIMIT ?4",
+                    )
+                    .unwrap();
+                stmt.query_map(params!["acct", "INBOX", needle, SEARCH_LIMIT as i64], |r| {
+                    r.get::<_, u32>(0)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+            };
+            assert_eq!(actual, expected, "FTS5/instr parity mismatch for query {q:?}");
+        }
+
+        // Verify EXPLAIN QUERY PLAN uses mail_index_fts when needle has >= 3 chars
+        let fts_expr = query::fts5_trigram_match_expr("invoice").unwrap();
+        let plan: Vec<String> = index
+            .read_lock()
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT summary FROM mail_index
+                 WHERE account_id = ?1 AND folder = ?2
+                   AND mail_index.rowid IN (SELECT rowid FROM mail_index_fts WHERE mail_index_fts MATCH ?3)
+                   AND instr(haystack, ?4) > 0
+                 ORDER BY date DESC, uid DESC LIMIT ?5",
+            )
+            .unwrap()
+            .query_map(
+                params!["acct", "INBOX", fts_expr, "invoice", SEARCH_LIMIT as i64],
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let joined = plan.join("\n");
+        assert!(
+            joined.contains("mail_index_fts"),
+            "SearchIndex::search (>=3 chars) must use mail_index_fts, got:\n{joined}"
         );
     }
 }

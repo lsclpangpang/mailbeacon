@@ -276,6 +276,15 @@ pub(super) fn init(conn: &Connection) -> Result<bool> {
     Ok(!fts_ready)
 }
 
+/// 为 SQLite FTS5 `trigram` 构造安全的字面短语查询；不足 3 个 Unicode 字符或含 NUL 字节时返回 `None`，
+/// 回退至 `instr(haystack, ?)` 以保证 100% 匹配一致性且避免 FTS5 语法错误。
+pub(super) fn fts5_trigram_match_expr(needle: &str) -> Option<String> {
+    if needle.chars().count() < 3 || needle.contains('\0') {
+        return None;
+    }
+    Some(format!("\"{}\"", needle.replace('"', "\"\"")))
+}
+
 fn identity(storage: &str) -> (&str, u64) {
     storage
         .rsplit_once('\u{1f}')
@@ -399,7 +408,9 @@ impl SearchIndex {
         epoch: u64,
     ) -> Result<Option<(String, u32)>> {
         let storage = namespace(account_id, epoch);
-        gmail_all_mail_source_conn(&self.lock(), &storage)
+        let conn = self.read_lock();
+        let tx = conn.unchecked_transaction()?;
+        gmail_all_mail_source_conn(&tx, &storage)
     }
 
     /// 供虚拟视图（`__starred`、`__unread`）直接基于本地 SQLite 快照聚合返回列表与对应的 `flags_revision`。
@@ -411,81 +422,132 @@ impl SearchIndex {
         view: &str,
         folders: &[imap::Folder],
     ) -> Result<Option<(Vec<Summary>, u64)>> {
+        enum RawVirtual {
+            Full(Vec<(String, String, u32, u32, i64)>, u64),
+            InboxUnread(u32, Vec<(String, u32, i64)>, u64),
+        }
         let storage = namespace(account_id, epoch);
-        let flags_revs = self.flags_revisions.lock().unwrap();
-        let _structural_revs = self.revisions.lock().unwrap();
-        let conn = self.lock();
-        match view {
-            "__starred" => {
-                if let Some((all_mail, uv)) = gmail_all_mail_source_conn(&conn, &storage)? {
-                    let rev = flags_revs
-                        .get(&(storage.clone(), all_mail.clone()))
-                        .copied()
-                        .unwrap_or(0);
-                    let mut stmt = conn.prepare(
-                        "SELECT COALESCE(inbox.summary, i.summary),
-                                COALESCE(inbox.folder, i.folder),
-                                COALESCE(inbox.uid_validity, i.uid_validity),
-                                COALESCE(inbox.uid, i.uid),
-                                COALESCE(inbox.date, i.date)
-                         FROM mail_index i
-                         LEFT JOIN mail_index inbox
-                           ON inbox.account_id = i.account_id
-                          AND upper(inbox.folder) = 'INBOX'
-                          AND inbox.uid_validity > 0
-                          AND i.gm_msgid != ''
-                          AND inbox.gm_msgid != ''
-                          AND inbox.gm_msgid = i.gm_msgid
-                         WHERE i.account_id = ?1
-                           AND i.folder = ?2
-                           AND i.uid_validity = ?3
-                           AND i.flagged = 1
-                         ORDER BY COALESCE(inbox.date, i.date) DESC, i.uid DESC",
-                    )?;
-                    let rows = stmt.query_map(params![storage, all_mail, uv], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, u32>(2)?,
-                            r.get::<_, u32>(3)?,
-                            r.get::<_, i64>(4)?,
-                        ))
-                    })?;
-                    let mut items = Vec::new();
-                    for row in rows {
-                        let (json, folder, row_uv, uid, date) = row?;
-                        if let Ok(mut s) = serde_json::from_str::<Summary>(&json) {
-                            stamp(&mut s, &storage, row_uv);
-                            s.folder = folder;
-                            s.uid = uid;
-                            s.date = date;
-                            items.push(s);
+        let raw = {
+            // Respect lock order: flags_revisions -> revisions -> read_conn;
+            // 单次只读事务内共享同一 WAL 快照，释放全部锁后再做 serde 反序列化。
+            let flags_revs = self.flags_revisions.lock().unwrap();
+            let _structural_revs = self.revisions.lock().unwrap();
+            let conn = self.read_lock();
+            let tx = conn.unchecked_transaction()?;
+            let conn: &Connection = &tx;
+            match view {
+                "__starred" => {
+                    if let Some((all_mail, uv)) = gmail_all_mail_source_conn(conn, &storage)? {
+                        let rev = flags_revs
+                            .get(&(storage.clone(), all_mail.clone()))
+                            .copied()
+                            .unwrap_or(0);
+                        let mut stmt = conn.prepare_cached(
+                            "SELECT COALESCE(inbox.summary, i.summary),
+                                    COALESCE(inbox.folder, i.folder),
+                                    COALESCE(inbox.uid_validity, i.uid_validity),
+                                    COALESCE(inbox.uid, i.uid),
+                                    COALESCE(inbox.date, i.date)
+                             FROM mail_index i
+                             LEFT JOIN mail_index inbox
+                               ON inbox.account_id = i.account_id
+                              AND upper(inbox.folder) = 'INBOX'
+                              AND inbox.uid_validity > 0
+                              AND i.gm_msgid != ''
+                              AND inbox.gm_msgid != ''
+                              AND inbox.gm_msgid = i.gm_msgid
+                             WHERE i.account_id = ?1
+                               AND i.folder = ?2
+                               AND i.uid_validity = ?3
+                               AND i.seen IN (0, 1)
+                               AND i.flagged = 1
+                             ORDER BY COALESCE(inbox.date, i.date) DESC, i.uid DESC",
+                        )?;
+                        let rows = stmt
+                            .query_map(params![storage, all_mail, uv], |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, u32>(2)?,
+                                    r.get::<_, u32>(3)?,
+                                    r.get::<_, i64>(4)?,
+                                ))
+                            })?
+                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                        Some(RawVirtual::Full(rows, rev))
+                    } else {
+                        let candidates: Vec<&str> = folders
+                            .iter()
+                            .filter(|f| {
+                                !matches!(
+                                    f.role.as_str(),
+                                    "trash" | "junk" | "outbox" | "local-drafts" | "starred"
+                                )
+                            })
+                            .map(|f| f.path.as_str())
+                            .collect();
+                        if candidates.is_empty() {
+                            None
+                        } else {
+                            let mut max_rev = 0u64;
+                            let mut clauses = Vec::with_capacity(candidates.len());
+                            let mut values: Vec<rusqlite::types::Value> =
+                                Vec::with_capacity(candidates.len() * 3);
+                            let mut meta_stmt = conn.prepare_cached(
+                                "SELECT uid_validity, complete != 0, total, indexed FROM mail_index_meta WHERE account_id=?1 AND folder=?2",
+                            )?;
+                            for &folder in &candidates {
+                                let meta: Option<(u32, bool, u32, u32)> = meta_stmt
+                                    .query_row(params![storage, folder], |r| {
+                                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                                    })
+                                    .optional()?;
+                                let Some((uv, complete, total, indexed)) = meta else {
+                                    return Ok(None);
+                                };
+                                if uv == 0 || !(complete || (total > 0 && indexed == total)) {
+                                    return Ok(None);
+                                }
+                                max_rev = max_rev.max(
+                                    flags_revs
+                                        .get(&(storage.clone(), folder.to_string()))
+                                        .copied()
+                                        .unwrap_or(0),
+                                );
+                                clauses.push(
+                                    "(account_id=? AND folder=? AND uid_validity=? AND seen IN (0, 1) AND flagged = 1)",
+                                );
+                                values.push(storage.clone().into());
+                                values.push(folder.to_string().into());
+                                values.push((uv as i64).into());
+                            }
+                            let sql = format!(
+                                "SELECT summary, folder, uid_validity, uid, date FROM mail_index
+                                 WHERE {}
+                                 ORDER BY date DESC, folder, uid DESC",
+                                clauses.join(" OR ")
+                            );
+                            let mut stmt = conn.prepare(&sql)?;
+                            let rows = stmt
+                                .query_map(rusqlite::params_from_iter(values), |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, String>(1)?,
+                                        r.get::<_, u32>(2)?,
+                                        r.get::<_, u32>(3)?,
+                                        r.get::<_, i64>(4)?,
+                                    ))
+                                })?
+                                .collect::<rusqlite::Result<Vec<_>>>()?;
+                            Some(RawVirtual::Full(rows, max_rev))
                         }
                     }
-                    return Ok(Some((items, rev)));
                 }
-                let candidates: Vec<&str> = folders
-                    .iter()
-                    .filter(|f| {
-                        !matches!(
-                            f.role.as_str(),
-                            "trash" | "junk" | "outbox" | "local-drafts" | "starred"
-                        )
-                    })
-                    .map(|f| f.path.as_str())
-                    .collect();
-                if candidates.is_empty() {
-                    return Ok(None);
-                }
-                let mut max_rev = 0u64;
-                let mut clauses = Vec::with_capacity(candidates.len());
-                let mut values: Vec<rusqlite::types::Value> =
-                    Vec::with_capacity(candidates.len() * 3);
-                for &folder in &candidates {
+                "__unread" => {
                     let meta: Option<(u32, bool, u32, u32)> = conn
                         .query_row(
-                            "SELECT uid_validity, complete != 0, total, indexed FROM mail_index_meta WHERE account_id=?1 AND folder=?2",
-                            params![storage, folder],
+                            "SELECT uid_validity, complete != 0, total, indexed FROM mail_index_meta WHERE account_id=?1 AND folder='INBOX'",
+                            [&storage],
                             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                         )
                         .optional()?;
@@ -495,79 +557,48 @@ impl SearchIndex {
                     if uv == 0 || !(complete || (total > 0 && indexed == total)) {
                         return Ok(None);
                     }
-                    max_rev = max_rev.max(
-                        flags_revs
-                            .get(&(storage.clone(), folder.to_string()))
-                            .copied()
-                            .unwrap_or(0),
-                    );
-                    clauses.push("(account_id=? AND folder=? AND uid_validity=?)");
-                    values.push(storage.clone().into());
-                    values.push(folder.to_string().into());
-                    values.push((uv as i64).into());
+                    let rev = flags_revs
+                        .get(&(storage.clone(), "INBOX".into()))
+                        .copied()
+                        .unwrap_or(0);
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT summary, uid, date FROM mail_index
+                         WHERE account_id=?1 AND folder='INBOX' AND uid_validity=?2 AND seen=0
+                         ORDER BY date DESC, uid DESC",
+                    )?;
+                    let rows = stmt
+                        .query_map(params![storage, uv], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, u32>(1)?,
+                                r.get::<_, i64>(2)?,
+                            ))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Some(RawVirtual::InboxUnread(uv, rows, rev))
                 }
-                let sql = format!(
-                    "SELECT summary, folder, uid_validity, uid, date FROM mail_index
-                     WHERE ({}) AND flagged = 1
-                     ORDER BY date DESC, folder, uid DESC",
-                    clauses.join(" OR ")
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt.query_map(rusqlite::params_from_iter(values), |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, u32>(2)?,
-                        r.get::<_, u32>(3)?,
-                        r.get::<_, i64>(4)?,
-                    ))
-                })?;
-                let mut items = Vec::new();
-                for row in rows {
-                    let (json, folder, uv, uid, date) = row?;
+                _ => None,
+            }
+        };
+
+        match raw {
+            None => Ok(None),
+            Some(RawVirtual::Full(rows, rev)) => {
+                let mut items = Vec::with_capacity(rows.len());
+                for (json, folder, row_uv, uid, date) in rows {
                     if let Ok(mut s) = serde_json::from_str::<Summary>(&json) {
-                        stamp(&mut s, &storage, uv);
+                        stamp(&mut s, &storage, row_uv);
                         s.folder = folder;
                         s.uid = uid;
                         s.date = date;
                         items.push(s);
                     }
                 }
-                Ok(Some((items, max_rev)))
+                Ok(Some((items, rev)))
             }
-            "__unread" => {
-                let meta: Option<(u32, bool, u32, u32)> = conn
-                    .query_row(
-                        "SELECT uid_validity, complete != 0, total, indexed FROM mail_index_meta WHERE account_id=?1 AND folder='INBOX'",
-                        [&storage],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                    )
-                    .optional()?;
-                let Some((uv, complete, total, indexed)) = meta else {
-                    return Ok(None);
-                };
-                if uv == 0 || !(complete || (total > 0 && indexed == total)) {
-                    return Ok(None);
-                }
-                let rev = flags_revs
-                    .get(&(storage.clone(), "INBOX".into()))
-                    .copied()
-                    .unwrap_or(0);
-                let mut stmt = conn.prepare(
-                    "SELECT summary, uid, date FROM mail_index
-                     WHERE account_id=?1 AND folder='INBOX' AND uid_validity=?2 AND seen=0
-                     ORDER BY date DESC, uid DESC",
-                )?;
-                let rows = stmt.query_map(params![storage, uv], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, u32>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                })?;
-                let mut items = Vec::new();
-                for row in rows {
-                    let (json, uid, date) = row?;
+            Some(RawVirtual::InboxUnread(uv, rows, rev)) => {
+                let mut items = Vec::with_capacity(rows.len());
+                for (json, uid, date) in rows {
                     if let Ok(mut s) = serde_json::from_str::<Summary>(&json) {
                         stamp(&mut s, &storage, uv);
                         s.folder = "INBOX".into();
@@ -578,13 +609,12 @@ impl SearchIndex {
                 }
                 Ok(Some((items, rev)))
             }
-            _ => Ok(None),
         }
     }
 
     /// Persist the proven generation without claiming that a partial list is complete.
     pub fn has_folder_catalog(&self, account: &str, epoch: u64) -> Result<bool> {
-        Ok(self.lock().query_row(
+        Ok(self.read_lock().query_row(
             "SELECT EXISTS(SELECT 1 FROM mail_folder_snapshot WHERE account_id=?1)",
             [namespace(account, epoch)],
             |r| r.get(0),
@@ -614,7 +644,7 @@ impl SearchIndex {
     pub fn snapshot_summary(&self, source: &MessageRef) -> Result<Summary> {
         source.validate()?;
         let key = namespace(&source.account_id, source.receive_epoch);
-        let raw: Option<String> = self.lock().query_row("SELECT i.summary FROM mail_index i JOIN mail_index_meta m ON i.account_id=m.account_id AND i.folder=m.folder AND i.uid_validity=m.uid_validity WHERE i.account_id=?1 AND i.folder=?2 AND i.uid_validity=?3 AND i.uid=?4", params![key,source.folder,source.uid_validity,source.uid], |row| row.get(0)).optional()?;
+        let raw: Option<String> = self.read_lock().query_row("SELECT i.summary FROM mail_index i JOIN mail_index_meta m ON i.account_id=m.account_id AND i.folder=m.folder AND i.uid_validity=m.uid_validity WHERE i.account_id=?1 AND i.folder=?2 AND i.uid_validity=?3 AND i.uid=?4", params![key,source.folder,source.uid_validity,source.uid], |row| row.get(0)).optional()?;
         let mut summary: Summary =
             serde_json::from_str(&raw.ok_or_else(|| {
                 anyhow::anyhow!("该邮件的本地快照身份无法确认，请联网刷新后重试")
@@ -629,8 +659,8 @@ impl SearchIndex {
         limit: usize,
     ) -> Result<Vec<MessageRef>> {
         let key = namespace(&target.account_id, target.receive_epoch);
-        let conn = self.lock();
-        let mut stmt=conn.prepare("SELECT i.uid,i.uid_validity FROM mail_index i JOIN mail_index_meta m ON i.account_id=m.account_id AND i.folder=m.folder AND i.uid_validity=m.uid_validity WHERE i.account_id=?1 AND i.folder=?2 AND i.uid_validity>0 AND i.body_coverage!='full' ORDER BY i.local_checked ASC,i.date DESC,i.uid DESC LIMIT ?3")?;
+        let conn = self.read_lock();
+        let mut stmt=conn.prepare_cached("SELECT i.uid,i.uid_validity FROM mail_index i JOIN mail_index_meta m ON i.account_id=m.account_id AND i.folder=m.folder AND i.uid_validity=m.uid_validity WHERE i.account_id=?1 AND i.folder=?2 AND i.uid_validity>0 AND i.body_coverage!='full' ORDER BY i.local_checked ASC,i.date DESC,i.uid DESC LIMIT ?3")?;
         Ok(stmt
             .query_map(params![key, target.folder, limit as i64], |r| {
                 Ok(MessageRef {
@@ -677,8 +707,10 @@ impl SearchIndex {
     /// Return folder metadata without contacting the server, including partially indexed folders.
     pub fn saved_folders(&self, account_id: &str, epoch: u64) -> Result<Vec<imap::Folder>> {
         let key = namespace(account_id, epoch);
-        let conn = self.lock();
-        let mut stmt = conn.prepare(
+        let conn = self.read_lock();
+        let tx = conn.unchecked_transaction()?;
+        let conn: &Connection = &tx;
+        let mut stmt = conn.prepare_cached(
             "SELECT folder,name,role FROM mail_folder_snapshot WHERE account_id=?1 ORDER BY folder",
         )?;
         let mut rows = stmt
@@ -690,7 +722,9 @@ impl SearchIndex {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut stmt=conn.prepare("SELECT folder FROM mail_index_meta WHERE account_id=?1 AND uid_validity>0 ORDER BY folder")?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT folder FROM mail_index_meta WHERE account_id=?1 AND uid_validity>0 ORDER BY folder",
+        )?;
         for folder in stmt.query_map([&key], |r| r.get::<_, String>(0))? {
             let folder = folder?;
             if !rows.iter().any(|f| f.path == folder) {
@@ -1050,7 +1084,10 @@ impl SearchIndex {
                 error: None,
                 flags_revision: Some(folder_flags_rev),
             });
-            clauses.push("(account_id=? AND folder=? AND uid_validity=?)".to_string());
+            clauses.push(
+                "(mail_index.account_id=? AND mail_index.folder=? AND mail_index.uid_validity=?)"
+                    .to_string(),
+            );
             values.extend([
                 key.into(),
                 target.folder.clone().into(),
@@ -1077,37 +1114,36 @@ impl SearchIndex {
         }
         let mut filter_sql = format!("WHERE ({})", clauses.join(" OR "));
         if !normalized.query.is_empty() {
-            if normalized.query.chars().count() >= 3 {
-                let escaped = format!("\"{}\"", normalized.query.replace('"', "\"\""));
+            if let Some(escaped) = fts5_trigram_match_expr(&normalized.query) {
                 filter_sql.push_str(
-                    " AND mail_index.rowid IN (SELECT rowid FROM mail_index_fts WHERE mail_index_fts MATCH ?) AND instr(haystack,?)>0",
+                    " AND mail_index.rowid IN (SELECT rowid FROM mail_index_fts WHERE mail_index_fts MATCH ?) AND instr(mail_index.haystack,?)>0",
                 );
                 values.push(escaped.into());
                 values.push(normalized.query.clone().into());
             } else {
-                filter_sql.push_str(" AND instr(haystack,?)>0");
+                filter_sql.push_str(" AND instr(mail_index.haystack,?)>0");
                 values.push(normalized.query.clone().into());
             }
         }
         if normalized.unread_only {
-            filter_sql.push_str(" AND seen=0");
+            filter_sql.push_str(" AND mail_index.seen=0");
         }
         if normalized.flagged_only {
-            filter_sql.push_str(" AND flagged=1");
+            filter_sql.push_str(" AND mail_index.flagged=1");
         }
         if normalized.attachment_only {
-            filter_sql.push_str(" AND json_extract(summary,'$.attachment')=1");
+            filter_sql.push_str(" AND json_extract(mail_index.summary,'$.attachment')=1");
         }
         if !normalized.sender.trim().is_empty() {
-            filter_sql.push_str(" AND instr(lower(json_extract(summary,'$.fromName')||' '||json_extract(summary,'$.fromAddr')),?)>0");
+            filter_sql.push_str(" AND instr(lower(json_extract(mail_index.summary,'$.fromName')||' '||json_extract(mail_index.summary,'$.fromAddr')),?)>0");
             values.push(normalized.sender.trim().to_lowercase().into());
         }
         if let Some(date) = normalized.after {
-            filter_sql.push_str(" AND date>=?");
+            filter_sql.push_str(" AND mail_index.date>=?");
             values.push(date.into());
         }
         if let Some(date) = normalized.before {
-            filter_sql.push_str(" AND date<?");
+            filter_sql.push_str(" AND mail_index.date<?");
             values.push(date.into());
         }
         let order_clause = if normalized.sort == "dateAsc" {
@@ -1117,26 +1153,29 @@ impl SearchIndex {
         };
         let sql = format!(
             "WITH matched AS (
-                SELECT summary, account_id, folder, uid_validity, uid, date,
+                SELECT mail_index.summary AS summary,
+                       mail_index.account_id AS account_id,
+                       mail_index.folder AS folder,
+                       mail_index.uid_validity AS uid_validity,
+                       mail_index.uid AS uid,
+                       mail_index.date AS date,
                        ROW_NUMBER() OVER (
-                           PARTITION BY account_id,
-                               CASE WHEN gm_msgid != '' THEN 'gm:' || gm_msgid
-                                    ELSE 'raw:' || folder || char(31) || uid_validity || char(31) || uid
+                           PARTITION BY mail_index.account_id,
+                               CASE WHEN mail_index.gm_msgid != '' THEN 'gm:' || mail_index.gm_msgid
+                                    ELSE 'raw:' || mail_index.folder || char(31) || mail_index.uid_validity || char(31) || mail_index.uid
                                END
                            ORDER BY
                                CASE
-                                   WHEN upper(folder) = 'INBOX' THEN 0
-                                   WHEN EXISTS (
-                                       SELECT 1 FROM mail_folder_snapshot fs
-                                       WHERE fs.account_id = mail_index.account_id
-                                         AND fs.folder = mail_index.folder
-                                         AND fs.role = 'all'
-                                   ) THEN 1
+                                   WHEN upper(mail_index.folder) = 'INBOX' THEN 0
+                                   WHEN fs.role = 'all' THEN 1
                                    ELSE 2
                                END ASC,
-                               uid DESC
+                               mail_index.uid DESC
                        ) AS rn
                 FROM mail_index
+                LEFT JOIN mail_folder_snapshot fs
+                  ON fs.account_id = mail_index.account_id
+                 AND fs.folder = mail_index.folder
                 {filter_sql}
             )
             SELECT summary, account_id, uid_validity
@@ -1253,7 +1292,7 @@ impl SearchIndex {
     }
     /// Validate a folder against the last successful LIST, without adding stale index folders.
     pub fn catalog_contains(&self, target: &SearchTarget) -> Result<bool> {
-        Ok(self.lock().query_row(
+        Ok(self.read_lock().query_row(
             "SELECT EXISTS(SELECT 1 FROM mail_folder_snapshot WHERE account_id=?1 AND folder=?2)",
             params![
                 namespace(&target.account_id, target.receive_epoch),
@@ -1264,8 +1303,8 @@ impl SearchIndex {
     }
     /// Return only folders from the last successful LIST, excluding stale indexed folders.
     pub fn catalog_folders(&self, account: &str, epoch: u64) -> Result<Vec<imap::Folder>> {
-        let conn = self.lock();
-        let mut stmt = conn.prepare(
+        let conn = self.read_lock();
+        let mut stmt = conn.prepare_cached(
             "SELECT folder,name,role FROM mail_folder_snapshot WHERE account_id=?1 ORDER BY folder",
         )?;
         Ok(stmt
@@ -1283,7 +1322,9 @@ impl SearchIndex {
         &self,
         input: &crate::attachment_index::Query,
     ) -> Result<crate::attachment_index::Page> {
-        crate::attachment_index::query(&self.read_lock(), input)
+        let conn = self.read_lock();
+        let tx = conn.unchecked_transaction()?;
+        crate::attachment_index::query(&tx, input)
     }
     /// Incrementally index already-obtained complete MIME without touching server flags.
     pub fn index_attachments(&self, source: &MessageRef, raw: &[u8]) -> Result<()> {

@@ -1153,3 +1153,688 @@ fn upsert_summaries_noop_writes_zero_fts_or_wal_changes_while_real_changes_updat
         .execute("INSERT INTO mail_index_fts(mail_index_fts) VALUES('integrity-check')", [])
         .unwrap();
 }
+
+#[test]
+fn listed_virtual_starred_uses_flags_view_and_gm_msgid_with_exact_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = SearchIndex::open(&dir.path().join("local.db")).unwrap();
+
+    // 1. Gmail account: starred messages with seen=0 and seen=1, INBOX sibling override + archived All Mail
+    let gm_folders = vec![
+        crate::imap::Folder {
+            path: "INBOX".into(),
+            name: "收件箱".into(),
+            role: "inbox".into(),
+        },
+        crate::imap::Folder {
+            path: "[Gmail]/All Mail".into(),
+            name: "所有邮件".into(),
+            role: "all".into(),
+        },
+    ];
+    index.save_folders("g", 1, &gm_folders).unwrap();
+    let gm_storage = crate::mail_ref::namespace("g", 1);
+    index.record_snapshot(&gm_storage, "INBOX", 7).unwrap();
+    index
+        .record_snapshot(&gm_storage, "[Gmail]/All Mail", 9)
+        .unwrap();
+    let mk_gm = |folder: &str, uv: u32, uid: u32, date: i64, seen: bool, flagged: bool, gm: &str| {
+        Summary {
+            account_id: "g".into(),
+            receive_epoch: 1,
+            uid_validity: uv,
+            folder: folder.into(),
+            uid,
+            date,
+            subject: format!("gm-{folder}-{uid}"),
+            seen,
+            flagged,
+            gm_msgid: Some(gm.into()),
+            gm_labels: if flagged {
+                vec!["\\Starred".into()]
+            } else {
+                vec![]
+            },
+            ..Default::default()
+        }
+    };
+    index
+        .upsert_summaries(
+            &gm_storage,
+            "INBOX",
+            7,
+            &[mk_gm("INBOX", 7, 11, 1500, false, true, "1001")],
+        )
+        .unwrap();
+    index
+        .save_meta(&gm_storage, "INBOX", 7, true, 1, 1, 0)
+        .unwrap();
+    index
+        .upsert_summaries(
+            &gm_storage,
+            "[Gmail]/All Mail",
+            9,
+            &[
+                mk_gm("[Gmail]/All Mail", 9, 101, 1000, false, true, "1001"),
+                mk_gm("[Gmail]/All Mail", 9, 102, 2000, true, true, "1002"),
+                mk_gm("[Gmail]/All Mail", 9, 103, 3000, false, false, "1003"),
+                mk_gm("[Gmail]/All Mail", 9, 104, 4000, true, false, "1004"),
+            ],
+        )
+        .unwrap();
+    index
+        .save_meta(&gm_storage, "[Gmail]/All Mail", 9, true, 4, 4, 0)
+        .unwrap();
+
+    let (gm_starred, _) = index
+        .listed_virtual("g", 1, "__starred", &gm_folders)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        gm_starred
+            .iter()
+            .map(|m| (m.folder.as_str(), m.uid, m.seen, m.flagged))
+            .collect::<Vec<_>>(),
+        vec![
+            ("[Gmail]/All Mail", 102, true, true),
+            ("INBOX", 11, false, true),
+        ],
+        "Gmail __starred must return both seen=0 and seen=1 starred rows and prefer INBOX sibling"
+    );
+
+    // 2. Non-Gmail multi-folder account: INBOX + Archive included; Trash + Junk excluded
+    let std_folders = vec![
+        crate::imap::Folder {
+            path: "INBOX".into(),
+            name: "收件箱".into(),
+            role: "inbox".into(),
+        },
+        crate::imap::Folder {
+            path: "Archive".into(),
+            name: "归档".into(),
+            role: "archive".into(),
+        },
+        crate::imap::Folder {
+            path: "Trash".into(),
+            name: "已删除".into(),
+            role: "trash".into(),
+        },
+        crate::imap::Folder {
+            path: "Junk".into(),
+            name: "垃圾邮件".into(),
+            role: "junk".into(),
+        },
+    ];
+    index.save_folders("std", 1, &std_folders).unwrap();
+    let std_storage = crate::mail_ref::namespace("std", 1);
+    let mk_std = |folder: &str, uid: u32, date: i64, seen: bool, flagged: bool| Summary {
+        account_id: "std".into(),
+        receive_epoch: 1,
+        uid_validity: 7,
+        folder: folder.into(),
+        uid,
+        date,
+        subject: format!("std-{folder}-{uid}"),
+        seen,
+        flagged,
+        ..Default::default()
+    };
+    for (folder, rows) in [
+        (
+            "INBOX",
+            vec![
+                mk_std("INBOX", 1, 100, false, true),
+                mk_std("INBOX", 2, 300, true, true),
+                mk_std("INBOX", 3, 400, false, false),
+            ],
+        ),
+        (
+            "Archive",
+            vec![
+                mk_std("Archive", 4, 200, true, true),
+                mk_std("Archive", 5, 500, true, false),
+            ],
+        ),
+        ("Trash", vec![mk_std("Trash", 6, 900, false, true)]),
+        ("Junk", vec![mk_std("Junk", 7, 950, false, true)]),
+    ] {
+        let len = rows.len() as u32;
+        index.record_snapshot(&std_storage, folder, 7).unwrap();
+        index.upsert_summaries(&std_storage, folder, 7, &rows).unwrap();
+        index
+            .save_meta(&std_storage, folder, 7, true, len, len, 0)
+            .unwrap();
+    }
+
+    let (std_starred, _) = index
+        .listed_virtual("std", 1, "__starred", &std_folders)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        std_starred
+            .iter()
+            .map(|m| (m.folder.as_str(), m.uid, m.seen, m.flagged))
+            .collect::<Vec<_>>(),
+        vec![
+            ("INBOX", 2, true, true),
+            ("Archive", 4, true, true),
+            ("INBOX", 1, false, true),
+        ],
+        "Non-Gmail __starred must return seen=0 and seen=1 starred rows across eligible folders only"
+    );
+
+    // 3. EQP checks for both Gmail and non-Gmail __starred queries
+    let conn = index.read_lock();
+    let gmail_plan: Vec<String> = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT COALESCE(inbox.summary, i.summary),
+                    COALESCE(inbox.folder, i.folder),
+                    COALESCE(inbox.uid_validity, i.uid_validity),
+                    COALESCE(inbox.uid, i.uid),
+                    COALESCE(inbox.date, i.date)
+             FROM mail_index i
+             LEFT JOIN mail_index inbox
+               ON inbox.account_id = i.account_id
+              AND upper(inbox.folder) = 'INBOX'
+              AND inbox.uid_validity > 0
+              AND i.gm_msgid != ''
+              AND inbox.gm_msgid != ''
+              AND inbox.gm_msgid = i.gm_msgid
+             WHERE i.account_id = ?1
+               AND i.folder = ?2
+               AND i.uid_validity = ?3
+               AND i.seen IN (0, 1)
+               AND i.flagged = 1
+             ORDER BY COALESCE(inbox.date, i.date) DESC, i.uid DESC",
+        )
+        .unwrap()
+        .query_map(params![gm_storage, "[Gmail]/All Mail", 9u32], |r| {
+            r.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let gmail_joined = gmail_plan.join("\n");
+    assert!(
+        gmail_joined.contains("USING INDEX mail_index_flags_view")
+            && gmail_joined.contains("seen=?")
+            && gmail_joined.contains("flagged=?"),
+        "Gmail __starred must skip-scan mail_index_flags_view on (seen, flagged), got:\n{gmail_joined}"
+    );
+    assert!(
+        gmail_joined.contains("USING INDEX mail_index_gm_msgid"),
+        "Gmail __starred LEFT JOIN must use mail_index_gm_msgid, got:\n{gmail_joined}"
+    );
+
+    let std_plan: Vec<String> = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT summary, folder, uid_validity, uid, date FROM mail_index
+             WHERE (account_id=?1 AND folder=?2 AND uid_validity=?3 AND seen IN (0, 1) AND flagged = 1)
+                OR (account_id=?4 AND folder=?5 AND uid_validity=?6 AND seen IN (0, 1) AND flagged = 1)
+             ORDER BY date DESC, folder, uid DESC",
+        )
+        .unwrap()
+        .query_map(
+            params![std_storage, "INBOX", 7u32, std_storage, "Archive", 7u32],
+            |r| r.get::<_, String>(3),
+        )
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let std_joined = std_plan.join("\n");
+    assert!(
+        std_joined.contains("USING INDEX mail_index_flags_view")
+            && std_joined.contains("seen=?")
+            && std_joined.contains("flagged=?"),
+        "Non-Gmail __starred must use mail_index_flags_view skip-scan, got:\n{std_joined}"
+    );
+}
+
+#[test]
+fn search_page_and_attachment_page_left_join_folder_snapshot_ordering_parity_and_eqp() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = SearchIndex::open(&dir.path().join("local.db")).unwrap();
+
+    // Save folder catalog with inbox, all, other, trash, junk — deliberately omitting "Unlisted"
+    index
+        .save_folders(
+            "g",
+            1,
+            &[
+                crate::imap::Folder {
+                    path: "INBOX".into(),
+                    name: "收件箱".into(),
+                    role: "inbox".into(),
+                },
+                crate::imap::Folder {
+                    path: "[Gmail]/All Mail".into(),
+                    name: "所有邮件".into(),
+                    role: "all".into(),
+                },
+                crate::imap::Folder {
+                    path: "Work".into(),
+                    name: "Work".into(),
+                    role: "other".into(),
+                },
+                crate::imap::Folder {
+                    path: "[Gmail]/Trash".into(),
+                    name: "已删除".into(),
+                    role: "trash".into(),
+                },
+                crate::imap::Folder {
+                    path: "[Gmail]/Spam".into(),
+                    name: "垃圾邮件".into(),
+                    role: "junk".into(),
+                },
+            ],
+        )
+        .unwrap();
+
+    let raw_for = |token: &str| {
+        format!(
+            "From: s@example.test\r\nSubject: {token}\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\n{token} body\r\n--b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename={token}.pdf\r\n\r\n%PDF-1.4 {token}\r\n--b--\r\n"
+        )
+        .into_bytes()
+    };
+
+    let seed_copy = |acct: &str, folder: &str, uid: u32, date: i64, token: &str, gm: Option<&str>| {
+        let mut s = seeded(acct, 1, folder, uid, date, token);
+        s.gm_msgid = gm.map(str::to_string);
+        s.attachment = true;
+        insert(&index, &s);
+        let raw = raw_for(token);
+        index.index_full_body(&s.message_ref().unwrap(), &raw).unwrap();
+    };
+
+    // Group A: INBOX (lowest UID 10) vs All Mail / Work / Trash / Spam / Unlisted (missing snapshot) -> INBOX wins
+    for (folder, uid) in [
+        ("INBOX", 10),
+        ("[Gmail]/All Mail", 500),
+        ("Work", 600),
+        ("[Gmail]/Trash", 700),
+        ("[Gmail]/Spam", 800),
+        ("Unlisted", 900),
+    ] {
+        seed_copy("g", folder, uid, 5000, "token-group-a", Some("gm-a"));
+    }
+
+    // Group B: No INBOX; All Mail (lowest UID 20) vs Work / Trash / Spam / Unlisted -> All Mail wins
+    for (folder, uid) in [
+        ("[Gmail]/All Mail", 20),
+        ("Work", 601),
+        ("[Gmail]/Trash", 701),
+        ("[Gmail]/Spam", 801),
+        ("Unlisted", 901),
+    ] {
+        seed_copy("g", folder, uid, 4000, "token-group-b", Some("gm-b"));
+    }
+
+    // Group C: Only rank-2 folders (Work, Trash, Spam, Unlisted) -> highest UID (Trash 702) wins
+    for (folder, uid) in [
+        ("Work", 30),
+        ("[Gmail]/Trash", 702),
+        ("[Gmail]/Spam", 40),
+        ("Unlisted", 50),
+    ] {
+        seed_copy("g", folder, uid, 3000, "token-group-c", Some("gm-c"));
+    }
+
+    // Group D: Only rank-2 folders where missing snapshot row (Unlisted 950) has highest UID -> Unlisted wins
+    for (folder, uid) in [
+        ("Work", 45),
+        ("[Gmail]/Trash", 35),
+        ("[Gmail]/Spam", 25),
+        ("Unlisted", 950),
+    ] {
+        seed_copy("g", folder, uid, 2000, "token-group-d", Some("gm-d"));
+    }
+
+    // Group E: Non-Gmail (gm_msgid='') across INBOX, Work, Trash, Unlisted -> ALL 4 retained
+    for (folder, uid) in [
+        ("INBOX", 11),
+        ("Work", 31),
+        ("[Gmail]/Trash", 703),
+        ("Unlisted", 951),
+    ] {
+        seed_copy("g", folder, uid, 1000, "token-group-e", None);
+    }
+
+    let all_targets = vec![
+        target("g", 1, "INBOX"),
+        target("g", 1, "[Gmail]/All Mail"),
+        target("g", 1, "Work"),
+        target("g", 1, "[Gmail]/Trash"),
+        target("g", 1, "[Gmail]/Spam"),
+        target("g", 1, "Unlisted"),
+    ];
+
+    let search = index
+        .search_page(&SearchRequest {
+            query: "token-group-".into(),
+            targets: all_targets.clone(),
+            page_size: 50,
+            ..Default::default()
+        })
+        .unwrap();
+    let search_winners: Vec<(String, String, u32)> = search
+        .items
+        .iter()
+        .map(|m| (m.subject.clone(), m.folder.clone(), m.uid))
+        .collect();
+    assert_eq!(
+        search_winners,
+        vec![
+            ("token-group-a".into(), "INBOX".into(), 10),
+            ("token-group-b".into(), "[Gmail]/All Mail".into(), 20),
+            ("token-group-c".into(), "[Gmail]/Trash".into(), 702),
+            ("token-group-d".into(), "Unlisted".into(), 950),
+            ("token-group-e".into(), "INBOX".into(), 11),
+            ("token-group-e".into(), "Unlisted".into(), 951),
+            ("token-group-e".into(), "Work".into(), 31),
+            ("token-group-e".into(), "[Gmail]/Trash".into(), 703),
+        ]
+    );
+
+    let att = index
+        .attachment_page(&crate::attachment_index::Query {
+            query: "token-group-".into(),
+            targets: all_targets,
+            page_size: 50,
+            ..Default::default()
+        })
+        .unwrap();
+    let att_winners: Vec<(String, String, u32)> = att
+        .items
+        .iter()
+        .map(|i| {
+            (
+                i.filename.clone(),
+                i.reference.source.folder.clone(),
+                i.reference.source.uid,
+            )
+        })
+        .collect();
+    assert_eq!(
+        att_winners,
+        vec![
+            ("token-group-a.pdf".into(), "INBOX".into(), 10),
+            ("token-group-b.pdf".into(), "[Gmail]/All Mail".into(), 20),
+            ("token-group-c.pdf".into(), "[Gmail]/Trash".into(), 702),
+            ("token-group-d.pdf".into(), "Unlisted".into(), 950),
+            ("token-group-e.pdf".into(), "INBOX".into(), 11),
+            ("token-group-e.pdf".into(), "Unlisted".into(), 951),
+            ("token-group-e.pdf".into(), "Work".into(), 31),
+            ("token-group-e.pdf".into(), "[Gmail]/Trash".into(), 703),
+        ]
+    );
+
+    // Account g2: INBOX missing from mail_folder_snapshot while All Mail is present -> INBOX still wins rank 0
+    index
+        .save_folders(
+            "g2",
+            1,
+            &[crate::imap::Folder {
+                path: "[Gmail]/All Mail".into(),
+                name: "所有邮件".into(),
+                role: "all".into(),
+            }],
+        )
+        .unwrap();
+    seed_copy("g2", "INBOX", 5, 6000, "token-missing-inbox", Some("gm-f"));
+    seed_copy(
+        "g2",
+        "[Gmail]/All Mail",
+        500,
+        6000,
+        "token-missing-inbox",
+        Some("gm-f"),
+    );
+    let g2_targets = vec![target("g2", 1, "INBOX"), target("g2", 1, "[Gmail]/All Mail")];
+    let g2_search = index
+        .search_page(&SearchRequest {
+            query: "token-missing-inbox".into(),
+            targets: g2_targets.clone(),
+            page_size: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(g2_search.items.len(), 1);
+    assert_eq!(g2_search.items[0].folder, "INBOX");
+    let g2_att = index
+        .attachment_page(&crate::attachment_index::Query {
+            query: "token-missing-inbox".into(),
+            targets: g2_targets,
+            page_size: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(g2_att.items.len(), 1);
+    assert_eq!(g2_att.items[0].reference.source.folder, "INBOX");
+
+    // Verify EQP for search_page & attachment_page has NO correlated subquery and LEFT JOINs mail_folder_snapshot via PK
+    let conn = index.read_lock();
+    let search_plan: Vec<String> = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             WITH matched AS (
+                 SELECT mail_index.summary AS summary,
+                        mail_index.account_id AS account_id,
+                        mail_index.folder AS folder,
+                        mail_index.uid_validity AS uid_validity,
+                        mail_index.uid AS uid,
+                        mail_index.date AS date,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY mail_index.account_id,
+                                CASE WHEN mail_index.gm_msgid != '' THEN 'gm:' || mail_index.gm_msgid
+                                     ELSE 'raw:' || mail_index.folder || char(31) || mail_index.uid_validity || char(31) || mail_index.uid
+                                END
+                            ORDER BY
+                                CASE
+                                    WHEN upper(mail_index.folder) = 'INBOX' THEN 0
+                                    WHEN fs.role = 'all' THEN 1
+                                    ELSE 2
+                                END ASC,
+                                mail_index.uid DESC
+                        ) AS rn
+                 FROM mail_index
+                 LEFT JOIN mail_folder_snapshot fs
+                   ON fs.account_id = mail_index.account_id
+                  AND fs.folder = mail_index.folder
+                 WHERE ((mail_index.account_id=?1 AND mail_index.folder=?2 AND mail_index.uid_validity=?3))
+             )
+             SELECT summary, account_id, uid_validity FROM matched WHERE rn = 1
+             ORDER BY date DESC,account_id,folder,uid_validity,uid DESC LIMIT 20 OFFSET 0",
+        )
+        .unwrap()
+        .query_map(params!["g", "INBOX", 7i64], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let search_joined = search_plan.join("\n");
+    assert!(
+        !search_joined.contains("CORRELATED SCALAR SUBQUERY"),
+        "search_page must not run correlated subquery for folder snapshot, got:\n{search_joined}"
+    );
+    assert!(
+        search_joined.contains("fs USING") && search_joined.contains("mail_folder_snapshot"),
+        "search_page must LEFT JOIN mail_folder_snapshot via index, got:\n{search_joined}"
+    );
+}
+
+#[test]
+fn wave3_pure_reads_use_read_conn_and_consistent_wal_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = std::sync::Arc::new(SearchIndex::open(&dir.path().join("local.db")).unwrap());
+    let folders = vec![
+        crate::imap::Folder {
+            path: "INBOX".into(),
+            name: "收件箱".into(),
+            role: "inbox".into(),
+        },
+        crate::imap::Folder {
+            path: "[Gmail]/All Mail".into(),
+            name: "所有邮件".into(),
+            role: "all".into(),
+        },
+    ];
+    index.save_folders("g", 1, &folders).unwrap();
+    let storage = crate::mail_ref::namespace("g", 1);
+    index.record_snapshot(&storage, "INBOX", 7).unwrap();
+    index
+        .record_snapshot(&storage, "[Gmail]/All Mail", 9)
+        .unwrap();
+
+    let mut inbox_mail = seeded("g", 1, "INBOX", 1, 1000, "committed alpha");
+    inbox_mail.seen = false;
+    inbox_mail.flagged = true;
+    inbox_mail.attachment = true;
+    inbox_mail.gm_msgid = Some("gm-1".into());
+    inbox_mail.gm_labels = vec!["\\Inbox".into(), "\\Starred".into()];
+    let mut all_mail = seeded("g", 1, "[Gmail]/All Mail", 10, 1000, "committed alpha");
+    all_mail.uid_validity = 9;
+    all_mail.seen = false;
+    all_mail.flagged = true;
+    all_mail.attachment = true;
+    all_mail.gm_msgid = Some("gm-1".into());
+    all_mail.gm_labels = vec!["\\Inbox".into(), "\\Starred".into()];
+
+    index
+        .upsert_summaries(&storage, "INBOX", 7, &[inbox_mail.clone()])
+        .unwrap();
+    index
+        .save_meta(&storage, "INBOX", 7, true, 1, 1, 0)
+        .unwrap();
+    index
+        .upsert_summaries(&storage, "[Gmail]/All Mail", 9, &[all_mail.clone()])
+        .unwrap();
+    index
+        .save_meta(&storage, "[Gmail]/All Mail", 9, true, 1, 1, 0)
+        .unwrap();
+    let raw = b"From: s@example.test\r\nSubject: committed alpha\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\ncommitted alpha body\r\n--b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=committed.pdf\r\n\r\n%PDF-1.4\r\n--b--\r\n";
+    index
+        .index_full_body(&inbox_mail.message_ref().unwrap(), raw)
+        .unwrap();
+
+    // Hold the writer lock AND an uncommitted write transaction while invoking all switched pure reads on another thread
+    let mut writer_conn = index.lock();
+    let tx = writer_conn.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO mail_folder_snapshot VALUES(?1,'Uncommitted','Uncommitted','other',1)",
+        [&storage],
+    )
+    .unwrap();
+    let mut pending_mail = seeded("g", 1, "INBOX", 2, 2000, "uncommitted beta");
+    pending_mail.seen = false;
+    pending_mail.flagged = true;
+    tx.execute(
+        "INSERT INTO mail_index(account_id,folder,uid,uid_validity,date,summary,haystack,has_body,encoding_fixed,seen,flagged,message_id,gm_msgid,gm_thrid,gm_labels)
+         VALUES(?1,'INBOX',2,7,2000,?2,'uncommitted beta',0,1,0,1,'','','','')",
+        params![storage, serde_json::to_string(&pending_mail).unwrap()],
+    )
+    .unwrap();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let reader_index = index.clone();
+    let reader_folders = folders.clone();
+    let inbox_ref = inbox_mail.message_ref().unwrap();
+    let reader_storage = storage.clone();
+    let handle = std::thread::spawn(move || {
+        assert_eq!(
+            reader_index
+                .search(&reader_storage, "INBOX", "committed")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            reader_index
+                .search(&reader_storage, "INBOX", "uncommitted")
+                .unwrap()
+                .is_empty(),
+            "read_conn must not observe uncommitted WAL writes"
+        );
+        assert_eq!(
+            reader_index
+                .important_flags_by_folder_hash(&reader_storage)
+                .len(),
+            2
+        );
+        let (starred, _) = reader_index
+            .listed_virtual("g", 1, "__starred", &reader_folders)
+            .unwrap()
+            .unwrap();
+        assert_eq!(starred.len(), 1);
+        let (unread, _) = reader_index
+            .listed_virtual("g", 1, "__unread", &reader_folders)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unread.len(), 1);
+        assert!(reader_index.has_folder_catalog("g", 1).unwrap());
+        assert_eq!(
+            reader_index.snapshot_summary(&inbox_ref).unwrap().subject,
+            "committed alpha"
+        );
+        assert_eq!(
+            reader_index
+                .incomplete_references(&target("g", 1, "[Gmail]/All Mail"), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            !reader_index
+                .saved_folders("g", 1)
+                .unwrap()
+                .iter()
+                .any(|f| f.path == "Uncommitted")
+        );
+        assert!(!reader_index
+            .catalog_contains(&target("g", 1, "Uncommitted"))
+            .unwrap());
+        assert_eq!(reader_index.catalog_folders("g", 1).unwrap().len(), 2);
+        assert_eq!(
+            reader_index.gmail_all_mail_source("g", 1).unwrap(),
+            Some(("[Gmail]/All Mail".into(), 9))
+        );
+        let siblings = reader_index.sibling_sources_by_gm_msgid(&inbox_ref).unwrap();
+        assert_eq!(siblings.len(), 1);
+        assert_eq!(siblings[0].folder, "[Gmail]/All Mail");
+        let att_page = reader_index
+            .attachment_page(&crate::attachment_index::Query {
+                targets: vec![target("g", 1, "INBOX")],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(att_page.items.len(), 1);
+        assert_eq!(att_page.coverage[0].indexed_messages, 1);
+        done_tx.send(()).unwrap();
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("all pure reads must run on read_conn without blocking on writer lock");
+    handle.join().unwrap();
+
+    // Commit and release writer lock -> read_conn immediately sees committed rows
+    tx.commit().unwrap();
+    drop(writer_conn);
+
+    assert_eq!(index.search(&storage, "INBOX", "uncommitted").unwrap().len(), 1);
+    assert!(index.catalog_contains(&target("g", 1, "Uncommitted")).unwrap());
+    assert!(
+        index
+            .saved_folders("g", 1)
+            .unwrap()
+            .iter()
+            .any(|f| f.path == "Uncommitted")
+    );
+    assert_eq!(
+        index
+            .snapshot_summary(&pending_mail.message_ref().unwrap())
+            .unwrap()
+            .subject,
+        "uncommitted beta"
+    );
+}
