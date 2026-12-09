@@ -116,9 +116,7 @@ fn account_count_key(state: &AppState, account_id: &str, receive_epoch: u64) -> 
             .map(|i| i.sidebar_account_revision(account_id, receive_epoch))
             .unwrap_or(0),
         catalog_rev: state.catalog_revision(account_id),
-        send_records_rev: sending
-            .map(|s| s.account_revision(account_id))
-            .unwrap_or(0),
+        send_records_rev: sending.map(|s| s.account_revision(account_id)).unwrap_or(0),
         local_drafts_rev: state.local_drafts.account_revision(account_id),
         outbox_rev: state.outbox.account_revision(account_id),
         outbox_sent_rev: state.outbox_sent_revision(),
@@ -304,10 +302,7 @@ fn snapshot_for(state: &AppState, selected: Option<&str>) -> Result<Snapshot> {
     Ok(Snapshot { accounts: results })
 }
 
-async fn snapshot_for_blocking(
-    app: &AppHandle,
-    selected: Option<String>,
-) -> CmdResult<Snapshot> {
+async fn snapshot_for_blocking(app: &AppHandle, selected: Option<String>) -> CmdResult<Snapshot> {
     let handle = app.clone();
     tokio::task::spawn_blocking(move || {
         let state = handle.state::<AppState>();
@@ -990,8 +985,12 @@ mod tests {
         let mut m1 = test_summary("a", 1, "INBOX", 7, 1);
         m1.gm_msgid = Some("gm-100".into());
         m1.gm_labels = vec!["\\Inbox".into()];
-        index.upsert_summaries(&a_key, "INBOX", 7, &[m1.clone()]).unwrap();
-        index.record_snapshot(&a_key, "[Gmail]/All Mail", 9).unwrap();
+        index
+            .upsert_summaries(&a_key, "INBOX", 7, &[m1.clone()])
+            .unwrap();
+        index
+            .record_snapshot(&a_key, "[Gmail]/All Mail", 9)
+            .unwrap();
         let mut m1_all = test_summary("a", 1, "[Gmail]/All Mail", 9, 101);
         m1_all.gm_msgid = Some("gm-100".into());
         m1_all.gm_labels = vec!["\\Inbox".into()];
@@ -1048,7 +1047,10 @@ mod tests {
         // 2. Unrelated account "b" mutation MUST NOT evict account "a"
         index.record_sidebar_status("b", 1, "INBOX", 3, 7).unwrap();
         index.record_snapshot(&b_key, "INBOX", 3).unwrap();
-        state.local_drafts.save("b", b"Subject: b\r\n\r\nhi", None).unwrap();
+        state
+            .local_drafts
+            .save("b", b"Subject: b\r\n\r\nhi", None)
+            .unwrap();
         let hit_after_b = snapshot_for(&state, None).unwrap();
         assert_eq!(
             hit_after_b.accounts[0].send_records, sentinel,
@@ -1076,7 +1078,9 @@ mod tests {
 
         // 5. upsert_summaries (new mail) MUST MISS cache
         let m2 = test_summary("a", 1, "INBOX", 7, 2);
-        index.upsert_summaries(&a_key, "INBOX", 7, &[m2.clone()]).unwrap();
+        index
+            .upsert_summaries(&a_key, "INBOX", 7, &[m2.clone()])
+            .unwrap();
         let after_new = snapshot_for(&state, Some("a")).unwrap();
         let inbox_cnt = after_new.accounts[0]
             .folders
@@ -1141,10 +1145,20 @@ mod tests {
         });
         state.set_cached_folders("a", expanded);
         let after_cat = snapshot_for(&state, Some("a")).unwrap();
-        assert!(after_cat.accounts[0].folders.iter().any(|f| f.folder == "Archive"));
+        assert!(
+            after_cat.accounts[0]
+                .folders
+                .iter()
+                .any(|f| f.folder == "Archive")
+        );
         state.clear_cached_folders("a");
         let after_clear_cat = snapshot_for(&state, Some("a")).unwrap();
-        assert!(!after_clear_cat.accounts[0].folders.iter().any(|f| f.folder == "Archive"));
+        assert!(
+            !after_clear_cat.accounts[0]
+                .folders
+                .iter()
+                .any(|f| f.folder == "Archive")
+        );
 
         // 10. send_records (prepare, import_unknown, enqueue_buffer, prepare_resend) MUST MISS cache
         let mk_rec = |id: &str| send_records::NewRecord {
@@ -1160,14 +1174,18 @@ mod tests {
         };
         sends.prepare(mk_rec("s1"), b"raw1").unwrap();
         assert_eq!(
-            snapshot_for(&state, Some("a")).unwrap().accounts[0].send_records.value,
+            snapshot_for(&state, Some("a")).unwrap().accounts[0]
+                .send_records
+                .value,
             Some(1)
         );
         sends
             .import_unknown(mk_rec("s2"), b"raw2", "unknown".into())
             .unwrap();
         assert_eq!(
-            snapshot_for(&state, Some("a")).unwrap().accounts[0].send_records.value,
+            snapshot_for(&state, Some("a")).unwrap().accounts[0]
+                .send_records
+                .value,
             Some(2)
         );
         sends
@@ -1189,21 +1207,30 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            snapshot_for(&state, Some("a")).unwrap().accounts[0].send_records.value,
+            snapshot_for(&state, Some("a")).unwrap().accounts[0]
+                .send_records
+                .value,
             Some(3)
         );
         sends
             .prepare_resend("s1", mk_rec("s4"), b"raw4", "fp", 1)
             .unwrap();
         assert_eq!(
-            snapshot_for(&state, Some("a")).unwrap().accounts[0].send_records.value,
+            snapshot_for(&state, Some("a")).unwrap().accounts[0]
+                .send_records
+                .value,
             Some(4)
         );
 
         // 11. local_drafts (save, restore_once, delete) MUST MISS cache
-        let d1 = state.local_drafts.save("a", b"Subject: d1\r\n\r\nbody", None).unwrap();
+        let d1 = state
+            .local_drafts
+            .save("a", b"Subject: d1\r\n\r\nbody", None)
+            .unwrap();
         assert_eq!(
-            snapshot_for(&state, Some("a")).unwrap().accounts[0].local_drafts.value,
+            snapshot_for(&state, Some("a")).unwrap().accounts[0]
+                .local_drafts
+                .value,
             Some(1)
         );
         let d2 = state
@@ -1211,17 +1238,23 @@ mod tests {
             .restore_once("a", "restore-key-1", b"Subject: d2\r\n\r\nbody")
             .unwrap();
         assert_eq!(
-            snapshot_for(&state, Some("a")).unwrap().accounts[0].local_drafts.value,
+            snapshot_for(&state, Some("a")).unwrap().accounts[0]
+                .local_drafts
+                .value,
             Some(2)
         );
         state.local_drafts.delete("a", d1).unwrap();
         assert_eq!(
-            snapshot_for(&state, Some("a")).unwrap().accounts[0].local_drafts.value,
+            snapshot_for(&state, Some("a")).unwrap().accounts[0]
+                .local_drafts
+                .value,
             Some(1)
         );
         state.local_drafts.delete("a", d2).unwrap();
         assert_eq!(
-            snapshot_for(&state, Some("a")).unwrap().accounts[0].local_drafts.value,
+            snapshot_for(&state, Some("a")).unwrap().accounts[0]
+                .local_drafts
+                .value,
             Some(0)
         );
 
@@ -1253,17 +1286,23 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            snapshot_for(&state, Some("a")).unwrap().accounts[0].outbox.value,
+            snapshot_for(&state, Some("a")).unwrap().accounts[0]
+                .outbox
+                .value,
             Some(2)
         );
         state.mark_outbox_sent("a".into(), o1.id);
         assert_eq!(
-            snapshot_for(&state, Some("a")).unwrap().accounts[0].outbox.value,
+            snapshot_for(&state, Some("a")).unwrap().accounts[0]
+                .outbox
+                .value,
             Some(1)
         );
         state.extend_outbox_sent(vec![("a".into(), o2.id)]);
         assert_eq!(
-            snapshot_for(&state, Some("a")).unwrap().accounts[0].outbox.value,
+            snapshot_for(&state, Some("a")).unwrap().accounts[0]
+                .outbox
+                .value,
             Some(0)
         );
         state.outbox.remove("a", o1.id).unwrap();
@@ -1282,13 +1321,17 @@ mod tests {
         std::fs::write(ext_dir.join("77.eml"), b"Subject: ext\r\n\r\nbody").unwrap();
         // Before eviction, cache still returns 0
         assert_eq!(
-            snapshot_for(&state, Some("a")).unwrap().accounts[0].local_drafts.value,
+            snapshot_for(&state, Some("a")).unwrap().accounts[0]
+                .local_drafts
+                .value,
             Some(0)
         );
         // force=true evicts account cache -> picks up external file immediately!
         state.evict_sidebar_counts_cache("a");
         assert_eq!(
-            snapshot_for(&state, Some("a")).unwrap().accounts[0].local_drafts.value,
+            snapshot_for(&state, Some("a")).unwrap().accounts[0]
+                .local_drafts
+                .value,
             Some(1)
         );
     }

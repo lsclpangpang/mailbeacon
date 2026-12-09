@@ -1221,7 +1221,14 @@ async fn inbox_flag_suppression_tracks_remote_expunge_gmail_labels_and_pending_a
         for i in 1..=3 {
             let m = raw(&format!("mail-{i}"), 0);
             s.add_gmail("INBOX", &m, &[], 5000 + i, 6000 + i, &["\\Inbox"]);
-            s.add_gmail("[Gmail]/All Mail", &m, &[], 5000 + i, 6000 + i, &["\\Inbox"]);
+            s.add_gmail(
+                "[Gmail]/All Mail",
+                &m,
+                &[],
+                5000 + i,
+                6000 + i,
+                &["\\Inbox"],
+            );
         }
     }
 
@@ -1267,14 +1274,10 @@ async fn inbox_flag_suppression_tracks_remote_expunge_gmail_labels_and_pending_a
             condstore: false,
             ..caps
         };
-        let mut items = imap::fetch_flags_with_caps(
-            session,
-            &format!("{}:*", cursor.min_uid),
-            full_caps,
-            None,
-        )
-        .await
-        .unwrap();
+        let mut items =
+            imap::fetch_flags_with_caps(session, &format!("{}:*", cursor.min_uid), full_caps, None)
+                .await
+                .unwrap();
         let (current, updates) = index
             .update_flag_states_if_current(storage, "INBOX", cursor.uid_validity, rev, &items)
             .unwrap();
@@ -1297,7 +1300,9 @@ async fn inbox_flag_suppression_tracks_remote_expunge_gmail_labels_and_pending_a
             .unwrap()
             .unseen
             .unwrap() as usize;
-        let emitted_unread = cursor.should_emit_unread(unseen, Some(rev)).then_some(unseen);
+        let emitted_unread = cursor
+            .should_emit_unread(unseen, Some(rev))
+            .then_some(unseen);
         (emitted_flags, emitted_unread)
     }
 
@@ -1308,7 +1313,10 @@ async fn inbox_flag_suppression_tracks_remote_expunge_gmail_labels_and_pending_a
 
     let (flags2, unread2) = poll_once(&index, &storage, caps, &mut session, &mut cursor).await;
     assert!(flags2.is_none(), "quiet repeat must suppress Event::Flags");
-    assert!(unread2.is_none(), "quiet repeat must suppress Event::Unread");
+    assert!(
+        unread2.is_none(),
+        "quiet repeat must suppress Event::Unread"
+    );
 
     // 2. Remote Gmail label change triggers Event::Flags while unread stays suppressed
     crate::download_protocol::checked_command(
@@ -1318,19 +1326,30 @@ async fn inbox_flag_suppression_tracks_remote_expunge_gmail_labels_and_pending_a
     .await
     .unwrap();
     let (flags3, unread3) = poll_once(&index, &storage, caps, &mut session, &mut cursor).await;
-    assert!(flags3.is_some(), "remote Gmail label change must emit Event::Flags");
-    assert!(unread3.is_none(), "label change without unread change must suppress Event::Unread");
+    assert!(
+        flags3.is_some(),
+        "remote Gmail label change must emit Event::Flags"
+    );
+    assert!(
+        unread3.is_none(),
+        "label change without unread change must suppress Event::Unread"
+    );
 
     // 3. Remote expunge of UID 1 triggers both Event::Flags (missing UID) and Event::Unread (3 -> 2)
-    crate::download_protocol::checked_command(&mut session, "UID STORE 1 +FLAGS.SILENT (\\Deleted)")
-        .await
-        .unwrap();
+    crate::download_protocol::checked_command(
+        &mut session,
+        "UID STORE 1 +FLAGS.SILENT (\\Deleted)",
+    )
+    .await
+    .unwrap();
     crate::download_protocol::checked_command(&mut session, "UID EXPUNGE 1")
         .await
         .unwrap();
     let (flags4, unread4) = poll_once(&index, &storage, caps, &mut session, &mut cursor).await;
     assert_eq!(
-        flags4.as_ref().map(|items| items.iter().map(|i| i.uid).collect::<Vec<_>>()),
+        flags4
+            .as_ref()
+            .map(|items| items.iter().map(|i| i.uid).collect::<Vec<_>>()),
         Some(vec![2, 3]),
         "remote expunge must emit updated FlagState list"
     );
@@ -1368,7 +1387,10 @@ async fn inbox_flag_suppression_tracks_remote_expunge_gmail_labels_and_pending_a
         index.snapshot_summary(&msg2).unwrap().seen,
         "pending auto-read override must shield local SQLite seen=true against passive server refresh"
     );
-    assert!(unread5.is_some(), "flags_revision bump must re-emit Event::Unread");
+    assert!(
+        unread5.is_some(),
+        "flags_revision bump must re-emit Event::Unread"
+    );
 
     // 6. Repeat at same revision suppresses again
     let (flags6, unread6) = poll_once(&index, &storage, caps, &mut session, &mut cursor).await;

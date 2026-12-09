@@ -277,7 +277,11 @@ impl SearchIndex {
                 .unwrap_or(false);
             if fts_rebuilt || wal_oversized_before || wal_oversized_after {
                 let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
                 });
             }
         }
@@ -340,7 +344,11 @@ impl SearchIndex {
         };
         let _ = conn.busy_timeout(Duration::from_millis(200));
         let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
         });
         let _ = conn.busy_timeout(Duration::from_secs(5));
     }
@@ -1260,14 +1268,14 @@ impl SearchIndex {
                             } else {
                                 ""
                             };
-                            let next_labels = if !gm_labels_col.is_empty() || !gm_msgid_col.is_empty()
-                            {
-                                gm_labels_col.as_str()
-                            } else if old_uv == uid_validity {
-                                old_labels.as_str()
-                            } else {
-                                ""
-                            };
+                            let next_labels =
+                                if !gm_labels_col.is_empty() || !gm_msgid_col.is_empty() {
+                                    gm_labels_col.as_str()
+                                } else if old_uv == uid_validity {
+                                    old_labels.as_str()
+                                } else {
+                                    ""
+                                };
                             if old_uv != uid_validity
                                 || old_flagged != merged.flagged
                                 || old_gm != next_gm
@@ -3507,18 +3515,20 @@ mod tests {
         // OR drop both without checkpointing by leaving a reader open until after write.
         {
             let mut raw_w = Connection::open(&path).unwrap();
-            let raw_r = Connection::open_with_flags(
-                &path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .unwrap();
+            let raw_r =
+                Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap();
             raw_w.pragma_update(None, "journal_mode", "WAL").unwrap();
             raw_w.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
             raw_w
-                .execute_batch("CREATE TABLE IF NOT EXISTS _wal_pad(id INTEGER PRIMARY KEY, b BLOB)")
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS _wal_pad(id INTEGER PRIMARY KEY, b BLOB)",
+                )
                 .unwrap();
             // Pin a read mark while writing ~9 MB so WAL grows past 8 MB
-            raw_r.execute_batch("BEGIN; SELECT COUNT(*) FROM _wal_pad;").unwrap();
+            raw_r
+                .execute_batch("BEGIN; SELECT COUNT(*) FROM _wal_pad;")
+                .unwrap();
             let blob = vec![0xABu8; 4000];
             {
                 let tx = raw_w.transaction().unwrap();
@@ -3561,7 +3571,9 @@ mod tests {
         let contacts_db = crate::contacts::Db::open(&path).unwrap();
         let send_store = crate::send_records::Store::open(dir.path()).unwrap();
         let cred_store = crate::credentials::Store::open(dir.path()).unwrap();
-        contacts_db.record_received("Test", "test@example.com").unwrap();
+        contacts_db
+            .record_received("Test", "test@example.com")
+            .unwrap();
         assert_eq!(send_store.count("acct").unwrap(), 0);
         assert!(cred_store.load("acct").unwrap().is_none());
         index.checkpoint_on_exit();
@@ -3620,9 +3632,15 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(db_ts_after, old_ts, "touch_meta_updated_at must not write SQLite");
+        assert_eq!(
+            db_ts_after, old_ts,
+            "touch_meta_updated_at must not write SQLite"
+        );
         let wal_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
-        assert_eq!(wal_after, wal_before, "touch_meta_updated_at must not grow WAL");
+        assert_eq!(
+            wal_after, wal_before,
+            "touch_meta_updated_at must not grow WAL"
+        );
         assert_eq!(
             index.sidebar_account_revision("acct", 1),
             rev_before,
@@ -3704,7 +3722,10 @@ mod tests {
             .read_lock()
             .pragma_query_value(None, "query_only", |r| r.get(0))
             .unwrap();
-        assert_eq!(writer_cache, -32_000, "writer conn cache_size must stay -32000");
+        assert_eq!(
+            writer_cache, -32_000,
+            "writer conn cache_size must stay -32000"
+        );
         assert_eq!(
             reader_cache, READ_CONN_CACHE_SIZE,
             "read_conn cache_size must be tuned to -16000 (16 MB)"
@@ -3720,7 +3741,13 @@ mod tests {
         let index = SearchIndex::open(&path).unwrap();
 
         let mk_row = |uid: u32, date: i64, subject: &str, from_name: &str, body: &str| {
-            let mut s = summary(uid, subject, from_name, "alice@example.test", "me@example.test");
+            let mut s = summary(
+                uid,
+                subject,
+                from_name,
+                "alice@example.test",
+                "me@example.test",
+            );
             s.date = date;
             (s, body.to_string())
         };
@@ -3759,7 +3786,13 @@ mod tests {
                         "合同编号A1 发票已开好 报价单汇总",
                     ),
                     mk_row(5, 500, "简短中文：报价", "李四", "ab xy -a *b \"c"),
-                    mk_row(6, 500, "Same Date Tie Break", "王五", "quarterly invoice tie"),
+                    mk_row(
+                        6,
+                        500,
+                        "Same Date Tie Break",
+                        "王五",
+                        "quarterly invoice tie",
+                    ),
                 ],
             )
             .unwrap();
@@ -3769,7 +3802,13 @@ mod tests {
                 "acct",
                 "Sent",
                 7,
-                &[mk_row(99, 999, "Quarterly Invoice #2026", "Alice", "报价单汇总")],
+                &[mk_row(
+                    99,
+                    999,
+                    "Quarterly Invoice #2026",
+                    "Alice",
+                    "报价单汇总",
+                )],
             )
             .unwrap();
         index
@@ -3777,7 +3816,13 @@ mod tests {
                 "other",
                 "INBOX",
                 7,
-                &[mk_row(98, 998, "Quarterly Invoice #2026", "Alice", "报价单汇总")],
+                &[mk_row(
+                    98,
+                    998,
+                    "Quarterly Invoice #2026",
+                    "Alice",
+                    "报价单汇总",
+                )],
             )
             .unwrap();
 
@@ -3854,7 +3899,10 @@ mod tests {
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap()
             };
-            assert_eq!(actual, expected, "FTS5/instr parity mismatch for query {q:?}");
+            assert_eq!(
+                actual, expected,
+                "FTS5/instr parity mismatch for query {q:?}"
+            );
         }
 
         // Verify EXPLAIN QUERY PLAN uses mail_index_fts when needle has >= 3 chars

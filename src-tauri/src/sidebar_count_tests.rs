@@ -458,7 +458,12 @@ fn sidebar_gmail_totals_query_uses_indexed_sibling_and_attachment_source_lookups
             )
             .unwrap();
         stmt.query_map(
-            params![key, "[Gmail]/All Mail", crate::attachment_index::PARSER_VERSION, 9u32],
+            params![
+                key,
+                "[Gmail]/All Mail",
+                crate::attachment_index::PARSER_VERSION,
+                9u32
+            ],
             |r| r.get::<_, String>(3),
         )
         .unwrap()
@@ -481,7 +486,8 @@ fn sidebar_gmail_totals_query_uses_indexed_sibling_and_attachment_source_lookups
 }
 
 #[test]
-fn sidebar_gmail_totals_handles_sibling_parsed_stale_parser_version_empty_gm_msgid_and_trash_exclusion() {
+fn sidebar_gmail_totals_handles_sibling_parsed_stale_parser_version_empty_gm_msgid_and_trash_exclusion()
+ {
     let index = SearchIndex::in_memory().unwrap();
     index
         .save_folders(
@@ -539,7 +545,12 @@ fn sidebar_gmail_totals_handles_sibling_parsed_stale_parser_version_empty_gm_msg
     m5_trash.gm_msgid = Some("7005".into());
 
     index
-        .upsert_summaries(&key, "INBOX", 7, &[m1_in.clone(), m3_in.clone(), m4_in.clone()])
+        .upsert_summaries(
+            &key,
+            "INBOX",
+            7,
+            &[m1_in.clone(), m3_in.clone(), m4_in.clone()],
+        )
         .unwrap();
     index.save_meta(&key, "INBOX", 7, true, 3, 3, 3).unwrap();
     index
@@ -547,7 +558,12 @@ fn sidebar_gmail_totals_handles_sibling_parsed_stale_parser_version_empty_gm_msg
             &key,
             "[Gmail]/All Mail",
             9,
-            &[m1_all.clone(), m2_all.clone(), m3_all.clone(), m4_all.clone()],
+            &[
+                m1_all.clone(),
+                m2_all.clone(),
+                m3_all.clone(),
+                m4_all.clone(),
+            ],
         )
         .unwrap();
     index
@@ -596,10 +612,16 @@ fn sidebar_gmail_totals_handles_sibling_parsed_stale_parser_version_empty_gm_msg
 
     // Now parse m3_in at current PARSER_VERSION AND m4_all directly -> exact becomes true!
     index
-        .index_full_body(&m3_in.message_ref().unwrap(), b"From: s@example.test\r\n\r\nplain\r\n")
+        .index_full_body(
+            &m3_in.message_ref().unwrap(),
+            b"From: s@example.test\r\n\r\nplain\r\n",
+        )
         .unwrap();
     index
-        .index_full_body(&m4_all.message_ref().unwrap(), b"From: s@example.test\r\n\r\nplain\r\n")
+        .index_full_body(
+            &m4_all.message_ref().unwrap(),
+            b"From: s@example.test\r\n\r\nplain\r\n",
+        )
         .unwrap();
     let (_, attachments_after) = index
         .sidebar_gmail_starred_and_attachment_totals("g", 1)
@@ -762,7 +784,9 @@ fn sidebar_account_counts_matches_per_folder_and_gmail_totals_bit_for_bit() {
     let mut m_trash = seeded("g", 1, "[Gmail]/Trash", 11, 5, "trash");
     m_trash.gm_msgid = Some("9005".into());
 
-    index.upsert_summaries(&gkey, "INBOX", 7, &[m1_in.clone()]).unwrap();
+    index
+        .upsert_summaries(&gkey, "INBOX", 7, &[m1_in.clone()])
+        .unwrap();
     index.save_meta(&gkey, "INBOX", 7, true, 1, 1, 1).unwrap();
     index
         .upsert_summaries(
@@ -817,9 +841,7 @@ fn sidebar_account_counts_matches_per_folder_and_gmail_totals_bit_for_bit() {
         .index_full_body(&m_trash.message_ref().unwrap(), raw_two_att)
         .unwrap();
 
-    let batched_gm = index
-        .sidebar_account_counts("g", 1, &gm_catalog)
-        .unwrap();
+    let batched_gm = index.sidebar_account_counts("g", 1, &gm_catalog).unwrap();
     let expected_gm_folders: Vec<crate::sidebar_counts::FolderCounts> = gm_catalog
         .iter()
         .filter(|f| !f.path.starts_with("__"))
@@ -833,17 +855,36 @@ fn sidebar_account_counts_matches_per_folder_and_gmail_totals_bit_for_bit() {
     assert!(batched_gm.catalog_complete);
 
     // Explicitly verify the 3 plan-verifier #9 Point 5 guardrails:
-    let work = batched_gm.folders.iter().find(|f| f.folder == "Work").unwrap();
-    assert_eq!(work.total.value, Some(2), "duplicate gm_labels must deduplicate (uid, label)");
-    assert_eq!(work.attachments.value, Some(2), "duplicate gm_labels must not double-count attachments");
-    assert!(!work.attachments.exact, "uid 103 unparsed keeps Work attachments partial");
+    let work = batched_gm
+        .folders
+        .iter()
+        .find(|f| f.folder == "Work")
+        .unwrap();
+    assert_eq!(
+        work.total.value,
+        Some(2),
+        "duplicate gm_labels must deduplicate (uid, label)"
+    );
+    assert_eq!(
+        work.attachments.value,
+        Some(2),
+        "duplicate gm_labels must not double-count attachments"
+    );
+    assert!(
+        !work.attachments.exact,
+        "uid 103 unparsed keeps Work attachments partial"
+    );
 
     let empty_lbl = batched_gm
         .folders
         .iter()
         .find(|f| f.folder == "EmptyLabel")
         .unwrap();
-    assert_eq!(empty_lbl.total.value, Some(0), "0-match projected folder must be exact 0");
+    assert_eq!(
+        empty_lbl.total.value,
+        Some(0),
+        "0-match projected folder must be exact 0"
+    );
     assert!(empty_lbl.total.exact);
     assert_eq!(empty_lbl.starred.value, Some(0));
     assert!(empty_lbl.starred.exact);
@@ -856,7 +897,11 @@ fn sidebar_account_counts_matches_per_folder_and_gmail_totals_bit_for_bit() {
         .iter()
         .find(|f| f.folder == "StatusOwned")
         .unwrap();
-    assert_eq!(status_owned.total.value, Some(42), "folder with own STATUS must not use Gmail projection");
+    assert_eq!(
+        status_owned.total.value,
+        Some(42),
+        "folder with own STATUS must not use Gmail projection"
+    );
     assert_eq!(status_owned.uid_validity, Some(15));
 
     let headers_owned = batched_gm
@@ -864,7 +909,11 @@ fn sidebar_account_counts_matches_per_folder_and_gmail_totals_bit_for_bit() {
         .iter()
         .find(|f| f.folder == "HeadersOwned")
         .unwrap();
-    assert_eq!(headers_owned.total.value, Some(1), "folder with own_headers_ready must not use Gmail projection");
+    assert_eq!(
+        headers_owned.total.value,
+        Some(1),
+        "folder with own_headers_ready must not use Gmail projection"
+    );
     assert_eq!(headers_owned.uid_validity, Some(12));
 
     // --- Scenario B: Plain non-Gmail account with complete, empty, partial, status-only,
@@ -912,14 +961,18 @@ fn sidebar_account_counts_matches_per_folder_and_gmail_totals_bit_for_bit() {
         .index_full_body(&p_inbox.message_ref().unwrap(), raw_two_att)
         .unwrap();
 
-    index.record_sidebar_status("p", 2, "Archive", 5, 19).unwrap();
+    index
+        .record_sidebar_status("p", 2, "Archive", 5, 19)
+        .unwrap();
 
     index.record_snapshot(&pkey, "Empty", 6).unwrap();
     index.save_meta(&pkey, "Empty", 6, true, 0, 0, 0).unwrap();
 
     let p_partial = seeded("p", 2, "Partial", 8, 1, "half");
     insert(&index, &p_partial);
-    index.save_meta(&pkey, "Partial", 8, false, 1, 5, 0).unwrap();
+    index
+        .save_meta(&pkey, "Partial", 8, false, 1, 5, 0)
+        .unwrap();
 
     for uid in [1, 2] {
         insert(&index, &seeded("p", 2, "Contradicted", 10, uid, "c"));
@@ -986,11 +1039,15 @@ async fn sidebar_account_rev_tracks_every_index_mutation_and_ignores_seen_only_a
     let mut m1 = seeded("g", 1, "INBOX", 7, 1, "m1");
     m1.gm_msgid = Some("gm-1".into());
     m1.gm_labels = vec!["\\Inbox".into()];
-    index.upsert_summaries(&key, "INBOX", 7, &[m1.clone()]).unwrap();
+    index
+        .upsert_summaries(&key, "INBOX", 7, &[m1.clone()])
+        .unwrap();
     let r3 = index.sidebar_account_revision("g", 1);
     assert!(r3 > r2, "upsert_summaries insert must bump rev");
 
-    index.upsert_summaries(&key, "INBOX", 7, &[m1.clone()]).unwrap();
+    index
+        .upsert_summaries(&key, "INBOX", 7, &[m1.clone()])
+        .unwrap();
     assert_eq!(
         index.sidebar_account_revision("g", 1),
         r3,
@@ -999,7 +1056,9 @@ async fn sidebar_account_rev_tracks_every_index_mutation_and_ignores_seen_only_a
 
     let mut m1_seen = m1.clone();
     m1_seen.seen = true;
-    index.upsert_summaries(&key, "INBOX", 7, &[m1_seen]).unwrap();
+    index
+        .upsert_summaries(&key, "INBOX", 7, &[m1_seen])
+        .unwrap();
     assert_eq!(
         index.sidebar_account_revision("g", 1),
         r3,
@@ -1009,9 +1068,13 @@ async fn sidebar_account_rev_tracks_every_index_mutation_and_ignores_seen_only_a
     // 4. seen-only confirm_source_flags, mark_auto_read_local, update_flags,
     // and update_flag_states_if_current must NOT bump rev
     let src1 = m1.message_ref().unwrap();
-    index.confirm_source_flags(&src1, Some(false), None).unwrap();
+    index
+        .confirm_source_flags(&src1, Some(false), None)
+        .unwrap();
     index.mark_auto_read_local(&src1).unwrap();
-    index.update_flags(&key, "INBOX", &[(1, false, false)]).unwrap();
+    index
+        .update_flags(&key, "INBOX", &[(1, false, false)])
+        .unwrap();
     let frev = index.flags_revision(&key, "INBOX");
     let (applied, _) = index
         .update_flag_states_if_current(
@@ -1040,7 +1103,9 @@ async fn sidebar_account_rev_tracks_every_index_mutation_and_ignores_seen_only_a
     let r4 = index.sidebar_account_revision("g", 1);
     assert!(r4 > r3, "flagged confirm_source_flags must bump rev");
 
-    index.update_flags(&key, "INBOX", &[(1, true, false)]).unwrap();
+    index
+        .update_flags(&key, "INBOX", &[(1, true, false)])
+        .unwrap();
     let r5 = index.sidebar_account_revision("g", 1);
     assert!(r5 > r4, "flagged update_flags must bump rev");
 
@@ -1061,7 +1126,10 @@ async fn sidebar_account_rev_tracks_every_index_mutation_and_ignores_seen_only_a
         )
         .unwrap();
     let r6 = index.sidebar_account_revision("g", 1);
-    assert!(r6 > r5, "flagged/gm_labels update_flag_states_if_current must bump rev");
+    assert!(
+        r6 > r5,
+        "flagged/gm_labels update_flag_states_if_current must bump rev"
+    );
 
     // 6. update_gm_labels_for_source bumps rev
     index
@@ -1126,7 +1194,10 @@ async fn sidebar_account_rev_tracks_every_index_mutation_and_ignores_seen_only_a
     let raw_att2 = b"From: s@example.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhi2\r\n--x\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=b.pdf\r\n\r\n%PDF2\r\n--x--\r\n";
     index.index_attachments(&src1, raw_att2).unwrap();
     let r_att2 = index.sidebar_account_revision("g", 1);
-    assert!(r_att2 > r_att1, "changed hash index_attachments must bump rev");
+    assert!(
+        r_att2 > r_att1,
+        "changed hash index_attachments must bump rev"
+    );
 
     // 9. write_sidebar_status: bump on change, NOT on no-op
     index
@@ -1154,7 +1225,10 @@ async fn sidebar_account_rev_tracks_every_index_mutation_and_ignores_seen_only_a
     );
     index.save_meta(&key, "INBOX", 7, true, 1, 1, 1).unwrap();
     let r_meta2 = index.sidebar_account_revision("g", 1);
-    assert!(r_meta2 > r_meta1, "complete change in save_meta must bump rev");
+    assert!(
+        r_meta2 > r_meta1,
+        "complete change in save_meta must bump rev"
+    );
 
     // 11. remove_gm_copies_except, remove_confirmed, remove_uids, invalidate_folder, upsert
     index
@@ -1168,7 +1242,9 @@ async fn sidebar_account_rev_tracks_every_index_mutation_and_ignores_seen_only_a
     assert!(r_rm_conf > r_rm_gm, "remove_confirmed must bump rev");
 
     let m2 = seeded("g", 1, "INBOX", 7, 2, "m2");
-    index.upsert(&key, "INBOX", 7, &[(m2, "body".into())]).unwrap();
+    index
+        .upsert(&key, "INBOX", 7, &[(m2, "body".into())])
+        .unwrap();
     let r_upsert = index.sidebar_account_revision("g", 1);
     assert!(r_upsert > r_rm_conf, "test helper upsert must bump rev");
 
@@ -1194,7 +1270,9 @@ async fn sidebar_account_rev_tracks_every_index_mutation_and_ignores_seen_only_a
         .unwrap();
     // Pre-set meta to (complete=false, indexed=1, total=1, body_indexed=0) so save_meta_with_cursors
     // inside index_headers_resilient is a no-op for sidebar counts; ONLY stale UID 999 DELETE bumps rev!
-    index.save_meta(&key, "Archive", 21, false, 1, 1, 0).unwrap();
+    index
+        .save_meta(&key, "Archive", 21, false, 1, 1, 0)
+        .unwrap();
     let r_before_stale = index.sidebar_storage_revision(&key);
     index_headers_resilient(
         || {

@@ -1336,7 +1336,9 @@ pub(crate) async fn buffer_worker(app: AppHandle) {
                                         {
                                             Ok(Ok(_)) => {}
                                             Ok(Err(e)) => {
-                                                eprintln!("清理已移除账号的草稿恢复标记失败：{e:#}");
+                                                eprintln!(
+                                                    "清理已移除账号的草稿恢复标记失败：{e:#}"
+                                                );
                                                 bump_retry(&mut next_delay);
                                             }
                                             Err(e) => {
@@ -1711,52 +1713,54 @@ pub(crate) async fn reminder_worker(app: AppHandle) {
         if let Some(store) = store {
             let app_for_blocking = app.clone();
             let now = now_ms();
-            let step = tokio::task::spawn_blocking(move || {
-                let tasks = store.list_reminders(None)?;
-                let has_any_active = tasks.iter().any(|r| r.active());
-                if !has_any_active {
-                    return Ok::<(Vec<reminders::Reminder>, Vec<reminders::Reminder>), anyhow::Error>(
-                        (Vec::new(), Vec::new()),
-                    );
-                }
-                // Snapshot configured account epochs *after* reading reminders so a newly
-                // added account or upgraded epoch created concurrently can never be falsely
-                // treated as missing/stale and tombstoned in `mail_reminder_invalid_epochs`.
-                let Some(state) = app_for_blocking.try_state::<AppState>() else {
-                    return Ok((Vec::new(), Vec::new()));
-                };
-                let configured_epochs: HashMap<String, u64> = state
-                    .store
-                    .lock()
-                    .unwrap()
-                    .accounts
-                    .iter()
-                    .map(|a| (a.id.clone(), a.receive_epoch))
-                    .collect();
-                for task in tasks.into_iter().filter(|r| r.active()) {
-                    match configured_epochs.get(&task.account_id).copied() {
-                        Some(epoch) if epoch != task.receive_epoch => {
-                            let _ = store.invalidate_reminders(
-                                &task.account_id,
-                                task.receive_epoch,
-                                false,
-                            );
-                        }
-                        None => {
-                            let _ = store.invalidate_reminders(
-                                &task.account_id,
-                                task.receive_epoch,
-                                true,
-                            );
-                        }
-                        _ => {}
+            let step =
+                tokio::task::spawn_blocking(move || {
+                    let tasks = store.list_reminders(None)?;
+                    let has_any_active = tasks.iter().any(|r| r.active());
+                    if !has_any_active {
+                        return Ok::<
+                            (Vec<reminders::Reminder>, Vec<reminders::Reminder>),
+                            anyhow::Error,
+                        >((Vec::new(), Vec::new()));
                     }
-                }
-                let notified = store.tick_reminders(now)?;
-                let after = store.list_reminders(None)?;
-                Ok((notified, after))
-            })
-            .await;
+                    // Snapshot configured account epochs *after* reading reminders so a newly
+                    // added account or upgraded epoch created concurrently can never be falsely
+                    // treated as missing/stale and tombstoned in `mail_reminder_invalid_epochs`.
+                    let Some(state) = app_for_blocking.try_state::<AppState>() else {
+                        return Ok((Vec::new(), Vec::new()));
+                    };
+                    let configured_epochs: HashMap<String, u64> = state
+                        .store
+                        .lock()
+                        .unwrap()
+                        .accounts
+                        .iter()
+                        .map(|a| (a.id.clone(), a.receive_epoch))
+                        .collect();
+                    for task in tasks.into_iter().filter(|r| r.active()) {
+                        match configured_epochs.get(&task.account_id).copied() {
+                            Some(epoch) if epoch != task.receive_epoch => {
+                                let _ = store.invalidate_reminders(
+                                    &task.account_id,
+                                    task.receive_epoch,
+                                    false,
+                                );
+                            }
+                            None => {
+                                let _ = store.invalidate_reminders(
+                                    &task.account_id,
+                                    task.receive_epoch,
+                                    true,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    let notified = store.tick_reminders(now)?;
+                    let after = store.list_reminders(None)?;
+                    Ok((notified, after))
+                })
+                .await;
 
             match step {
                 Ok(Ok((records, after))) => {
@@ -1764,10 +1768,7 @@ pub(crate) async fn reminder_worker(app: AppHandle) {
                         let _ = app.emit("mail-reminder-changed", r);
                     }
                     if !records.is_empty() {
-                        let body = format!(
-                            "{} 项邮件提醒已到期，请打开待跟进查看",
-                            records.len()
-                        );
+                        let body = format!("{} 项邮件提醒已到期，请打开待跟进查看", records.len());
                         crate::show_system_notification(&app, "MailBeacon 待跟进", &body, None);
                     }
                     let active_accounts: std::collections::HashSet<String> = after
