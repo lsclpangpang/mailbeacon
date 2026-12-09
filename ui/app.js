@@ -331,6 +331,9 @@ function folderByRole(accountId, role) {
 }
 
 let sidebarCountsTimer = null, sidebarCountsSeq = 0;
+let sidebarLocalAll = false;
+const sidebarLocalAccounts = new Set();
+const sidebarLocalInFlight = new Map();
 const sidebarRemoteRequests = new Map();
 const sidebarRemoteFolders = new Map();
 const sidebarRemoteRunning = new Set();
@@ -357,10 +360,15 @@ function applySidebarCounts(snapshot) {
   }
   updateSidebarCountBadges();
 }
+function onSidebarCountsEvent(payload) {
+  if (Array.isArray(payload?.accounts)) applySidebarCounts(payload);
+  else scheduleSidebarCounts();
+}
 function updateSidebarCountBadges() {
   const counts = window.MailBeaconSidebarCounts;
   const sidebar = $('#sidebar');
   if (!counts || !sidebar) return;
+  let changed = false;
   for (const button of sidebar.querySelectorAll?.('[data-go], [data-action="send-records"]') || []) {
     const model = counts.badge(counts.resolve(S, button.dataset.go || button.dataset.action), button.dataset.go || button.dataset.action);
     if (!model) continue;
@@ -369,17 +377,52 @@ function updateSidebarCountBadges() {
       badge = document.createElement('span');
       badge.className = 'count';
       button.append(badge);
+      changed = true;
     }
-    badge.textContent = model.text;
-    badge.classList.toggle('partial', model.partial);
-    badge.classList.toggle('is-zero', model.text === '0' || model.text === '—');
-    badge.setAttribute('title', model.title);
-    badge.setAttribute('aria-label', model.ariaLabel);
+    const isPartial = !!model.partial;
+    const isZero = model.text === '0' || model.text === '—';
+    const hasContains = typeof badge.classList?.contains === 'function';
+    const hasGetAttr = typeof badge.getAttribute === 'function';
+    if (badge.textContent !== model.text) {
+      badge.textContent = model.text;
+      changed = true;
+    }
+    if (!hasContains || badge.classList.contains('partial') !== isPartial) {
+      badge.classList.toggle('partial', isPartial);
+      changed = true;
+    }
+    if (!hasContains || badge.classList.contains('is-zero') !== isZero) {
+      badge.classList.toggle('is-zero', isZero);
+      changed = true;
+    }
+    if (!hasGetAttr || badge.getAttribute('title') !== model.title) {
+      badge.setAttribute('title', model.title);
+      changed = true;
+    }
+    if (!hasGetAttr || badge.getAttribute('aria-label') !== model.ariaLabel) {
+      badge.setAttribute('aria-label', model.ariaLabel);
+      changed = true;
+    }
   }
-  sidebar._lastHtml = "";
+  if (changed) sidebar._lastHtml = "";
 }
 function scheduleSidebarCounts({ accountId = null, remote = false, force = false, folders = null } = {}) {
   if (!window.MailBeaconSidebarCounts) return;
+  // Re-enqueue any in-flight local refresh whose result will be discarded by ++sidebarCountsSeq.
+  for (const pending of sidebarLocalInFlight.values()) {
+    if (pending === "__all__") {
+      sidebarLocalAll = true;
+      sidebarLocalAccounts.clear();
+      break;
+    }
+    if (!sidebarLocalAll) sidebarLocalAccounts.add(pending);
+  }
+  if (accountId) {
+    if (!sidebarLocalAll) sidebarLocalAccounts.add(accountId);
+  } else {
+    sidebarLocalAll = true;
+    sidebarLocalAccounts.clear();
+  }
   if (remote) for (const a of S.accounts.filter(a => !accountId || a.id === accountId)) {
     sidebarRemoteRequests.set(a.id, force || sidebarRemoteRequests.get(a.id) || false);
     mergeRequestedSidebarFolders(sidebarRemoteFolders, a.id, folders);
@@ -391,13 +434,20 @@ function scheduleSidebarCounts({ accountId = null, remote = false, force = false
 async function refreshSidebarCounts() {
   if (!window.MailBeaconSidebarCounts) return;
   const seq = ++sidebarCountsSeq, scope = sidebarAccountScope();
+  const localAccountId = (!sidebarLocalAll && sidebarLocalAccounts.size === 1)
+    ? [...sidebarLocalAccounts][0]
+    : null;
+  sidebarLocalAll = false;
+  sidebarLocalAccounts.clear();
   const requested = [...sidebarRemoteRequests]; sidebarRemoteRequests.clear();
   const requestedFolders = new Map(sidebarRemoteFolders); sidebarRemoteFolders.clear();
   const current = () => seq === sidebarCountsSeq && scope === sidebarAccountScope();
+  sidebarLocalInFlight.set(seq, localAccountId || "__all__");
   try {
-    const snapshot = await invoke('get_sidebar_counts', { accountId: null });
+    const snapshot = await invoke('get_sidebar_counts', { accountId: localAccountId });
     if (current()) applySidebarCounts(snapshot);
   } catch (error) { console.warn('读取邮件数量失败', error); }
+  finally { sidebarLocalInFlight.delete(seq); }
   if (scope !== sidebarAccountScope()) {
     for (const [id, force] of requested) if (account(id)) {
       sidebarRemoteRequests.set(id, force || sidebarRemoteRequests.get(id) || false);
@@ -423,7 +473,7 @@ async function refreshSidebarCounts() {
     finally {
       sidebarRemoteRunning.delete(accountId);
       // A mutation during STATUS needs a new round, not the running job's old snapshot.
-      if (sidebarRemoteRequests.has(accountId)) scheduleSidebarCounts();
+      if (sidebarRemoteRequests.has(accountId)) scheduleSidebarCounts({ accountId });
     }
   }));
 }
@@ -484,16 +534,34 @@ function currentListRaw() {
   return window.MailBeaconViews.filterMessages(items, S.filter, (id) => [account(id)?.email].filter(Boolean), isSel);
 }
 let visibleListSnapshot = null, visibleListPending = 0, visibleListArrivals = [], deferredListRender = false, renderedListKeys = [], renderedListScope = "";
+let renderListCache = null;
+function withRenderListCache(fn) {
+  if (renderListCache) return fn();
+  renderListCache = { list: null, hasList: false, groups: null, hasGroups: false };
+  try {
+    return fn();
+  } finally {
+    renderListCache = null;
+  }
+}
 const listMessageKey = m => window.MailBeaconProductivity?.sourceKey(m) || messageKey(m);
 function currentList() {
+  if (renderListCache?.hasList) return renderListCache.list;
   const items = currentListRaw();
-  if (!window.MailBeaconReaderMotion?.createListSnapshot) return items;
-  visibleListSnapshot ||= window.MailBeaconReaderMotion.createListSnapshot(listMessageKey);
-  const scope = JSON.stringify([S.acct,S.folder,S.activeSavedView,S.savedSearchSpec,S.searchScope,S.searchIncludeExcluded,S.query,S.searchFilters,S.filter,S.threads]);
-  const snapshot = visibleListSnapshot.update(items,{scope,gesture:typeof batchDrag !== 'undefined' && !!batchDrag});
-  visibleListPending = snapshot.pending;
-  visibleListArrivals = snapshot.arrivals;
-  return snapshot.items;
+  let result = items;
+  if (window.MailBeaconReaderMotion?.createListSnapshot) {
+    visibleListSnapshot ||= window.MailBeaconReaderMotion.createListSnapshot(listMessageKey);
+    const scope = JSON.stringify([S.acct,S.folder,S.activeSavedView,S.savedSearchSpec,S.searchScope,S.searchIncludeExcluded,S.query,S.searchFilters,S.filter,S.threads]);
+    const snapshot = visibleListSnapshot.update(items,{scope,gesture:typeof batchDrag !== 'undefined' && !!batchDrag});
+    visibleListPending = snapshot.pending;
+    visibleListArrivals = snapshot.arrivals;
+    result = snapshot.items;
+  }
+  if (renderListCache) {
+    renderListCache.list = result;
+    renderListCache.hasList = true;
+  }
+  return result;
 }
 function openNewMail() {
   currentList();
@@ -524,6 +592,12 @@ function entitySourceKey(m) {
 function logicalKey(m) {
   if (!m?.accountId || typeof m.gmMsgid !== "string" || !m.gmMsgid) return null;
   return `${m.accountId}|${m.receiveEpoch ?? 1}|gm:${m.gmMsgid}`;
+}
+function sameLabels(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
 }
 function syncGmailStarredLabel(m, flagged) {
   if (!Array.isArray(m?.gmLabels)) return;
@@ -1853,9 +1927,14 @@ function revealSelectedRow({ align = "nearest" } = {}) {
   $(".row.sel")?.scrollIntoView({ block: "nearest" });
 }
 
+let lastBadgeCount = null;
 function updateBadge() {
   const total = S.accounts.reduce((n, a) => n + (S.live[a.id]?.unread || 0), 0);
-  invoke("set_badge", { count: total }).catch(() => {});
+  if (total === lastBadgeCount) return;
+  lastBadgeCount = total;
+  invoke("set_badge", { count: total }).catch(() => {
+    if (lastBadgeCount === total) lastBadgeCount = null;
+  });
 }
 
 /** UID 可在文件夹重建后复用；新一代首屏不能接上旧分页和摘要。 */
@@ -2035,7 +2114,7 @@ function onMailEvent(ev) {
   }
   if (['searchIndex', 'listIndex'].includes(ev.type)) attachmentCenter?.scheduleRefresh();
   if (ev.type === 'inbox' || ev.type === 'newMail') invalidateInboxGeneration(a, ev.messages);
-  if (['inbox', 'newMail', 'flags', 'listIndex', 'searchIndex'].includes(ev.type)) scheduleSidebarCounts({ accountId: a, remote: ev.type === 'newMail' });
+  if (['inbox', 'newMail', 'listIndex', 'searchIndex'].includes(ev.type)) scheduleSidebarCounts({ accountId: a, remote: ev.type === 'newMail' });
   const opened = S.sel && S.sel.accountId === a && S.sel.folder === ev.folder && S.sel.uid === ev.uid
     && (ev.receiveEpoch == null || ev.receiveEpoch === (S.sel.receiveEpoch ?? 1))
     && (ev.uidValidity == null || ev.uidValidity === S.sel.uidValidity)
@@ -2194,12 +2273,17 @@ function onMailEvent(ev) {
     case "flags": {
       const targetFolder = ev.folder || "INBOX";
       const partial = ev.partial === true;
-      if (targetFolder === "INBOX" && Number.isSafeInteger(ev.flagsRevision)) {
+      const revIsInt = Number.isSafeInteger(ev.flagsRevision);
+      if (targetFolder === "INBOX" && revIsInt) {
         live.unreadRevision = Math.max(live.unreadRevision || 0, ev.flagsRevision);
       }
       const byUid = new Map((ev.items || []).map((f) => [f.uid, f]));
       const folderKey = key(a, targetFolder);
-      const siblingUpdates = [];
+      const changedSiblings = [];
+      const virtualCandidates = [];
+      const observedTransitions = [];
+      let anyFlagChanged = false;
+      let anyRemoved = false;
       const resolveFlagEventItem = (m, raw) => {
         if (!raw) return null;
         const base = mergeConfirmedFlags(m, raw, ev.flagsRevision, false, { serverPush: true });
@@ -2210,35 +2294,99 @@ function onMailEvent(ev) {
         base.folder = m.folder || targetFolder;
         return reconcileLogicalFlags(m, base, ev.flagsRevision, { serverPush: true });
       };
+      const applyRawToMsg = (m, raw) => {
+        const sk = entitySourceKey(m);
+        const lk = logicalKey(m);
+        const rawGmId = typeof raw.gmMsgid === "string" && raw.gmMsgid ? raw.gmMsgid : "";
+        const curGmId = typeof m.gmMsgid === "string" && m.gmMsgid ? m.gmMsgid : "";
+        const gmIdSame = !rawGmId || rawGmId === curGmId;
+        const labelsProvided = Array.isArray(raw.gmLabels);
+        const labelsSame = !labelsProvided || sameLabels(m.gmLabels, raw.gmLabels);
+        const starLabelConsistent = !Array.isArray(m.gmLabels) || m.gmLabels.includes("\\Starred") === !!m.flagged;
+        const saved = sk ? S.confirmedFlags.get(sk) : null;
+        const hasPendingIntent = !!sk && (S.flagOperations.has(sk) || S.seenIntents.has(sk));
+        const prevLogical = lk ? S.logicalFlags.get(lk) : null;
+        const prevSeenMut = prevLogical?.seen?.origin === "mutation";
+        const prevFlagMut = prevLogical?.flagged?.origin === "mutation";
+        const observedOnlyMatch = !hasPendingIntent && (
+          (!saved && !revIsInt) || (
+            saved?.seen && saved?.flagged
+            && saved.seen.origin !== "mutation" && saved.flagged.origin !== "mutation"
+            && saved.seen.value === raw.seen && saved.flagged.value === raw.flagged
+          )
+        );
+        if (
+          observedOnlyMatch
+          && !prevSeenMut && !prevFlagMut
+          && m.seen === raw.seen
+          && m.flagged === raw.flagged
+          && gmIdSame
+          && labelsSame
+          && starLabelConsistent
+        ) {
+          if (revIsInt) {
+            m._observedRev = Math.max(m._observedRev ?? -1, ev.flagsRevision);
+            if (saved) {
+              if (!Number.isSafeInteger(saved.seen.revision) || ev.flagsRevision >= saved.seen.revision) {
+                saved.seen.revision = ev.flagsRevision;
+              }
+              if (!Number.isSafeInteger(saved.flagged.revision) || ev.flagsRevision >= saved.flagged.revision) {
+                saved.flagged.revision = ev.flagsRevision;
+              }
+            }
+          }
+          return false;
+        }
+        const f = resolveFlagEventItem(m, raw);
+        if (!f) return false;
+        const seenChanged = typeof f.seen === "boolean" && m.seen !== f.seen;
+        const flaggedChanged = typeof f.flagged === "boolean" && m.flagged !== f.flagged;
+        const gmIdChanged = !!rawGmId && rawGmId !== curGmId;
+        const prevLabels = m.gmLabels;
+        if (seenChanged) m.seen = f.seen;
+        if (flaggedChanged) m.flagged = f.flagged;
+        if (gmIdChanged) m.gmMsgid = rawGmId;
+        if (labelsProvided && !sameLabels(m.gmLabels, raw.gmLabels)) m.gmLabels = [...raw.gmLabels];
+        syncGmailStarredLabel(m, m.flagged);
+        const effectiveLabelsChanged = !sameLabels(prevLabels, m.gmLabels);
+        if (!effectiveLabelsChanged) m.gmLabels = prevLabels;
+        if (gmIdChanged) registerLogicalIndex(m);
+        if (revIsInt) m._observedRev = Math.max(m._observedRev ?? -1, ev.flagsRevision);
+        const curLogical = logicalKey(m) ? S.logicalFlags.get(logicalKey(m)) : null;
+        const transitionedToObserved = (prevSeenMut && curLogical?.seen?.origin === "observed")
+          || (prevFlagMut && curLogical?.flagged?.origin === "observed");
+        if (seenChanged || flaggedChanged || gmIdChanged || effectiveLabelsChanged) {
+          anyFlagChanged = true;
+          changedSiblings.push(m);
+          virtualCandidates.push(m);
+          return true;
+        }
+        if (transitionedToObserved) observedTransitions.push(m);
+        return false;
+      };
       if (S.lists.has(folderKey)) {
         const list = S.lists.get(folderKey) || [];
         const kept = [];
         for (const m of list) {
           if (!flagsEventMatches(ev, m)) { kept.push(m); continue; }
           const raw = byUid.get(m.uid);
-          const f = resolveFlagEventItem(m, raw);
-          if (f) {
-            m.seen = f.seen;
-            m.flagged = f.flagged;
-            if (typeof raw.gmMsgid === "string" && raw.gmMsgid) m.gmMsgid = raw.gmMsgid;
-            if (Array.isArray(raw.gmLabels)) m.gmLabels = [...raw.gmLabels];
-            syncGmailStarredLabel(m, m.flagged);
-            registerLogicalIndex(m);
-            siblingUpdates.push(m);
+          if (raw) {
+            applyRawToMsg(m, raw);
             kept.push(m);
           } else if (partial || m.uid < ev.minUid || isSel(m) || olderFlagsSnapshot(m, ev.flagsRevision, { serverPush: true })) {
             kept.push(m);
           } else {
             deleteCanonicalEntity(m);
+            anyRemoved = true;
           }
         }
-        S.lists.set(folderKey, kept);
+        if (kept.length !== list.length) S.lists.set(folderKey, kept);
       } else if (partial) {
         for (const raw of ev.items || []) {
           if (typeof raw.gmMsgid === "string" && raw.gmMsgid) {
             const temp = { accountId: a, receiveEpoch: ev.receiveEpoch ?? configured?.receiveEpoch ?? 1, folder: targetFolder, uidValidity: ev.uidValidity ?? 0, uid: raw.uid, gmMsgid: raw.gmMsgid };
             const f = resolveFlagEventItem(temp, raw);
-            siblingUpdates.push({ ...temp, seen: f.seen, flagged: f.flagged, gmMsgid: raw.gmMsgid, gmLabels: raw.gmLabels });
+            if (f) changedSiblings.push({ ...temp, seen: f.seen, flagged: f.flagged, gmMsgid: raw.gmMsgid, gmLabels: raw.gmLabels });
           }
         }
       }
@@ -2246,92 +2394,110 @@ function onMailEvent(ev) {
       for (const resKey of [folderKey, "__search"]) {
         const res = S.results.get(resKey);
         if (!res?.items) continue;
-        res.items = res.items.filter((m) => {
-          if (m.accountId !== a || m.folder !== targetFolder || !flagsEventMatches(ev, m)) return true;
+        const kept = [];
+        for (const m of res.items) {
+          if (m.accountId !== a || m.folder !== targetFolder || !flagsEventMatches(ev, m)) {
+            kept.push(m);
+            continue;
+          }
           const raw = byUid.get(m.uid);
-          const f = resolveFlagEventItem(m, raw);
-          if (f) {
-            Object.assign(m, { seen: f.seen, flagged: f.flagged });
-            if (typeof raw.gmMsgid === "string" && raw.gmMsgid) m.gmMsgid = raw.gmMsgid;
-            if (Array.isArray(raw.gmLabels)) m.gmLabels = [...raw.gmLabels];
-            syncGmailStarredLabel(m, m.flagged);
-            siblingUpdates.push(m);
+          if (raw) {
+            applyRawToMsg(m, raw);
+            kept.push(m);
+          } else if (partial || m.uid < ev.minUid || isSel(m) || olderFlagsSnapshot(m, ev.flagsRevision, { serverPush: true })) {
+            kept.push(m);
+          } else {
+            anyRemoved = true;
           }
-          return !!f || partial || m.uid < ev.minUid || isSel(m) || olderFlagsSnapshot(m, ev.flagsRevision, { serverPush: true });
-        });
+        }
+        if (kept.length !== res.items.length) res.items = kept;
       }
-      // Gmail 同一逻辑邮件跨文件夹副本同步标记
-      for (const u of siblingUpdates) {
-        if (typeof u.gmMsgid !== "string" || !u.gmMsgid) continue;
+      // Gmail 同一逻辑邮件跨文件夹副本同步标记（仅查 S.byLogicalId O(1)，不扫描 allLists()）
+      const syncLogicalSiblings = (u, recordVisibleChanges) => {
+        if (typeof u.gmMsgid !== "string" || !u.gmMsgid) return;
         const lk = `${a}|${u.receiveEpoch ?? configured?.receiveEpoch ?? 1}|gm:${u.gmMsgid}`;
+        const skSet = S.byLogicalId.get(lk);
+        if (!skSet || !skSet.size) return;
         const logicalMap = S.logicalFlags.get(lk);
-        const sibSet = new Set();
-        for (const sk of S.byLogicalId.get(lk) || []) {
+        for (const sk of skSet) {
           const sib = S.messages.get(sk);
-          if (sib && sib !== u && sib.folder !== targetFolder) sibSet.add(sib);
-        }
-        for (const list of allLists()) {
-          for (const sib of list) {
-            if (sib !== u && sib.accountId === a && sib.folder !== targetFolder && (sib.receiveEpoch ?? 1) === (u.receiveEpoch ?? 1) && sib.gmMsgid === u.gmMsgid) {
-              sibSet.add(sib);
-            }
-          }
-        }
-        for (const sib of sibSet) {
-          const sibSk = entitySourceKey(sib);
-          const sibSaved = sibSk ? S.confirmedFlags.get(sibSk) : null;
+          if (!sib || sib === u || sib.folder === targetFolder) continue;
+          const sibSaved = S.confirmedFlags.get(sk);
+          let sibChanged = false;
           if (typeof u.seen === "boolean") {
-            sib.seen = u.seen;
+            if (sib.seen !== u.seen) { sib.seen = u.seen; sibChanged = true; }
             if (sibSaved?.seen && logicalMap?.seen?.origin === "observed") {
               sibSaved.seen = { ...sibSaved.seen, value: u.seen, origin: "observed" };
             }
           }
           if (typeof u.flagged === "boolean") {
-            sib.flagged = u.flagged;
+            if (sib.flagged !== u.flagged) { sib.flagged = u.flagged; sibChanged = true; }
+            const beforeStar = sib.gmLabels;
             syncGmailStarredLabel(sib, u.flagged);
+            if (sib.gmLabels !== beforeStar) sibChanged = true;
             if (sibSaved?.flagged && logicalMap?.flagged?.origin === "observed") {
               sibSaved.flagged = { ...sibSaved.flagged, value: u.flagged, origin: "observed" };
             }
           }
-          if (Array.isArray(u.gmLabels)) {
+          if (Array.isArray(u.gmLabels) && !sameLabels(sib.gmLabels, u.gmLabels)) {
+            const prevSibLabels = sib.gmLabels;
             sib.gmLabels = [...u.gmLabels];
             syncGmailStarredLabel(sib, sib.flagged);
+            if (sameLabels(prevSibLabels, sib.gmLabels)) sib.gmLabels = prevSibLabels;
+            else sibChanged = true;
+          }
+          if (sibChanged && recordVisibleChanges) {
+            anyFlagChanged = true;
+            virtualCandidates.push(sib);
           }
         }
-      }
+      };
+      for (const u of changedSiblings) syncLogicalSiblings(u, true);
+      for (const u of observedTransitions) syncLogicalSiblings(u, false);
       // 聚合视图同步；不再符合视图条件或在别处删除的移出（正在阅读的除外）
-      for (const view of ["__unread", "__starred"]) {
-        const k = key(a, view);
-        const virtual = S.lists.get(k);
-        if (!virtual) continue;
-        S.lists.set(k, virtual.filter((m) => {
-          if (m.folder === targetFolder && flagsEventMatches(ev, m)) {
-            const raw = byUid.get(m.uid);
-            const f = resolveFlagEventItem(m, raw);
-            if (f) {
-              Object.assign(m, { seen: f.seen, flagged: f.flagged });
-              if (typeof raw.gmMsgid === "string" && raw.gmMsgid) m.gmMsgid = raw.gmMsgid;
-              if (Array.isArray(raw.gmLabels)) m.gmLabels = [...raw.gmLabels];
-              syncGmailStarredLabel(m, m.flagged);
-              const matchesView = view === "__unread" ? !f.seen : !!f.flagged;
-              return matchesView || isSel(m);
+      if (anyFlagChanged || anyRemoved || !S.lists.has(folderKey)) {
+        for (const view of ["__unread", "__starred"]) {
+          const k = key(a, view);
+          const virtual = S.lists.get(k);
+          if (!virtual) continue;
+          const kept = [];
+          let virtualChanged = false;
+          for (const m of virtual) {
+            if (m.folder === targetFolder && flagsEventMatches(ev, m)) {
+              const raw = byUid.get(m.uid);
+              if (raw) {
+                if (applyRawToMsg(m, raw)) virtualChanged = true;
+                const matchesView = view === "__unread" ? !m.seen : !!m.flagged;
+                if (matchesView || isSel(m)) kept.push(m);
+                else { virtualChanged = true; anyRemoved = true; }
+              } else if (partial || m.uid < ev.minUid || isSel(m) || olderFlagsSnapshot(m, ev.flagsRevision, { serverPush: true })) {
+                kept.push(m);
+              } else {
+                virtualChanged = true;
+                anyRemoved = true;
+              }
+            } else {
+              const matchesView = view === "__unread" ? !m.seen : !!m.flagged;
+              if (matchesView || isSel(m)) kept.push(m);
+              else { virtualChanged = true; anyRemoved = true; }
             }
-            return partial || m.uid < ev.minUid || isSel(m) || olderFlagsSnapshot(m, ev.flagsRevision, { serverPush: true });
           }
-          const matchesView = view === "__unread" ? !m.seen : !!m.flagged;
-          return matchesView || isSel(m);
-        }));
+          if (virtualChanged || kept.length !== virtual.length) S.lists.set(k, kept);
+        }
       }
-      syncVirtualListsForAccount(a, siblingUpdates);
+      if (!anyFlagChanged && !anyRemoved) return;
+      syncVirtualListsForAccount(a, virtualCandidates);
+      scheduleSidebarCounts({ accountId: a });
       break;
     }
     case "unread": {
       const unreadRev = ev.flagsRevision ?? ev.flags_revision;
       if (Number.isSafeInteger(unreadRev)) {
-        if (Number.isSafeInteger(live.unreadRevision) && unreadRev < live.unreadRevision) break;
+        if (Number.isSafeInteger(live.unreadRevision) && unreadRev < live.unreadRevision) return;
         live.unreadRevision = unreadRev;
         live.unreadCountRevision = Math.max(live.unreadCountRevision || 0, unreadRev);
       }
+      if (live.unread === ev.count) return;
       live.unread = ev.count;
       updateBadge();
       break;
@@ -2353,14 +2519,16 @@ function onMailEvent(ev) {
 // 渲染
 // ---------------------------------------------------------------------------
 function render() {
-  syncNativeMenu();
-  if (!S.accounts.length) {
-    renderWelcome();
-    return;
-  }
-  renderSidebar();
-  renderList();
-  renderReader();
+  withRenderListCache(() => {
+    syncNativeMenu();
+    if (!S.accounts.length) {
+      renderWelcome();
+      return;
+    }
+    renderSidebar();
+    renderList();
+    renderReader();
+  });
 }
 
 function syncSummary() {
@@ -2627,6 +2795,7 @@ function rowHtml(g, grouped, multi) {
 }
 
 function renderList() {
+  return withRenderListCache(() => {
   if (typeof batchDrag !== "undefined" && batchDrag) { deferredListRender = true; return; }
   if (renderProductivityList()) return;
   reconcileBatchScope();
@@ -2751,6 +2920,7 @@ function renderList() {
     (replacement || rowsEl)?.focus({ preventScroll: true });
     if (replacement && searchCaret) replacement.setSelectionRange?.(...searchCaret);
   }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -3177,6 +3347,7 @@ function updateReaderFloatNav() {
 }
 
 function renderReader() {
+  return withRenderListCache(() => {
   syncNativeMenu();
   const r = $("#reader");
   const m = findMsg(S.sel);
@@ -3344,6 +3515,7 @@ function renderReader() {
   renderReaderHint();
   updateReaderFloatNav();
   syncDockedComposeLayout();
+  });
 }
 
 function highlightReaderSearch() {
@@ -3409,15 +3581,19 @@ function fitMailFrame(frame, doc) {
 function sizeMailImages(doc, fit, signal = null) {
   // WebKit can inflate an undecoded image when height:auto overrides its HTML
   // height. Keep that placeholder height until a real image ratio is available.
+  const MAX_POLL_TICKS = 150;
+  const MAX_POLL_MS = 15000;
   const pending = new Set();
   let pollTimer = null;
+  let pollTicks = 0;
+  let pollStartedAt = 0;
   const stopPoll = () => {
     if (pollTimer != null) {
       clearTimeout(pollTimer);
       pollTimer = null;
     }
   };
-  signal?.addEventListener?.("abort", stopPoll, { once: true });
+  signal?.addEventListener?.("abort", () => { stopPoll(); pending.clear(); }, { once: true });
   const pollPending = () => {
     pollTimer = null;
     if (signal?.aborted) return pending.clear();
@@ -3430,15 +3606,21 @@ function sizeMailImages(doc, fit, signal = null) {
       }
     }
     if (anyChanged) fit();
-    if (pending.size && typeof setTimeout === "function") {
+    pollTicks++;
+    const elapsed = pollStartedAt ? (Date.now() - pollStartedAt) : 0;
+    if (pending.size && pollTicks < MAX_POLL_TICKS && elapsed < MAX_POLL_MS && typeof setTimeout === "function") {
       pollTimer = setTimeout(pollPending, 80);
       pollTimer?.unref?.();
+    } else if (pending.size) {
+      pending.clear();
     }
   };
   const trackPending = (img) => {
     if (img.complete || signal?.aborted || typeof doc.readyState !== "string" || typeof setTimeout !== "function") return;
     pending.add(img);
     if (pollTimer == null) {
+      pollTicks = 0;
+      pollStartedAt = Date.now();
       pollTimer = setTimeout(pollPending, 80);
       pollTimer?.unref?.();
     }
@@ -4327,8 +4509,12 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
   let activeWorkers = 0;
   const fetchQueue = [];
   const workerPromises = new Set();
+  const DIRECT_POLL_MAX_TICKS = 150;
+  const DIRECT_POLL_MAX_MS = 15000;
   const directChecks = new Set();
   let directPollTimer = null;
+  let directPollTicks = 0;
+  let directPollStartedAt = 0;
   const stopDirectPoll = () => {
     if (directPollTimer != null) {
       clearTimeout(directPollTimer);
@@ -4337,6 +4523,7 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
   };
   signal?.addEventListener?.("abort", () => {
     stopDirectPoll();
+    directChecks.clear();
     while (fetchQueue.length) {
       const item = fetchQueue.shift();
       item?.onDone?.();
@@ -4345,13 +4532,28 @@ async function hydrateRemoteImages(doc, accountId, signal, { onStatus = null, fo
   const sweepDirect = () => {
     for (const check of [...directChecks]) check();
   };
-  const ensureDirectPoll = () => {
+  const ensureDirectPoll = (isContinuation = false) => {
     if (!directChecks.size || directPollTimer != null || signal?.aborted || typeof setTimeout !== "function") return;
+    if (!isContinuation) {
+      directPollTicks = 0;
+      directPollStartedAt = Date.now();
+    }
+    if (directPollTicks >= DIRECT_POLL_MAX_TICKS || (Date.now() - directPollStartedAt) >= DIRECT_POLL_MAX_MS) {
+      directChecks.clear();
+      return;
+    }
     directPollTimer = setTimeout(() => {
       directPollTimer = null;
       if (signal?.aborted) return;
+      directPollTicks++;
       sweepDirect();
-      if (directChecks.size) ensureDirectPoll();
+      if (directChecks.size) {
+        if (directPollTicks < DIRECT_POLL_MAX_TICKS && (Date.now() - directPollStartedAt) < DIRECT_POLL_MAX_MS) {
+          ensureDirectPoll(true);
+        } else {
+          directChecks.clear();
+        }
+      }
     }, 100);
     directPollTimer?.unref?.();
   };
@@ -4724,7 +4926,15 @@ let openSeq = 0;
 const TH = () => window.MailBeaconThreads;
 const isMine = (m) => S.accounts.some((a) => a.email.toLowerCase() === String(m.fromAddr || "").toLowerCase());
 /** 会话模式下当前列表的分组；不是会话模式时为 null。 */
-const listGroups = () => (S.threads ? TH().groupThreads(currentList(), isMine) : null);
+const listGroups = () => {
+  if (renderListCache?.hasGroups) return renderListCache.groups;
+  const groups = S.threads ? TH().groupThreads(currentList(), isMine) : null;
+  if (renderListCache) {
+    renderListCache.groups = groups;
+    renderListCache.hasGroups = true;
+  }
+  return groups;
+};
 /** 这一行是不是正在看的会话（看的可能是已发送里自己的回复，不在列表里）。按邮件位置比较：列表刷新后是新对象。 */
 const inThread = (x) => !!S.thread?.items.some((y) => sameMsg(y, x.accountId, x.folder, x.uid));
 const groupSelected = (g) => g.items.some(isSel) || (!!S.thread?.items.some(isSel) && g.items.some(inThread));
@@ -4745,7 +4955,8 @@ function toggleThreads() {
 
 /** 选中的邮件所在的会话（只看已加载的列表）。 */
 function listedConversation(sel) {
-  const g = TH().groupThreads(currentList(), isMine).find((x) => x.items.some((m) => sameMsg(m, sel.accountId, sel.folder, sel.uid)));
+  const groups = listGroups() || TH().groupThreads(currentList(), isMine);
+  const g = groups.find((x) => x.items.some((m) => sameMsg(m, sel.accountId, sel.folder, sel.uid)));
   return g ? g.items : [];
 }
 
@@ -5134,7 +5345,7 @@ function clearBatch({ exit = true } = {}) {
 function reconcileBatchScope() {
   const scope = selectionScope();
   if (S.batchScope !== scope) { clearBatch(); S.batchScope = scope; }
-  S.batch = MS().retain(S.batch, selectionGroups());
+  if (S.batch.size) S.batch = MS().retain(S.batch, selectionGroups());
 }
 function enterBatchMode(selectAll = false) {
   finishBatchDrag(true);
@@ -5177,9 +5388,9 @@ function selectMailRow(id, range = false) {
   focusBatchRow(index);
 }
 function bulkBar() {
-  const selectedItems = MS().items(selectionGroups(), S.batch);
+  if (!S.batchMode && !S.batch.size) return "";
+  const selectedItems = S.batch.size ? MS().items(selectionGroups(), S.batch) : [];
   const count = selectedItems.length;
-  if (!S.batchMode && !count) return "";
   const busy = S.moving.size > 0 || !count;
   const allFlagged = count > 0 && selectedItems.every((m) => m.flagged);
   const actions = [["seen","已读"],["unseen","未读"],["flagged",allFlagged?"取消星标":"星标"],["archive","归档"],["move","移动"]];
@@ -11163,7 +11374,7 @@ document.addEventListener('visibilitychange',()=>{if(document.documentElement)do
     listen("body-cache-cleared", e => onBodyCacheCleared(e.payload)),
     listen("attachments-dropped", (e) => onAttachmentsDropped(e.payload)),
     listen("outbox", (e) => onOutboxEvent(e.payload)),
-    listen("sidebarCounts", () => scheduleSidebarCounts()),
+    listen("sidebarCounts", (e) => onSidebarCountsEvent(e.payload)),
     listen("send-record-changed", e => { onSendRecord(e.payload); window.MailBeaconSendRecords?.changed(); }),
     listen("mail-reminder-changed", e => { upsertReminder(e.payload); renderSidebar(); renderList(); }),
     listen("attachment-preview-closed", e => window.MailBeaconAttachments?.nativeClosed(e.payload)),

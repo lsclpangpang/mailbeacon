@@ -232,14 +232,26 @@
   document.addEventListener("reset", (event) => {
     queueMicrotask(() => event.target.querySelectorAll("select").forEach(refresh));
   });
+  const IGNORED_TARGET_SELECTOR = "#sidebar, #toast, #send-buffer-stack, #compose-dock, #list .rows, #list .list-head, #list .filter-bar, #list .bulk-bar, #list .attachment-items, #list .reminder-items, #reader .read-scroll, #reader .toolbar, #reader .reader-empty, #reader .reader-hint, #reader .reader-float-nav, #reader .reader-link-preview";
+  const IGNORED_ADDED_SELECTOR = ".mail-row, .row, .rows, .rows-window, .rows-top, .rows-bottom, .list-head, .filter-bar, .bulk-bar, .list-note, .list-more, .list-updates, .list-empty, .skeleton, .attachment-item, .reminder-card, .mail-card, .read-scroll, #reader .toolbar, .reader-empty, .reader-hint, .reader-float-nav, .reader-link-preview";
+  function isIgnoredMutationTarget(target) {
+    return !!(target && typeof target.closest === "function" && target.closest(IGNORED_TARGET_SELECTOR));
+  }
+  function isIgnoredAddedNode(node) {
+    if (!node || node.nodeType !== 1) return true;
+    if (node.tagName === "SELECT") return false;
+    if (node.classList?.contains("mail-row") || node.classList?.contains("row")) return true;
+    return typeof node.matches === "function" && node.matches(IGNORED_ADDED_SELECTOR);
+  }
   new MutationObserver((records) => {
     if (opened && !opened.control.select.isConnected) close();
     for (const record of records) {
-      for (const node of record.addedNodes) {
-        if (node.nodeType === 1 && !node.classList?.contains("row")) mount(node);
-      }
       const target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
-      const select = target?.closest("select");
+      if (isIgnoredMutationTarget(target)) continue;
+      for (const node of record.addedNodes) {
+        if (!isIgnoredAddedNode(node)) mount(node);
+      }
+      const select = target?.closest?.("select");
       if (select) {
         // Option indices and labels may have changed while the menu was open.
         if (opened?.control.select === select) close();
