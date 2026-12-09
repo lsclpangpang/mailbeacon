@@ -15,7 +15,6 @@ use std::{
 use anyhow::{Context, Result};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_notification::NotificationExt;
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
     time::timeout,
@@ -1541,17 +1540,17 @@ fn notify(app: &AppHandle, acct: &Account, folder: &str, label: &str, msgs: &[Su
         }
         #[cfg(not(windows))]
         {
-            let mut builder = app
-                .notification()
-                .builder()
-                .title(payload.title)
-                .body(payload.body)
-                .extra("accountId", &payload.account_id)
-                .extra("folder", &payload.folder);
-            if let Some(uid) = payload.uid {
-                builder = builder.extra("uid", uid);
-            }
-            let _ = builder.show();
+            let summary = payload
+                .uid
+                .and_then(|uid| msgs.iter().find(|msg| msg.uid == uid));
+            let target = crate::notification_route::Target {
+                account_id: payload.account_id,
+                folder: payload.folder,
+                uid: payload.uid,
+                receive_epoch: acct.receive_epoch,
+                uid_validity: summary.map(|msg| msg.uid_validity).filter(|v| *v > 0),
+            };
+            crate::show_system_notification(app, &payload.title, &payload.body, Some(target));
         }
     }
 }

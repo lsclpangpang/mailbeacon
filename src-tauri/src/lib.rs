@@ -37,6 +37,8 @@ mod export;
 mod html_mail;
 mod imap;
 mod lanes;
+#[cfg(target_os = "macos")]
+mod macos_notify;
 mod mail_read_commands;
 mod mail_ref;
 mod mime;
@@ -69,7 +71,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -79,6 +81,7 @@ use futures::future::BoxFuture;
 use serde::Serialize;
 use tauri::menu::MenuBuilder;
 use tauri::{AppHandle, Emitter, Manager, State, async_runtime::JoinHandle};
+#[cfg(not(target_os = "macos"))]
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use tokio::{sync::broadcast, time::timeout};
@@ -415,6 +418,7 @@ struct BackgroundDeltaJob {
 pub struct AppState {
     compose_recovery: compose_recovery::ComposeRecovery,
     send_buffer_wake: tokio::sync::Notify,
+    mail_reminders_wake: tokio::sync::Notify,
     compose_publish_gate: tokio::sync::Mutex<()>,
     mail_reminder_scans: Mutex<HashMap<String, Arc<AtomicBool>>>,
     operations: std::result::Result<operations::Journal, String>,
@@ -537,6 +541,8 @@ impl AppState {
         if let Ok(records) = &self.send_records {
             if let Err(error) = records.invalidate_reminders(account_id, old_epoch, false) {
                 eprintln!("旧邮箱提醒隔离失败：{error:#}");
+            } else {
+                self.mail_reminders_wake.notify_one();
             }
         }
         if let Some(scan) = self.mail_reminder_scans.lock().unwrap().get(account_id) {
@@ -1950,73 +1956,7 @@ impl AppState {
             return;
         }
         let mut live = self.live.lock().unwrap();
-        match ev {
-            Event::Status {
-                account_id,
-                state,
-                detail,
-            } => {
-                let l = live.entry(account_id.to_string()).or_default();
-                l.state = state.to_string();
-                l.detail = detail.clone();
-            }
-            Event::Inbox {
-                account_id,
-                messages,
-                ..
-            } => live.entry(account_id.to_string()).or_default().inbox = messages.clone(),
-            Event::NewMail {
-                account_id,
-                messages,
-                ..
-            } => {
-                let l = live.entry(account_id.to_string()).or_default();
-                let mut all = messages.clone();
-                all.append(&mut l.inbox);
-                l.inbox = all;
-            }
-            Event::Unread {
-                account_id, count, ..
-            } => live.entry(account_id.to_string()).or_default().unread = *count,
-            Event::Flags {
-                account_id,
-                folder,
-                min_uid,
-                items,
-                partial,
-                ..
-            } => {
-                if let Some(l) = live.get_mut(*account_id) {
-                    let is_inbox = folder.eq_ignore_ascii_case("INBOX");
-                    if is_inbox && !*partial {
-                        l.inbox
-                            .retain(|m| m.uid < *min_uid || items.iter().any(|f| f.uid == m.uid));
-                    }
-                    for f in items {
-                        for m in &mut l.inbox {
-                            if (is_inbox && m.uid == f.uid)
-                                || (f.gm_msgid.is_some() && m.gm_msgid == f.gm_msgid)
-                            {
-                                m.seen = f.seen;
-                                m.flagged = f.flagged;
-                                if let Some(ref labels) = f.gm_labels {
-                                    m.gm_labels = labels.clone();
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Event::AutoDownload { .. }
-            | Event::BulkDownload { .. }
-            | Event::RuleError { .. }
-            | Event::SearchIndex { .. }
-            | Event::ListIndex { .. }
-            | Event::FolderChanged { .. }
-            | Event::MessageProgress { .. }
-            | Event::MessagePartial { .. }
-            | Event::BodyCache { .. } => {}
-        }
+        record_live_event(&mut live, ev);
     }
 
     fn start_watcher(&self, app: &AppHandle, acct: Account, secrets: credentials::AccountSecrets) {
@@ -2148,6 +2088,110 @@ impl AppState {
         tauri::async_runtime::spawn(async move {
             verify_folder_freshness_once(&app, &index, &account_id, epoch, &folder).await;
         });
+    }
+}
+
+const LIVE_INBOX_CAP: usize = 200;
+
+fn record_live_event(live: &mut HashMap<String, Live>, ev: &Event) {
+    match ev {
+        Event::Status {
+            account_id,
+            state,
+            detail,
+        } => {
+            let l = live.entry(account_id.to_string()).or_default();
+            l.state = state.to_string();
+            l.detail = detail.clone();
+        }
+        Event::Inbox {
+            account_id,
+            messages,
+            ..
+        } => {
+            let mut inbox = messages.clone();
+            inbox.truncate(LIVE_INBOX_CAP);
+            live.entry(account_id.to_string()).or_default().inbox = inbox;
+        }
+        Event::NewMail {
+            account_id,
+            messages,
+            ..
+        } => {
+            let l = live.entry(account_id.to_string()).or_default();
+            let incoming_uids: std::collections::HashSet<u32> =
+                messages.iter().map(|m| m.uid).collect();
+            let mut all = messages.clone();
+            for existing in l.inbox.drain(..) {
+                if !incoming_uids.contains(&existing.uid) {
+                    all.push(existing);
+                }
+            }
+            all.truncate(LIVE_INBOX_CAP);
+            l.inbox = all;
+        }
+        Event::Unread {
+            account_id, count, ..
+        } => live.entry(account_id.to_string()).or_default().unread = *count,
+        Event::Flags {
+            account_id,
+            folder,
+            min_uid,
+            items,
+            partial,
+            ..
+        } => {
+            if let Some(l) = live.get_mut(*account_id) {
+                let is_inbox = folder.eq_ignore_ascii_case("INBOX");
+                let by_uid: HashMap<u32, &imap::FlagState> = if is_inbox {
+                    items.iter().map(|f| (f.uid, f)).collect()
+                } else {
+                    HashMap::new()
+                };
+                if is_inbox && !*partial {
+                    l.inbox
+                        .retain(|m| m.uid < *min_uid || by_uid.contains_key(&m.uid));
+                }
+                let by_gm: HashMap<&str, &imap::FlagState> = items
+                    .iter()
+                    .filter_map(|f| {
+                        f.gm_msgid
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(|gm| (gm, f))
+                    })
+                    .collect();
+                for m in &mut l.inbox {
+                    let matched = (if is_inbox {
+                        by_uid.get(&m.uid).copied()
+                    } else {
+                        None
+                    })
+                    .or_else(|| {
+                        m.gm_msgid
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .and_then(|gm| by_gm.get(gm).copied())
+                    });
+                    if let Some(f) = matched {
+                        m.seen = f.seen;
+                        m.flagged = f.flagged;
+                        if let Some(ref labels) = f.gm_labels {
+                            m.gm_labels = labels.clone();
+                        }
+                    }
+                }
+            }
+        }
+        Event::AutoDownload { .. }
+        | Event::BulkDownload { .. }
+        | Event::RuleError { .. }
+        | Event::SearchIndex { .. }
+        | Event::ListIndex { .. }
+        | Event::FolderChanged { .. }
+        | Event::MessageProgress { .. }
+        | Event::MessagePartial { .. }
+        | Event::BodyCache { .. } => {}
     }
 }
 
@@ -2885,6 +2929,8 @@ async fn remove_account(state: State<'_, AppState>, account_id: String) -> CmdRe
     for warning in warnings {
         eprintln!("邮箱已移除，本地清理待重试：{warning}");
     }
+    state.send_buffer_wake.notify_one();
+    state.mail_reminders_wake.notify_one();
     let bulk_control = state
         .bulk_downloads
         .lock()
@@ -7788,21 +7834,35 @@ async fn save_to_sent(state: &AppState, id: &str, message_id: &str, raw: Vec<u8>
     Ok(())
 }
 
+static LAST_BADGE: AtomicI64 = AtomicI64::new(-1);
+
+fn badge_tooltip(count: i64) -> String {
+    if count > 0 {
+        format!("MailBeacon · {count} 封未读")
+    } else {
+        "MailBeacon".into()
+    }
+}
+
+fn should_apply_badge(last: &AtomicI64, count: i64) -> bool {
+    let normalized = count.max(0);
+    last.swap(normalized, Ordering::AcqRel) != normalized
+}
+
 /// Dock 图标上的未读数，同时更新托盘图标的提示文字。
 /// Dock 角标只在 macOS 上设置：Linux 上这个调用走 D-Bus，没有会话总线时会卡住主线程。
 #[tauri::command]
 fn set_badge(app: AppHandle, count: i64) {
+    let normalized = count.max(0);
+    if !should_apply_badge(&LAST_BADGE, normalized) {
+        return;
+    }
     #[cfg(target_os = "macos")]
     if let Some(w) = app.get_webview_window("main") {
-        let _ = w.set_badge_count(if count > 0 { Some(count) } else { None });
+        let _ = w.set_badge_count((normalized > 0).then_some(normalized));
     }
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let tip = if count > 0 {
-            format!("MailBeacon · {count} 封未读")
-        } else {
-            "MailBeacon".into()
-        };
-        let _ = tray.set_tooltip(Some(tip));
+        let _ = tray.set_tooltip(Some(badge_tooltip(normalized)));
     }
 }
 
@@ -7860,7 +7920,7 @@ fn save_prefs(
     Ok(prefs)
 }
 
-fn show_main_window(app: &AppHandle) {
+pub(crate) fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
@@ -7893,9 +7953,10 @@ fn build_tray(app: &AppHandle, enabled: bool) -> tauri::Result<()> {
         .separator()
         .text("tray-quit", "退出 MailBeacon")
         .build()?;
+    let cached_badge = LAST_BADGE.load(Ordering::Acquire).max(0);
     let mut tray = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
-        .tooltip("MailBeacon")
+        .tooltip(badge_tooltip(cached_badge))
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "tray-show" => show_main_window(app),
@@ -7941,6 +8002,50 @@ fn current_notification_target(
     let store = state.store.lock().unwrap();
     let account = store.get(&target.account_id)?;
     (account.receive_epoch == target.receive_epoch).then_some(target)
+}
+
+pub(crate) fn deliver_notification_target(
+    app: &AppHandle,
+    target: notification_route::Target,
+) {
+    let deliver = app
+        .try_state::<NotificationInbox>()
+        .map(|inbox| inbox.0.lock().unwrap().push(target.clone()))
+        .unwrap_or(Some(target));
+    if let Some(target) = deliver.and_then(|t| current_notification_target(app, t)) {
+        let _ = app.emit("open-mail", target);
+    }
+}
+
+/// 跨平台系统通知投递入口：macOS 使用单一事件驱动 delegate（零线程/零轮询），
+/// 其他桌面平台继续使用 `tauri-plugin-notification`。
+pub(crate) fn show_system_notification(
+    app: &AppHandle,
+    title: &str,
+    body: &str,
+    target: Option<notification_route::Target>,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        macos_notify::show(app, title, body, target.as_ref());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut builder = app.notification().builder().title(title).body(body);
+        if let Some(target) = target {
+            builder = builder
+                .extra("accountId", &target.account_id)
+                .extra("folder", &target.folder)
+                .extra("receiveEpoch", target.receive_epoch);
+            if let Some(uid) = target.uid {
+                builder = builder.extra("uid", uid);
+            }
+            if let Some(validity) = target.uid_validity {
+                builder = builder.extra("uidValidity", validity);
+            }
+        }
+        let _ = builder.show();
+    }
 }
 
 /// Drain cold-start clicks only after the main webview has accounts and listeners.
@@ -7995,6 +8100,8 @@ fn notification_activation(app: &AppHandle, args: &[String], initial: bool) {
 fn platform_plugins(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     #[cfg(windows)]
     let builder = builder.plugin(tauri_plugin_deep_link::init());
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.plugin(tauri_plugin_notification::init());
     builder
 }
 
@@ -8014,7 +8121,6 @@ pub fn run() {
     platform_plugins(builder)
         .manage(NotificationInbox::default())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec![HIDDEN_FLAG]),
@@ -8054,7 +8160,8 @@ pub fn run() {
             })
             .build()?;
 
-            // 通知点击：亮起主窗口，并按 extras 定位到对应邮件
+            // 通知点击：亮起主窗口，并按 extras 定位到对应邮件（macOS delegate 在 AppState 就绪后注册）
+            #[cfg(not(target_os = "macos"))]
             {
                 let handle = app.handle().clone();
                 let _ = app.notification().on_action(move |performed| {
@@ -8079,12 +8186,33 @@ pub fn run() {
                     if account_id.is_empty() || folder.is_empty() {
                         return;
                     }
-                    let uid = extra.get("uid").and_then(|v| {
+                    let parse_u32 = |key: &str| {
+                        extra.get(key).and_then(|v| {
+                            v.as_u64()
+                                .and_then(|n| u32::try_from(n).ok())
+                                .or_else(|| v.as_i64().and_then(|n| u32::try_from(n).ok()))
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
+                    };
+                    let uid = parse_u32("uid");
+                    let receive_epoch = extra.get("receiveEpoch").and_then(|v| {
                         v.as_u64()
-                            .and_then(|n| u32::try_from(n).ok())
-                            .or_else(|| v.as_i64().and_then(|n| u32::try_from(n).ok()))
+                            .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
                             .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
                     });
+                    if let Some(receive_epoch) = receive_epoch.filter(|&e| e > 0) {
+                        deliver_notification_target(
+                            &handle,
+                            notification_route::Target {
+                                account_id,
+                                folder,
+                                uid,
+                                receive_epoch,
+                                uid_validity: parse_u32("uidValidity").filter(|&v| v > 0),
+                            },
+                        );
+                        return;
+                    }
                     let mut payload = serde_json::json!({
                         "accountId": account_id,
                         "folder": folder,
@@ -8206,6 +8334,7 @@ pub fn run() {
             app.manage(AppState {
                 compose_recovery,
                 send_buffer_wake: tokio::sync::Notify::new(),
+                mail_reminders_wake: tokio::sync::Notify::new(),
                 compose_publish_gate: tokio::sync::Mutex::new(()),
                 mail_reminder_scans: Mutex::default(),
                 operations,
@@ -8264,6 +8393,8 @@ pub fn run() {
                 wake,
                 checks: sync::CheckMail::default(),
             });
+            #[cfg(target_os = "macos")]
+            macos_notify::install(app.handle());
             #[cfg(windows)]
             notification_activation(app.handle(), &std::env::args().collect::<Vec<_>>(), true);
             // 窗口创建时是隐藏的（tauri.conf.json），免得开机启动时闪一下。
@@ -10285,5 +10416,113 @@ mod local_preview_tests {
         assert_eq!(observed_resumed, 65_536);
         assert_eq!(joined_date, 42_000);
         assert!(joined_raw.starts_with(b"Subject: Joined"));
+    }
+
+    #[test]
+    fn set_badge_deduplicates_unchanged_counts_and_formats_tooltip() {
+        let last = AtomicI64::new(-1);
+        assert!(should_apply_badge(&last, 0));
+        assert!(!should_apply_badge(&last, 0));
+        assert!(!should_apply_badge(&last, -5));
+        assert!(should_apply_badge(&last, 3));
+        assert!(!should_apply_badge(&last, 3));
+        assert!(should_apply_badge(&last, 0));
+        assert_eq!(badge_tooltip(0), "MailBeacon");
+        assert_eq!(badge_tooltip(-1), "MailBeacon");
+        assert_eq!(badge_tooltip(7), "MailBeacon · 7 封未读");
+    }
+
+    #[test]
+    fn record_live_event_caps_inbox_and_updates_flags_in_linear_time() {
+        let mut live: HashMap<String, Live> = HashMap::new();
+        let make_msg = |uid: u32, gm: Option<&str>| Summary {
+            account_id: "a1".into(),
+            folder: "INBOX".into(),
+            uid,
+            gm_msgid: gm.map(str::to_string),
+            ..Summary::default()
+        };
+
+        let initial: Vec<Summary> = (1..=150).rev().map(|u| make_msg(u, None)).collect();
+        record_live_event(
+            &mut live,
+            &Event::Inbox {
+                account_id: "a1",
+                messages: initial,
+                flags_revision: Some(1),
+            },
+        );
+        assert_eq!(live["a1"].inbox.len(), 150);
+
+        // Prepending 100 new messages (including overlapping UID 150) deduplicates and caps at 200.
+        let arrivals: Vec<Summary> = (150..=249)
+            .rev()
+            .map(|u| make_msg(u, (u == 249).then_some("gm-249")))
+            .collect();
+        record_live_event(
+            &mut live,
+            &Event::NewMail {
+                account_id: "a1",
+                messages: arrivals,
+                flags_revision: Some(2),
+            },
+        );
+        assert_eq!(live["a1"].inbox.len(), LIVE_INBOX_CAP);
+        assert_eq!(live["a1"].inbox[0].uid, 249);
+        assert_eq!(
+            live["a1"].inbox.iter().filter(|m| m.uid == 150).count(),
+            1,
+            "overlapping UID must not duplicate"
+        );
+
+        // Non-partial INBOX flags expunge missing UIDs >= min_uid and update matching UIDs.
+        record_live_event(
+            &mut live,
+            &Event::Flags {
+                account_id: "a1",
+                folder: "INBOX",
+                uid_validity: 7,
+                flags_revision: Some(3),
+                min_uid: 248,
+                items: vec![imap::FlagState {
+                    uid: 249,
+                    seen: true,
+                    flagged: true,
+                    gm_msgid: Some("gm-249".into()),
+                    gm_labels: Some(vec!["\\Inbox".into(), "\\Starred".into()]),
+                }],
+                partial: false,
+            },
+        );
+        assert!(live["a1"].inbox.iter().all(|m| m.uid != 248));
+        let top = &live["a1"].inbox[0];
+        assert_eq!(top.uid, 249);
+        assert!(top.seen && top.flagged);
+        assert_eq!(top.gm_labels, vec!["\\Inbox", "\\Starred"]);
+
+        // Non-INBOX partial sibling flags update matching gm_msgid without expunging INBOX rows.
+        let count_before = live["a1"].inbox.len();
+        record_live_event(
+            &mut live,
+            &Event::Flags {
+                account_id: "a1",
+                folder: "[Gmail]/All Mail",
+                uid_validity: 9,
+                flags_revision: Some(4),
+                min_uid: 999,
+                items: vec![imap::FlagState {
+                    uid: 999,
+                    seen: false,
+                    flagged: false,
+                    gm_msgid: Some("gm-249".into()),
+                    gm_labels: Some(vec!["\\Inbox".into()]),
+                }],
+                partial: true,
+            },
+        );
+        assert_eq!(live["a1"].inbox.len(), count_before);
+        let top = &live["a1"].inbox[0];
+        assert!(!top.seen && !top.flagged);
+        assert_eq!(top.gm_labels, vec!["\\Inbox"]);
     }
 }
