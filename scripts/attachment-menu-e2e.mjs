@@ -79,7 +79,17 @@ async function cleanup() {
     await Promise.race([exitPromise, sleep(3000)]);
     if (!exited) { chrome.kill("SIGKILL"); await Promise.race([exitPromise, sleep(2000)]); }
   }
-  if (profile) rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  if (profile) {
+    for (let attempt = 0; attempt < 10; attempt++) {
+      try {
+        rmSync(profile, { recursive: true, force: true });
+        break;
+      } catch (error) {
+        if (attempt === 9 || !["ENOTEMPTY", "EBUSY", "EPERM"].includes(error?.code)) break;
+        await sleep(150);
+      }
+    }
+  }
 }
 
 try {
