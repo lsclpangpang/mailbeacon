@@ -28,9 +28,27 @@ pub(crate) use rule_download::{cleanup_rule_mail, preserve_rule_mail, rule_mail_
 
 const UID_WINDOW: u32 = 500;
 const BATCH: usize = 20;
-const RETRY: Duration = Duration::from_secs(15);
+const RETRY_STEPS_SECS: [u64; 5] = [15, 30, 60, 120, 300];
 const MAX_KEYWORDS: usize = 100;
 const MAX_KEYWORD_CHARS: usize = 200;
+
+#[derive(Default)]
+struct RetryBackoff {
+    step: usize,
+}
+
+impl RetryBackoff {
+    fn next_delay(&mut self) -> Duration {
+        let last = RETRY_STEPS_SECS.len() - 1;
+        let secs = RETRY_STEPS_SECS[self.step.min(last)];
+        self.step = (self.step + 1).min(last);
+        Duration::from_secs(secs)
+    }
+
+    fn reset(&mut self) {
+        self.step = 0;
+    }
+}
 
 #[derive(Debug)]
 struct MailboxIdentityChanged;
@@ -426,7 +444,7 @@ pub struct Checkpoint {
     pub last_uid: u32,
 }
 
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     pub state: String,
@@ -1077,6 +1095,10 @@ pub fn commit(
     Ok(true)
 }
 
+fn should_emit_status(last: Option<&Status>, next: &Status) -> bool {
+    last != Some(next)
+}
+
 fn emit_status(app: &AppHandle, id: &str, revision: u64, state_name: &str, detail: String) {
     let state = app.state::<AppState>();
     let store = state.store.lock().unwrap();
@@ -1087,15 +1109,28 @@ fn emit_status(app: &AppHandle, id: &str, revision: u64, state_name: &str, detai
         return;
     }
     let settings = &account.auto_download;
+    let next = Status {
+        state: state_name.to_string(),
+        detail,
+        saved_count: settings.saved_count,
+        last_path: settings.last_path.clone(),
+    };
+    let changed = {
+        let recorded = state.auto_downloads.lock().unwrap();
+        should_emit_status(recorded.get(id), &next)
+    };
+    if !changed {
+        return;
+    }
     // 保持设置锁到事件入队，避免旧任务在关闭成功之后发出过时状态。
     sync::emit(
         app,
         Event::AutoDownload {
             account_id: id,
             state: state_name,
-            detail,
-            last_path: settings.last_path.clone(),
-            saved_count: settings.saved_count,
+            detail: next.detail,
+            last_path: next.last_path,
+            saved_count: next.saved_count,
         },
     );
 }
@@ -1272,7 +1307,27 @@ async fn drop_idle_session(session: &mut Option<Imap>) {
     }
 }
 
-/// 常驻但低开销的独立工作任务：收件事件立即唤醒，空闲时主动释放 IMAP 连接，错误与离线定时重试。
+async fn wait_for_retry(
+    triggers: &mut tokio::sync::broadcast::Receiver<String>,
+    wake: &mut tokio::sync::broadcast::Receiver<()>,
+    account_id: &str,
+    delay: Duration,
+) {
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            _ = &mut sleep => break,
+            message = triggers.recv() => match message {
+                Ok(account) if account != account_id => continue,
+                _ => break,
+            },
+            _ = wake.recv() => break,
+        }
+    }
+}
+
+/// 常驻但低开销的独立工作任务：收件事件立即唤醒，空闲时主动释放 IMAP 连接，错误与离线按指数退避重试。
 pub async fn watch(app: AppHandle, id: String) {
     let state = app.state::<AppState>();
     let mut triggers = state.download_wake.subscribe();
@@ -1281,10 +1336,12 @@ pub async fn watch(app: AppHandle, id: String) {
     let mut session: Option<Imap> = None;
     let mut previous_revision = None;
     let mut blocked_revision = None;
+    let mut retry_backoff = RetryBackoff::default();
     loop {
         // 已 MOVE 的原文独立落在本机队列；凭据失效、离线或 INBOX 重建都不能阻止重试。
         match rule_download::consume_async(&app, &id).await {
             Ok(drained) if drained.more => {
+                retry_backoff.reset();
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 continue;
             }
@@ -1301,6 +1358,11 @@ pub async fn watch(app: AppHandle, id: String) {
                 let Some(account) = config else {
                     break;
                 };
+                if previous_revision != Some(account.auto_download.revision) {
+                    previous_revision = Some(account.auto_download.revision);
+                    blocked_revision = None;
+                    retry_backoff.reset();
+                }
                 if account.auto_download.enabled {
                     emit_status(
                         &app,
@@ -1310,7 +1372,8 @@ pub async fn watch(app: AppHandle, id: String) {
                         format!("规则邮件自动保存失败，将自动重试：{error:#}"),
                     );
                 }
-                tokio::select! { _ = tokio::time::sleep(RETRY) => {}, _ = triggers.recv() => {}, _ = wake.recv() => {} }
+                let delay = retry_backoff.next_delay();
+                wait_for_retry(&mut triggers, &mut wake, &id, delay).await;
                 continue;
             }
         }
@@ -1329,6 +1392,11 @@ pub async fn watch(app: AppHandle, id: String) {
                 let Some(account) = config else {
                     break;
                 };
+                if previous_revision != Some(account.auto_download.revision) {
+                    previous_revision = Some(account.auto_download.revision);
+                    blocked_revision = None;
+                    retry_backoff.reset();
+                }
                 if account.auto_download.enabled {
                     emit_status(
                         &app,
@@ -1338,7 +1406,8 @@ pub async fn watch(app: AppHandle, id: String) {
                         format!("自动下载暂停：{error:#}"),
                     );
                 }
-                tokio::select! { _ = tokio::time::sleep(RETRY) => {}, _ = triggers.recv() => {}, _ = wake.recv() => {} }
+                let delay = retry_backoff.next_delay();
+                wait_for_retry(&mut triggers, &mut wake, &id, delay).await;
                 continue;
             }
         };
@@ -1347,6 +1416,7 @@ pub async fn watch(app: AppHandle, id: String) {
             drop_idle_session(&mut session).await;
             previous_revision = Some(settings.revision);
             blocked_revision = None;
+            retry_backoff.reset();
         }
         let mut more = false;
         let mut retry_needed = false;
@@ -1366,10 +1436,14 @@ pub async fn watch(app: AppHandle, id: String) {
             }
             .await;
             match result {
-                Ok(pending) => more = pending,
+                Ok(pending) => {
+                    retry_backoff.reset();
+                    more = pending;
+                }
                 Err(error) if error.is::<MailboxIdentityChanged>() => {
                     session = None;
                     blocked_revision = Some(settings.revision);
+                    retry_backoff.reset();
                     emit_status(
                         &app,
                         &id,
@@ -1383,6 +1457,7 @@ pub async fn watch(app: AppHandle, id: String) {
                 {
                     session = None;
                     blocked_revision = Some(settings.revision);
+                    retry_backoff.reset();
                     let detail = if crate::proxy::is_auth_failed(&error) {
                         format!("代理认证失败，自动下载已暂停：{error:#}")
                     } else {
@@ -1402,6 +1477,8 @@ pub async fn watch(app: AppHandle, id: String) {
                     );
                 }
             }
+        } else {
+            retry_backoff.reset();
         }
         if more {
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1410,18 +1487,8 @@ pub async fn watch(app: AppHandle, id: String) {
         // 当前批次已全部处理完毕：立即登出释放 IMAP 连接，空闲期零连接零轮询。
         drop_idle_session(&mut session).await;
         if retry_needed {
-            let sleep = tokio::time::sleep(RETRY);
-            tokio::pin!(sleep);
-            loop {
-                tokio::select! {
-                    _ = &mut sleep => break,
-                    message = triggers.recv() => match message {
-                        Ok(account) if account != id => continue,
-                        _ => break,
-                    },
-                    _ = wake.recv() => break,
-                }
-            }
+            let delay = retry_backoff.next_delay();
+            wait_for_retry(&mut triggers, &mut wake, &id, delay).await;
         } else {
             loop {
                 tokio::select! {
@@ -2922,5 +2989,67 @@ mod tests {
         *tampered.last_mut().unwrap() ^= 0xff;
         fs::write(&path1, &tampered).unwrap();
         assert!(verify_archived_local(dir.path(), "acct", cp, 1, &Settings::default()).is_err());
+    }
+
+    #[test]
+    fn retry_backoff_escalates_exponentially_to_300s_and_resets_on_healthy_run() {
+        let mut backoff = RetryBackoff::default();
+        let observed: Vec<u64> = (0..6).map(|_| backoff.next_delay().as_secs()).collect();
+        assert_eq!(observed, vec![15, 30, 60, 120, 300, 300]);
+        backoff.reset();
+        assert_eq!(backoff.next_delay(), Duration::from_secs(15));
+        assert_eq!(backoff.next_delay(), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn status_dedup_suppresses_identical_payloads_and_emits_on_any_change() {
+        let first = Status {
+            state: "error".into(),
+            detail: "自动下载失败，将自动重试：timeout".into(),
+            saved_count: 3,
+            last_path: Some("/tmp/a.eml".into()),
+        };
+        assert!(should_emit_status(None, &first));
+        assert!(!should_emit_status(Some(&first), &first));
+
+        let mut diff_state = first.clone();
+        diff_state.state = "waiting".into();
+        assert!(should_emit_status(Some(&first), &diff_state));
+
+        let mut diff_detail = first.clone();
+        diff_detail.detail = "自动下载失败，将自动重试：dns".into();
+        assert!(should_emit_status(Some(&first), &diff_detail));
+
+        let mut diff_count = first.clone();
+        diff_count.saved_count = 4;
+        assert!(should_emit_status(Some(&first), &diff_count));
+
+        let mut diff_path = first.clone();
+        diff_path.last_path = Some("/tmp/b.eml".into());
+        assert!(should_emit_status(Some(&first), &diff_path));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_retry_ignores_other_accounts_and_wakes_on_own_account_or_wake() {
+        let (trigger_tx, mut trigger_rx) = tokio::sync::broadcast::channel::<String>(8);
+        let (wake_tx, mut wake_rx) = tokio::sync::broadcast::channel::<()>(8);
+
+        // Other account trigger must not wake early; full delay elapses
+        trigger_tx.send("other".into()).unwrap();
+        let started = tokio::time::Instant::now();
+        wait_for_retry(&mut trigger_rx, &mut wake_rx, "acct-1", Duration::from_secs(30)).await;
+        assert!(started.elapsed() >= Duration::from_secs(30));
+
+        // Own account trigger wakes immediately
+        trigger_tx.send("acct-1".into()).unwrap();
+        let started = tokio::time::Instant::now();
+        wait_for_retry(&mut trigger_rx, &mut wake_rx, "acct-1", Duration::from_secs(120)).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // System wake breaks backoff immediately
+        wake_tx.send(()).unwrap();
+        let started = tokio::time::Instant::now();
+        wait_for_retry(&mut trigger_rx, &mut wake_rx, "acct-1", Duration::from_secs(300)).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

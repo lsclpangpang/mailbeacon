@@ -6,7 +6,7 @@
 mod folder_tests;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
@@ -36,10 +36,20 @@ const IDLE_FALLBACK: Duration = Duration::from_secs(300);
 const IDLE_FULL_SYNC_EVERY: u32 = 3;
 /// 额外监听文件夹在无新事件时的最小检查间隔（手动收取与首次连接不受限）。
 const EXTRA_FOLDER_INTERVAL: Duration = Duration::from_secs(120);
-/// 不支持 IDLE 时的轮询间隔
-const POLL: Duration = Duration::from_secs(15);
+/// 不支持 IDLE 时的轮询间隔（静默周期只查新邮件，定期或有服务端推送时再做完整状态同步）
+const POLL: Duration = Duration::from_secs(30);
+/// 非 IDLE 轮询每这么多次做一次完整标记/未读同步（约 2 分钟）。
+const POLL_FULL_SYNC_EVERY: u32 = 4;
 /// POP3 每次检查都要重新登录（会话内看不到新邮件），间隔放长以免触发登录风控
 const POP3_POLL: Duration = Duration::from_secs(60);
+/// 滑动收紧 `cursor.min_uid` 的阈值与保留窗口大小（避免长连接运行数天后每次 FETCH 范围无限扩张）。
+const MIN_UID_SLIDE_TRIGGER: usize = 250;
+const MIN_UID_SLIDE_KEEP: usize = 150;
+/// 10 分钟内掉线达到阈值即视为重连风暴，即使单次在线超过 60 秒也不重置退避。
+const RECONNECT_STORM_WINDOW: Duration = Duration::from_secs(10 * 60);
+const RECONNECT_STORM_THRESHOLD: usize = 3;
+const RECONNECT_HEALTHY_UPTIME: Duration = Duration::from_secs(60);
+const RECONNECT_STORM_STEPS_SECS: [u64; 4] = [5, 15, 30, 60];
 
 /// 「立即收信」请求：收信连接查完后回复这次收到几封新邮件，或失败原因。
 pub type CheckReply = oneshot::Sender<std::result::Result<usize, String>>;
@@ -265,6 +275,93 @@ pub fn emit(app: &AppHandle, ev: Event) {
     }
 }
 
+/// 管理账号断线重连的退避节奏，防止长连接周期性掉线引发高频重连风暴。
+struct ReconnectBackoff {
+    backoff_secs: u64,
+    storm_step: usize,
+    recent_drops: VecDeque<Instant>,
+}
+
+impl Default for ReconnectBackoff {
+    fn default() -> Self {
+        Self {
+            backoff_secs: 1,
+            storm_step: 0,
+            recent_drops: VecDeque::new(),
+        }
+    }
+}
+
+impl ReconnectBackoff {
+    fn on_clean_restart(&mut self) {
+        self.backoff_secs = 1;
+        self.storm_step = 0;
+        self.recent_drops.clear();
+    }
+
+    /// 记录一次断线并返回重连前需要等待的时长；`None` 表示立即重连。
+    fn on_drop(&mut self, started: Instant, now: Instant) -> Option<Duration> {
+        while self
+            .recent_drops
+            .front()
+            .is_some_and(|&t| now.saturating_duration_since(t) >= RECONNECT_STORM_WINDOW)
+        {
+            self.recent_drops.pop_front();
+        }
+        self.recent_drops.push_back(now);
+        if self.recent_drops.len() == 1 {
+            // 距上次断线已超过 10 分钟窗口：清空过期的风暴档位与退避状态。
+            self.backoff_secs = 1;
+            self.storm_step = 0;
+        }
+
+        let in_storm = self.recent_drops.len() >= RECONNECT_STORM_THRESHOLD;
+        let healthy_run = now.saturating_duration_since(started) > RECONNECT_HEALTHY_UPTIME;
+        if healthy_run && !in_storm {
+            self.backoff_secs = 1;
+            self.storm_step = 0;
+            return None;
+        }
+        if in_storm {
+            let storm_delay = RECONNECT_STORM_STEPS_SECS[self.storm_step];
+            let delay = if healthy_run {
+                storm_delay
+            } else {
+                self.backoff_secs.max(storm_delay)
+            };
+            self.storm_step = (self.storm_step + 1).min(RECONNECT_STORM_STEPS_SECS.len() - 1);
+            self.backoff_secs = if healthy_run {
+                delay
+            } else {
+                (delay * 2).min(60)
+            };
+            return Some(Duration::from_secs(delay));
+        }
+        let delay = self.backoff_secs;
+        self.backoff_secs = (self.backoff_secs * 2).min(60);
+        Some(Duration::from_secs(delay))
+    }
+}
+
+fn emit_status_if_changed(
+    app: &AppHandle,
+    account_id: &str,
+    cursor: &mut Cursor,
+    state: &str,
+    detail: String,
+) {
+    if cursor.should_emit_status(state, &detail) {
+        emit(
+            app,
+            Event::Status {
+                account_id,
+                state,
+                detail,
+            },
+        );
+    }
+}
+
 pub async fn watch(
     app: AppHandle,
     acct: Account,
@@ -273,18 +370,20 @@ pub async fn watch(
     mut checks: mpsc::UnboundedReceiver<CheckReply>,
 ) {
     let mut cursor = Cursor::default();
-    let mut backoff = 1u64;
+    let mut reconnect = ReconnectBackoff::default();
     loop {
         let mut wake_rx = wake.subscribe();
         let started = Instant::now();
-        emit(
-            &app,
-            Event::Status {
-                account_id: &acct.id,
-                state: "connecting",
-                detail: String::new(),
-            },
-        );
+        if cursor.should_emit_connecting() {
+            emit(
+                &app,
+                Event::Status {
+                    account_id: &acct.id,
+                    state: "connecting",
+                    detail: String::new(),
+                },
+            );
+        }
         match run(
             &app,
             &acct,
@@ -296,7 +395,7 @@ pub async fn watch(
         .await
         {
             Ok(()) => {
-                backoff = 1;
+                reconnect.on_clean_restart();
                 continue;
             }
             Err(e)
@@ -304,33 +403,22 @@ pub async fn watch(
                     || e.is::<crate::pop3::AuthFailed>()
                     || crate::proxy::is_auth_failed(&e) =>
             {
-                emit(
-                    &app,
-                    Event::Status {
-                        account_id: &acct.id,
-                        state: "error",
-                        detail: e.to_string(),
-                    },
-                );
+                emit_status_if_changed(&app, &acct.id, &mut cursor, "error", e.to_string());
                 return;
             }
-            Err(e) => emit(
-                &app,
-                Event::Status {
-                    account_id: &acct.id,
-                    state: "offline",
-                    detail: format!("{e:#}"),
-                },
-            ),
+            Err(e) => {
+                emit_status_if_changed(&app, &acct.id, &mut cursor, "offline", format!("{e:#}"));
+            }
         }
-        // 用了一段时间才断开（多半是网络抖动）：立即重连；连续失败才逐步拉长间隔
-        if started.elapsed() > Duration::from_secs(60) {
-            backoff = 1;
+        // 用了一段时间才断开（多半是网络抖动）：立即重连；连续失败或 10 分钟内频繁掉线则逐步拉长间隔
+        let Some(delay) = reconnect.on_drop(started, Instant::now()) else {
             continue;
-        }
+        };
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
-            _ = wake_rx.recv() => {}
+            _ = tokio::time::sleep(delay) => {}
+            _ = wake_rx.recv() => {
+                reconnect.on_clean_restart();
+            }
             // 连不上时手动收信：马上告诉界面，并立即重试连接
             Some(reply) = checks.recv() => {
                 let down = Err(anyhow::anyhow!("邮箱暂时连不上，正在重新连接"));
@@ -338,7 +426,6 @@ pub async fn watch(
                 continue;
             }
         }
-        backoff = (backoff * 2).min(60);
     }
 }
 
@@ -481,6 +568,15 @@ fn mail_key(m: &Summary) -> MailKey {
     imap::mail_identity(m)
 }
 
+/// 上一次推送给界面的收件箱标记快照，用于抑制无变化的重复 `Event::Flags`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PublishedFlags {
+    uid_validity: u32,
+    min_uid: u32,
+    flags_revision: Option<u64>,
+    items: Vec<FlagState>,
+}
+
 /// 跨重连保留的状态，断线期间到达的邮件在重连后补上。
 #[derive(Default)]
 struct Cursor {
@@ -489,6 +585,8 @@ struct Cursor {
     min_uid: u32,
     /// 连续兜底检查的次数，用于定期插入一次完整的标记/未读同步。
     idle_fallbacks: u32,
+    /// 非 IDLE 模式下连续静默轮询的次数，达到 `POLL_FULL_SYNC_EVERY` 时触发完整状态同步。
+    poll_ticks: u32,
     pop3_initialized: bool,
     pop3_uidls: HashSet<String>,
     folders: FolderCursors,
@@ -500,9 +598,15 @@ struct Cursor {
     /// counts have both been confirmed after a deferred rule operation.
     rule_flags_floor: Option<u32>,
     /// 最近提醒过的收件箱邮件
-    recent_inbox: std::collections::VecDeque<MailKey>,
+    recent_inbox: VecDeque<MailKey>,
     /// 上次检查额外提醒文件夹的时间
     last_extra_check: Option<Instant>,
+    /// 上次发布给前端的收件箱标记集合
+    last_flags: Option<PublishedFlags>,
+    /// 上次发布给前端的收件箱未读数及对应 flags_revision
+    last_unread: Option<(usize, Option<u64>)>,
+    /// 上次发布给前端的连接状态 `(state, detail)`
+    last_status: Option<(String, String)>,
 }
 
 impl Cursor {
@@ -514,6 +618,140 @@ impl Cursor {
             self.recent_inbox.pop_front();
         }
     }
+
+    fn reset_published_inbox_state(&mut self) {
+        self.last_flags = None;
+        self.last_unread = None;
+    }
+
+    fn should_emit_status(&mut self, state: &str, detail: &str) -> bool {
+        if self
+            .last_status
+            .as_ref()
+            .is_some_and(|(last_state, last_detail)| last_state == state && last_detail == detail)
+        {
+            return false;
+        }
+        self.last_status = Some((state.to_owned(), detail.to_owned()));
+        true
+    }
+
+    /// 已经处于离线重试状态时不切回 `connecting`，避免重复失败时 `offline <-> connecting`
+    /// 来回闪烁并破坏相同离线错误的去重。
+    fn should_emit_connecting(&mut self) -> bool {
+        if self.last_status.as_ref().map(|(s, _)| s.as_str()) == Some("offline") {
+            return false;
+        }
+        self.should_emit_status("connecting", "")
+    }
+
+    /// POP3 不携带 `flags_revision`：当服务端 UIDL 集合发生变化（新邮件到达或远程删除）时，
+    /// 本地已读/未读修改可能与服务端变化相互抵消导致未读数值恰好相同，必须清除 `last_unread`
+    /// 以强制下发权威未读数；静默轮询（UIDL 集合不变）照常抑制重复 `Event::Unread`。
+    fn update_pop3_snapshot(&mut self, current: HashSet<String>) {
+        if self.pop3_uidls != current {
+            self.last_unread = None;
+            self.pop3_uidls = current;
+        }
+    }
+
+    fn should_emit_flags(&self, flags_revision: Option<u64>, items: &[FlagState]) -> bool {
+        let unchanged = self.rule_flags_floor.is_none()
+            && self.last_flags.as_ref().is_some_and(|p| {
+                p.uid_validity == self.uid_validity
+                    && p.min_uid == self.min_uid
+                    && p.flags_revision == flags_revision
+                    && p.items == items
+            });
+        !unchanged
+    }
+
+    fn take_flags_to_emit(
+        &mut self,
+        flags_revision: Option<u64>,
+        items: Vec<FlagState>,
+    ) -> Option<Vec<FlagState>> {
+        if !self.should_emit_flags(flags_revision, &items) {
+            return None;
+        }
+        self.last_flags = Some(PublishedFlags {
+            uid_validity: self.uid_validity,
+            min_uid: self.min_uid,
+            flags_revision,
+            items: items.clone(),
+        });
+        Some(items)
+    }
+
+    fn should_emit_unread(&mut self, count: usize, flags_revision: Option<u64>) -> bool {
+        let next = (count, flags_revision);
+        if self.last_unread == Some(next) {
+            return false;
+        }
+        self.last_unread = Some(next);
+        true
+    }
+
+    /// 仅在无延迟规则恢复且窗口超过 250 封时将 `min_uid` 滑动到最后 150 封起点，
+    /// 并同步裁剪 `last_flags` 以避免下一轮因范围缩小而误发重复 `Event::Flags`。
+    fn maybe_slide_min_uid(&mut self) -> bool {
+        if self.rule_flags_floor.is_some() || !self.pending_rules.is_empty() {
+            return false;
+        }
+        let Some(last) = self.last_flags.as_mut() else {
+            return false;
+        };
+        if last.uid_validity != self.uid_validity || last.items.len() <= MIN_UID_SLIDE_TRIGGER {
+            return false;
+        }
+        let new_min = last.items[last.items.len() - MIN_UID_SLIDE_KEEP].uid;
+        if new_min <= self.min_uid {
+            return false;
+        }
+        self.min_uid = new_min;
+        last.min_uid = new_min;
+        last.items.retain(|f| f.uid >= new_min);
+        true
+    }
+
+    /// 非 IDLE 轮询：手动收取或服务端返回 unsolicited 变更时立即升级为完整同步；
+    /// 否则每 `POLL_FULL_SYNC_EVERY` 次静默轮询执行一次完整同步。
+    fn next_poll_is_full(&mut self, is_manual: bool, unsolicited_change: bool) -> bool {
+        if is_manual || unsolicited_change {
+            self.poll_ticks = 0;
+            return true;
+        }
+        self.poll_ticks = self.poll_ticks.wrapping_add(1);
+        self.poll_ticks % POLL_FULL_SYNC_EVERY == 0
+    }
+}
+
+fn unsolicited_needs_full_sync(resp: &async_imap::types::UnsolicitedResponse) -> bool {
+    use async_imap::imap_proto::Response;
+    use async_imap::types::UnsolicitedResponse;
+    match resp {
+        UnsolicitedResponse::Exists(_)
+        | UnsolicitedResponse::Expunge(_)
+        | UnsolicitedResponse::Recent(_) => true,
+        UnsolicitedResponse::Other(r) => matches!(
+            r.parsed(),
+            Response::Fetch(..) | Response::Expunge(_) | Response::Vanished { .. }
+        ),
+        UnsolicitedResponse::Status { .. } => false,
+    }
+}
+
+fn drain_unsolicited_needs_full_sync<T>(s: &mut async_imap::Session<T>) -> bool
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let mut escalate = false;
+    while let Ok(resp) = s.unsolicited_responses.try_recv() {
+        if unsolicited_needs_full_sync(&resp) {
+            escalate = true;
+        }
+    }
+    escalate
 }
 
 /// 返回需要推给界面的摘要、当前全部 UIDL 和本地未读数。
@@ -571,8 +809,8 @@ async fn run_pop3(
     )
     .await?;
     cursor.pop3_initialized = true;
-    cursor.pop3_uidls = current;
     if was_initialized {
+        cursor.update_pop3_snapshot(current);
         if !first.is_empty() {
             notify(app, acct, INBOX, "", &first);
             emit(
@@ -585,6 +823,8 @@ async fn run_pop3(
             );
         }
     } else {
+        cursor.pop3_uidls = current;
+        cursor.reset_published_inbox_state();
         emit(
             app,
             Event::Inbox {
@@ -594,21 +834,22 @@ async fn run_pop3(
             },
         );
     }
-    emit(
+    if cursor.should_emit_unread(unread, None) {
+        emit(
+            app,
+            Event::Unread {
+                account_id: &acct.id,
+                count: unread,
+                flags_revision: None,
+            },
+        );
+    }
+    emit_status_if_changed(
         app,
-        Event::Unread {
-            account_id: &acct.id,
-            count: unread,
-            flags_revision: None,
-        },
-    );
-    emit(
-        app,
-        Event::Status {
-            account_id: &acct.id,
-            state: "online",
-            detail: format!("POP3 每 {} 秒检查一次", POP3_POLL.as_secs()),
-        },
+        &acct.id,
+        cursor,
+        "online",
+        format!("POP3 每 {} 秒检查一次", POP3_POLL.as_secs()),
     );
     loop {
         let mut manual = None;
@@ -638,15 +879,17 @@ async fn run_pop3(
                 },
             );
         }
-        cursor.pop3_uidls = current;
-        emit(
-            app,
-            Event::Unread {
-                account_id: &acct.id,
-                count: unread,
-                flags_revision: None,
-            },
-        );
+        cursor.update_pop3_snapshot(current);
+        if cursor.should_emit_unread(unread, None) {
+            emit(
+                app,
+                Event::Unread {
+                    account_id: &acct.id,
+                    count: unread,
+                    flags_revision: None,
+                },
+            );
+        }
     }
 }
 
@@ -723,6 +966,7 @@ async fn run(
 
     if unchanged_reconnect {
         cursor.idle_fallbacks = 0;
+        cursor.poll_ticks = 0;
         refresh_inbox_flags(app, acct, &mut s, cursor, caps).await?;
     } else {
         // 首次连接或断线期间有新邮件/重建时发完整首屏：顺带纠正断线期间在别处做的删除和已读
@@ -746,6 +990,7 @@ async fn run(
         if cursor.uid_validity != validity {
             cursor.pending_rules.clear();
             cursor.rule_flags_floor = None;
+            cursor.reset_published_inbox_state();
         }
         let retry_min = cursor.pending_rules.iter().map(|mail| mail.uid).min();
         if let Some(min) = retry_min {
@@ -799,6 +1044,7 @@ async fn run(
                 .min()
                 .unwrap_or(1),
             idle_fallbacks: 0,
+            poll_ticks: 0,
             pop3_initialized: false,
             pop3_uidls: HashSet::new(),
             folders: std::mem::take(&mut cursor.folders),
@@ -807,6 +1053,9 @@ async fn run(
             rule_flags_floor: cursor.rule_flags_floor,
             recent_inbox: std::mem::take(&mut cursor.recent_inbox),
             last_extra_check: None,
+            last_flags: None,
+            last_unread: None,
+            last_status: std::mem::take(&mut cursor.last_status),
         };
         emit(
             app,
@@ -828,7 +1077,7 @@ async fn run(
             let still_current = app
                 .try_state::<crate::AppState>()
                 .is_none_or(|state| state.flags_revision(acct, INBOX) == unread_revision);
-            if still_current {
+            if still_current && cursor.should_emit_unread(count, unread_revision) {
                 emit(
                     app,
                     Event::Unread {
@@ -840,19 +1089,22 @@ async fn run(
             }
         }
     }
-    emit(
+    emit_status_if_changed(
         app,
-        Event::Status {
-            account_id: &acct.id,
-            state: "online",
-            detail: if use_idle {
-                format!(
-                    "实时推送（约 {} 分钟兜底检查）",
-                    IDLE_FALLBACK.as_secs() / 60
-                )
-            } else {
-                format!("每 {} 秒检查一次", POLL.as_secs())
-            },
+        &acct.id,
+        cursor,
+        "online",
+        if use_idle {
+            format!(
+                "实时推送（约 {} 分钟兜底检查）",
+                IDLE_FALLBACK.as_secs() / 60
+            )
+        } else {
+            format!(
+                "每 {} 秒检查新邮件（约 {} 分钟完整同步）",
+                POLL.as_secs(),
+                POLL.as_secs() * u64::from(POLL_FULL_SYNC_EVERY) / 60
+            )
         },
     );
     if caps.gmail_ext
@@ -929,7 +1181,11 @@ async fn run(
                 _ = wake_rx.recv() => return Ok(()),
                 res = async {
                     match timeout(OP_TIMEOUT, s.noop()).await.context("NOOP 超时") {
-                        Ok(Ok(_)) => refresh(app, acct, &mut s, cursor, true, caps).await,
+                        Ok(Ok(_)) => {
+                            let unsolicited = drain_unsolicited_needs_full_sync(&mut s);
+                            let full = cursor.next_poll_is_full(is_manual, unsolicited);
+                            refresh(app, acct, &mut s, cursor, full, caps).await
+                        }
                         Ok(Err(e)) => Err(e.into()),
                         Err(e) => Err(e),
                     }
@@ -1095,23 +1351,26 @@ async fn refresh_inbox_flags(
         false
     };
     if current {
-        emit(
-            app,
-            Event::Flags {
-                account_id: &acct.id,
-                folder: INBOX,
-                uid_validity: cursor.uid_validity,
-                flags_revision,
-                min_uid: cursor.min_uid,
-                items,
-                partial: false,
-            },
-        );
+        let had_rule_flags_floor = cursor.rule_flags_floor.is_some();
+        if let Some(items) = cursor.take_flags_to_emit(flags_revision, items) {
+            emit(
+                app,
+                Event::Flags {
+                    account_id: &acct.id,
+                    folder: INBOX,
+                    uid_validity: cursor.uid_validity,
+                    flags_revision,
+                    min_uid: cursor.min_uid,
+                    items,
+                    partial: false,
+                },
+            );
+        }
         let count = imap::inbox_unseen_count(s).await?;
         let still_current = app
             .try_state::<crate::AppState>()
             .is_none_or(|state| state.flags_revision(acct, INBOX) == flags_revision);
-        if still_current {
+        if still_current && cursor.should_emit_unread(count, flags_revision) {
             emit(
                 app,
                 Event::Unread {
@@ -1122,6 +1381,9 @@ async fn refresh_inbox_flags(
             );
         }
         cursor.rule_flags_floor = None;
+        if !had_rule_flags_floor {
+            cursor.maybe_slide_min_uid();
+        }
     }
     Ok(())
 }
@@ -2090,5 +2352,428 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.to_string().contains("连接断开"));
+    }
+
+    fn flag(uid: u32, seen: bool, flagged: bool, labels: Option<&[&str]>) -> FlagState {
+        FlagState {
+            uid,
+            seen,
+            flagged,
+            gm_msgid: labels.map(|_| format!("gm-{uid}")),
+            gm_labels: labels.map(|ls| ls.iter().map(|s| (*s).to_string()).collect()),
+        }
+    }
+
+    #[test]
+    fn flag_state_suppression_emits_only_on_change_revision_floor_or_expunge() {
+        let mut cursor = Cursor {
+            uid_validity: 7,
+            min_uid: 10,
+            ..Default::default()
+        };
+        let base = vec![
+            flag(10, false, false, Some(&["\\Inbox"])),
+            flag(11, true, false, Some(&["\\Inbox", "Work"])),
+        ];
+
+        assert!(
+            cursor.take_flags_to_emit(Some(1), base.clone()).is_some(),
+            "first snapshot must emit"
+        );
+        assert!(
+            cursor.take_flags_to_emit(Some(1), base.clone()).is_none(),
+            "identical FlagState list must suppress duplicate Event::Flags"
+        );
+
+        let mut flipped = base.clone();
+        flipped[0].seen = true;
+        assert!(
+            cursor
+                .take_flags_to_emit(Some(1), flipped.clone())
+                .is_some(),
+            "seen flag flip must emit"
+        );
+        assert!(
+            cursor
+                .take_flags_to_emit(Some(1), flipped.clone())
+                .is_none()
+        );
+
+        let mut relabeled = flipped.clone();
+        relabeled[1].gm_labels = Some(vec![
+            "\\Inbox".into(),
+            "Work".into(),
+            "\\Important".into(),
+        ]);
+        assert!(
+            cursor
+                .take_flags_to_emit(Some(1), relabeled.clone())
+                .is_some(),
+            "Gmail label change must emit"
+        );
+        assert!(
+            cursor
+                .take_flags_to_emit(Some(1), relabeled.clone())
+                .is_none()
+        );
+
+        assert!(
+            cursor
+                .take_flags_to_emit(Some(2), relabeled.clone())
+                .is_some(),
+            "flags_revision bump must emit even with identical items"
+        );
+        assert!(
+            cursor
+                .take_flags_to_emit(Some(2), relabeled.clone())
+                .is_none()
+        );
+
+        cursor.rule_flags_floor = Some(5);
+        assert!(
+            cursor
+                .take_flags_to_emit(Some(2), relabeled.clone())
+                .is_some(),
+            "rule_flags_floor must force emit to confirm deferred source removals"
+        );
+        cursor.rule_flags_floor = None;
+        assert!(
+            cursor
+                .take_flags_to_emit(Some(2), relabeled.clone())
+                .is_none()
+        );
+
+        let expunged = vec![relabeled[1].clone()];
+        assert!(
+            cursor
+                .take_flags_to_emit(Some(2), expunged.clone())
+                .is_some(),
+            "missing UID (remote expunge) must emit"
+        );
+        assert!(
+            cursor
+                .take_flags_to_emit(Some(2), expunged.clone())
+                .is_none()
+        );
+
+        cursor.reset_published_inbox_state();
+        assert!(
+            cursor.take_flags_to_emit(Some(2), expunged).is_some(),
+            "reset after Event::Inbox or uid_validity change must emit again"
+        );
+    }
+
+    #[test]
+    fn unread_and_status_dedup_cover_imap_pop3_and_resets() {
+        let mut cursor = Cursor::default();
+
+        // IMAP unread dedup: (count, Some(flags_revision))
+        assert!(cursor.should_emit_unread(5, Some(10)));
+        assert!(!cursor.should_emit_unread(5, Some(10)));
+        assert!(cursor.should_emit_unread(6, Some(10)));
+        assert!(!cursor.should_emit_unread(6, Some(10)));
+        assert!(cursor.should_emit_unread(6, Some(11)));
+        assert!(!cursor.should_emit_unread(6, Some(11)));
+        cursor.reset_published_inbox_state();
+        assert!(cursor.should_emit_unread(6, Some(11)));
+
+        // POP3 unread dedup: (count, None), plus UIDL-set change invalidation when local read offsets arrival/delete
+        let mut pop3_cursor = Cursor {
+            pop3_initialized: true,
+            pop3_uidls: HashSet::from(["u1".to_string(), "u2".to_string()]),
+            ..Default::default()
+        };
+        assert!(pop3_cursor.should_emit_unread(2, None));
+        // Quiet poll (same UIDL set, same count) suppresses duplicate Event::Unread
+        pop3_cursor.update_pop3_snapshot(HashSet::from(["u1".to_string(), "u2".to_string()]));
+        assert!(!pop3_cursor.should_emit_unread(2, None));
+        // Local read reduced UI unread to 1, then u3 arrived -> numeric count is still 2,
+        // so UIDL set change must clear last_unread and force authoritative Event::Unread!
+        pop3_cursor.update_pop3_snapshot(HashSet::from([
+            "u1".to_string(),
+            "u2".to_string(),
+            "u3".to_string(),
+        ]));
+        assert!(pop3_cursor.should_emit_unread(2, None));
+        assert!(!pop3_cursor.should_emit_unread(2, None));
+        // Remote deletion offsetting a local mark-unread also changes UIDL set -> must emit!
+        pop3_cursor.update_pop3_snapshot(HashSet::from(["u2".to_string(), "u3".to_string()]));
+        assert!(pop3_cursor.should_emit_unread(2, None));
+        assert!(pop3_cursor.should_emit_unread(3, None));
+        pop3_cursor.reset_published_inbox_state();
+        assert!(pop3_cursor.should_emit_unread(3, None));
+
+        // Status dedup: (state, detail) & no offline <-> connecting ping-pong across retries
+        assert!(cursor.should_emit_connecting());
+        assert!(!cursor.should_emit_connecting());
+        assert!(cursor.should_emit_status("online", "实时推送（约 5 分钟兜底检查）"));
+        assert!(!cursor.should_emit_status("online", "实时推送（约 5 分钟兜底检查）"));
+        assert!(cursor.should_emit_status("offline", "timeout"));
+        assert!(
+            !cursor.should_emit_connecting(),
+            "offline retry must not flip back to connecting and defeat identical-error dedup"
+        );
+        assert!(!cursor.should_emit_status("offline", "timeout"));
+        assert!(cursor.should_emit_status("offline", "tls reset"));
+        assert!(cursor.should_emit_status("online", "实时推送（约 5 分钟兜底检查）"));
+        assert!(
+            cursor.should_emit_connecting(),
+            "clean wake/restart from online emits connecting again"
+        );
+    }
+
+    #[test]
+    fn min_uid_slides_safely_only_when_unblocked_and_trims_last_flags_without_spurious_emit() {
+        let mut cursor = Cursor {
+            uid_validity: 9,
+            min_uid: 1,
+            ..Default::default()
+        };
+
+        let items_250: Vec<FlagState> = (1..=250).map(|uid| flag(uid, true, false, None)).collect();
+        assert!(cursor.take_flags_to_emit(Some(1), items_250).is_some());
+        assert!(
+            !cursor.maybe_slide_min_uid(),
+            "exact 250 items must not trigger sliding"
+        );
+        assert_eq!(cursor.min_uid, 1);
+
+        let items_251: Vec<FlagState> = (1..=251).map(|uid| flag(uid, true, false, None)).collect();
+        assert!(cursor.take_flags_to_emit(Some(1), items_251).is_some());
+
+        // Blocked while rule_flags_floor is active
+        cursor.rule_flags_floor = Some(1);
+        assert!(!cursor.maybe_slide_min_uid());
+        assert_eq!(cursor.min_uid, 1);
+        cursor.rule_flags_floor = None;
+
+        // Blocked while pending_rules is non-empty
+        cursor.pending_rules.push(Summary {
+            uid: 50,
+            uid_validity: 9,
+            ..Summary::default()
+        });
+        assert!(!cursor.maybe_slide_min_uid());
+        assert_eq!(cursor.min_uid, 1);
+        cursor.pending_rules.clear();
+
+        // Eligible now: slides to items[251 - 150].uid == 102 and trims last_flags
+        assert!(cursor.maybe_slide_min_uid());
+        assert_eq!(cursor.min_uid, 102);
+        let trimmed = cursor.last_flags.as_ref().unwrap();
+        assert_eq!(trimmed.min_uid, 102);
+        assert_eq!(trimmed.items.len(), 150);
+        assert_eq!(trimmed.items.first().unwrap().uid, 102);
+        assert_eq!(trimmed.items.last().unwrap().uid, 251);
+
+        // Next cycle fetches 102:* -> identical 150 items must NOT emit a spurious Event::Flags
+        let next_window: Vec<FlagState> =
+            (102..=251).map(|uid| flag(uid, true, false, None)).collect();
+        assert!(
+            cursor
+                .take_flags_to_emit(Some(1), next_window.clone())
+                .is_none(),
+            "next cycle after min_uid slide must not emit spurious Event::Flags"
+        );
+
+        // A real change (expunge inside slid window) still emits
+        let mut expunged = next_window;
+        expunged.retain(|f| f.uid != 200);
+        assert!(cursor.take_flags_to_emit(Some(1), expunged).is_some());
+    }
+
+    async fn noop_session_with_unsolicited(
+        unsolicited_lines: &'static str,
+    ) -> async_imap::Session<tokio::io::DuplexStream> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client, server) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let mut server = BufReader::new(server);
+            let mut line = String::new();
+            for reply in [
+                (String::new(), "OK LOGIN completed"),
+                (unsolicited_lines.to_string(), "OK NOOP completed"),
+            ] {
+                line.clear();
+                if server.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                let tag = line.split_whitespace().next().unwrap().to_string();
+                server.write_all(reply.0.as_bytes()).await.unwrap();
+                server
+                    .write_all(format!("{tag} {}\r\n", reply.1).as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        async_imap::Client::new(client)
+            .login("user", "pass")
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn non_idle_cadence_uses_light_polls_and_escalates_on_interval_manual_or_unsolicited() {
+        assert_eq!(POLL, Duration::from_secs(30));
+        assert_eq!(POLL_FULL_SYNC_EVERY, 4);
+
+        let mut cursor = Cursor::default();
+        assert!(!cursor.next_poll_is_full(false, false));
+        assert!(!cursor.next_poll_is_full(false, false));
+        assert!(!cursor.next_poll_is_full(false, false));
+        assert!(cursor.next_poll_is_full(false, false));
+        assert!(!cursor.next_poll_is_full(false, false));
+        // Manual check escalates immediately and resets quiet counter
+        assert!(cursor.next_poll_is_full(true, false));
+        assert!(!cursor.next_poll_is_full(false, false));
+
+        // Verify real async-imap NOOP unsolicited response detection
+        let mut quiet = noop_session_with_unsolicited("").await;
+        quiet.noop().await.unwrap();
+        assert!(!drain_unsolicited_needs_full_sync(&mut quiet));
+
+        let mut keepalive = noop_session_with_unsolicited("* OK Still here\r\n").await;
+        keepalive.noop().await.unwrap();
+        assert!(!drain_unsolicited_needs_full_sync(&mut keepalive));
+
+        for (label, line) in [
+            ("EXISTS", "* 5 EXISTS\r\n"),
+            ("EXPUNGE", "* 2 EXPUNGE\r\n"),
+            ("RECENT", "* 1 RECENT\r\n"),
+            ("FETCH", "* 3 FETCH (FLAGS (\\Seen))\r\n"),
+            ("VANISHED", "* VANISHED 42\r\n"),
+        ] {
+            let mut s = noop_session_with_unsolicited(line).await;
+            s.noop().await.unwrap();
+            let escalated = drain_unsolicited_needs_full_sync(&mut s);
+            assert!(
+                escalated,
+                "unsolicited {label} must escalate non-IDLE poll to full sync"
+            );
+            assert!(cursor.next_poll_is_full(false, escalated));
+        }
+    }
+
+    #[test]
+    fn reconnect_storm_window_escalates_backoff_and_recovers_after_window() {
+        let mut backoff = ReconnectBackoff::default();
+        let t0 = Instant::now();
+
+        // First two healthy drops (>60s uptime) within 10 min reconnect immediately
+        assert_eq!(
+            backoff.on_drop(t0, t0 + Duration::from_secs(120)),
+            None,
+            "1st healthy drop reconnects immediately"
+        );
+        assert_eq!(
+            backoff.on_drop(
+                t0 + Duration::from_secs(120),
+                t0 + Duration::from_secs(240),
+            ),
+            None,
+            "2nd healthy drop reconnects immediately"
+        );
+        // 3rd+ drops inside 10 min enter reconnect storm even with >60s uptime: 5 -> 15 -> 30 -> 60 -> 60
+        assert_eq!(
+            backoff.on_drop(
+                t0 + Duration::from_secs(240),
+                t0 + Duration::from_secs(360),
+            ),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            backoff.on_drop(
+                t0 + Duration::from_secs(365),
+                t0 + Duration::from_secs(480),
+            ),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            backoff.on_drop(
+                t0 + Duration::from_secs(495),
+                t0 + Duration::from_secs(570),
+            ),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            backoff.on_drop(
+                t0 + Duration::from_secs(600),
+                t0 + Duration::from_secs(670),
+            ),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            backoff.on_drop(
+                t0 + Duration::from_secs(730),
+                t0 + Duration::from_secs(800),
+            ),
+            Some(Duration::from_secs(60))
+        );
+
+        // Once >10 min pass with no drops, old entries age out and immediate reconnect is restored
+        assert_eq!(
+            backoff.on_drop(
+                t0 + Duration::from_secs(860),
+                t0 + Duration::from_secs(1500),
+            ),
+            None,
+            "storm must clear once prior drops fall outside 10-min window"
+        );
+
+        // Even a quick failure after >10 min idle must not inherit stale 60s storm backoff
+        let mut aged_quick = ReconnectBackoff::default();
+        assert_eq!(
+            aged_quick.on_drop(t0, t0 + Duration::from_secs(2)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            aged_quick.on_drop(t0 + Duration::from_secs(3), t0 + Duration::from_secs(5)),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            aged_quick.on_drop(t0 + Duration::from_secs(7), t0 + Duration::from_secs(9)),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            aged_quick.on_drop(t0 + Duration::from_secs(14), t0 + Duration::from_secs(16)),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            aged_quick.on_drop(t0 + Duration::from_secs(31), t0 + Duration::from_secs(33)),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            aged_quick.on_drop(t0 + Duration::from_secs(63), t0 + Duration::from_secs(65)),
+            Some(Duration::from_secs(60))
+        );
+        // >10 min later (e.g. waking from sleep) a quick failure starts fresh at 1s, not 60s
+        assert_eq!(
+            aged_quick.on_drop(
+                t0 + Duration::from_secs(700),
+                t0 + Duration::from_secs(702),
+            ),
+            Some(Duration::from_secs(1)),
+            "aged-out storm state must reset even on a quick failure"
+        );
+
+        // Clean restart clears storm state and fast-failure backoff
+        let mut quick = ReconnectBackoff::default();
+        assert_eq!(
+            quick.on_drop(t0, t0 + Duration::from_secs(2)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            quick.on_drop(t0 + Duration::from_secs(3), t0 + Duration::from_secs(5)),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            quick.on_drop(t0 + Duration::from_secs(7), t0 + Duration::from_secs(9)),
+            Some(Duration::from_secs(5))
+        );
+        quick.on_clean_restart();
+        assert_eq!(
+            quick.on_drop(t0 + Duration::from_secs(10), t0 + Duration::from_secs(12)),
+            Some(Duration::from_secs(1))
+        );
     }
 }
