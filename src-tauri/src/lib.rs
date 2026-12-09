@@ -482,8 +482,15 @@ pub struct AppState {
     /// 每个「账号|文件夹」的索引进度（内存里，跨搜索复用）
     search_jobs: Arc<Mutex<HashMap<String, SearchJob>>>,
     sidebar_count_jobs: Mutex<HashMap<String, sidebar_counts::Refresh>>,
-    sidebar_counts_cache:
-        Mutex<HashMap<String, (sidebar_counts::AccountCountKey, sidebar_counts::AccountCounts)>>,
+    sidebar_counts_cache: Mutex<
+        HashMap<
+            String,
+            (
+                sidebar_counts::AccountCountKey,
+                sidebar_counts::AccountCounts,
+            ),
+        >,
+    >,
     /// 每个「账号|文件夹」的索引连续失败了几次（决定多久后自动再试），以及是否已经排了一次重试
     search_failures: Arc<Mutex<HashMap<String, (u32, bool)>>>,
     /// 打开没索引过的文件夹时，后台补建摘要索引的上次开始时间（防抖）
@@ -8095,10 +8102,7 @@ fn current_notification_target(
     (account.receive_epoch == target.receive_epoch).then_some(target)
 }
 
-pub(crate) fn deliver_notification_target(
-    app: &AppHandle,
-    target: notification_route::Target,
-) {
+pub(crate) fn deliver_notification_target(app: &AppHandle, target: notification_route::Target) {
     let deliver = app
         .try_state::<NotificationInbox>()
         .map(|inbox| inbox.0.lock().unwrap().push(target.clone()))

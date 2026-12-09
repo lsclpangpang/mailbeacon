@@ -85,7 +85,8 @@ impl PendingFlagLookup {
             .get(&(folder.to_string(), validity, uid))
             .copied()
             .unwrap_or((None, None));
-        if (seen.is_none() || flagged.is_none()) && !gm_msgid.is_empty()
+        if (seen.is_none() || flagged.is_none())
+            && !gm_msgid.is_empty()
             && let Some(&(gs, gf)) = self.by_gm.get(gm_msgid)
         {
             if seen.is_none() {
@@ -129,10 +130,8 @@ fn invalidate_gmail_label_sidebar_status(
     for (path, name, role) in catalog {
         let f = imap::Folder { path, name, role };
         if imap::gmail_label_for_folder(&f).is_some_and(|lbl| labels.contains(&lbl)) {
-            tx.prepare_cached(
-                "DELETE FROM mail_sidebar_status WHERE account_id=?1 AND folder=?2",
-            )?
-            .execute(params![storage, f.path])?;
+            tx.prepare_cached("DELETE FROM mail_sidebar_status WHERE account_id=?1 AND folder=?2")?
+                .execute(params![storage, f.path])?;
         }
     }
     Ok(())
@@ -438,8 +437,8 @@ impl SearchIndex {
                         if flagged.is_some() {
                             sync_starred_label(&mut sib_summary.gm_labels, sib_flagged);
                         }
-                        let sib_flagged_or_labels_changed =
-                            sib_flagged != sib_summary.flagged || sib_summary.gm_labels != before_labels;
+                        let sib_flagged_or_labels_changed = sib_flagged != sib_summary.flagged
+                            || sib_summary.gm_labels != before_labels;
                         if sib_seen != sib_summary.seen || sib_flagged_or_labels_changed {
                             sib_summary.seen = sib_seen;
                             sib_summary.flagged = sib_flagged;
@@ -1487,7 +1486,10 @@ impl SearchIndex {
                 || gm_msgid_backfilled
                 || match &normalized_incoming_labels {
                     Some((_, next_labels_col)) => col_labels != *next_labels_col,
-                    None => !gm_msgid.is_empty() && gm_labels_need_starred_sync(&col_labels, next_flagged),
+                    None => {
+                        !gm_msgid.is_empty()
+                            && gm_labels_need_starred_sync(&col_labels, next_flagged)
+                    }
                 };
 
             let mut final_primary_labels_col = col_labels;
@@ -1579,8 +1581,8 @@ impl SearchIndex {
                          WHERE account_id=?1 AND gm_msgid=?2 AND gm_msgid != ''
                            AND NOT (folder=?3 AND uid=?4)",
                     )?;
-                    let rows = sib_stmt
-                        .query_map(params![account, gm_msgid, folder, item.uid], |r| {
+                    let rows =
+                        sib_stmt.query_map(params![account, gm_msgid, folder, item.uid], |r| {
                             Ok((
                                 r.get::<_, String>(0)?,
                                 r.get::<_, u32>(1)?,
@@ -1824,8 +1826,8 @@ impl SearchIndex {
                          WHERE account_id=?1 AND gm_msgid=?2 AND gm_msgid != ''
                            AND NOT (folder=?3 AND uid=?4)",
                     )?;
-                    let rows = stmt
-                        .query_map(params![account, gm_msgid, folder, summary.uid], |r| {
+                    let rows =
+                        stmt.query_map(params![account, gm_msgid, folder, summary.uid], |r| {
                             Ok((
                                 r.get::<_, String>(0)?,
                                 r.get::<_, u32>(1)?,
@@ -2453,7 +2455,9 @@ mod tests {
                    AND NOT (folder=?3 AND uid=?4)",
             )
             .unwrap()
-            .query_map(params![key, "12345", "INBOX", 1u32], |r| r.get::<_, String>(3))
+            .query_map(params![key, "12345", "INBOX", 1u32], |r| {
+                r.get::<_, String>(3)
+            })
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
@@ -2500,11 +2504,17 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        index.upsert_summaries(&non_gm, "INBOX", 7, &std_batch).unwrap();
+        index
+            .upsert_summaries(&non_gm, "INBOX", 7, &std_batch)
+            .unwrap();
 
         let rev_before: u64 = index
             .lock()
-            .query_row("SELECT revision FROM mail_index_revision WHERE id=1", [], |r| r.get(0))
+            .query_row(
+                "SELECT revision FROM mail_index_revision WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         let std_flags: Vec<imap::FlagState> = std_batch
             .iter()
@@ -2524,7 +2534,11 @@ mod tests {
         assert!(updates.is_empty());
         let rev_after: u64 = index
             .lock()
-            .query_row("SELECT revision FROM mail_index_revision WHERE id=1", [], |r| r.get(0))
+            .query_row(
+                "SELECT revision FROM mail_index_revision WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(
             rev_after, rev_before,
@@ -2535,7 +2549,9 @@ mod tests {
         // and honor mail_pending_flags!
         let gm_key = namespace("g", 1);
         index.record_snapshot(&gm_key, "INBOX", 7).unwrap();
-        index.record_snapshot(&gm_key, "[Gmail]/All Mail", 9).unwrap();
+        index
+            .record_snapshot(&gm_key, "[Gmail]/All Mail", 9)
+            .unwrap();
         let gm_inbox: Vec<Summary> = (1..=40u32)
             .map(|uid| Summary {
                 account_id: "g".into(),
@@ -2565,7 +2581,9 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        index.upsert_summaries(&gm_key, "INBOX", 7, &gm_inbox).unwrap();
+        index
+            .upsert_summaries(&gm_key, "INBOX", 7, &gm_inbox)
+            .unwrap();
         index
             .upsert_summaries(&gm_key, "[Gmail]/All Mail", 9, &gm_all)
             .unwrap();
@@ -2623,7 +2641,11 @@ mod tests {
         // Second identical pass must now produce 0 updates and 0 revision changes
         let rev_before_2: u64 = index
             .lock()
-            .query_row("SELECT revision FROM mail_index_revision WHERE id=1", [], |r| r.get(0))
+            .query_row(
+                "SELECT revision FROM mail_index_revision WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         let (ok2, propagated2) = index
             .update_flag_states_if_current(&gm_key, "INBOX", 7, inbox_rev, &gm_flags)
@@ -2632,7 +2654,11 @@ mod tests {
         assert!(propagated2.is_empty());
         let rev_after_2: u64 = index
             .lock()
-            .query_row("SELECT revision FROM mail_index_revision WHERE id=1", [], |r| r.get(0))
+            .query_row(
+                "SELECT revision FROM mail_index_revision WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(rev_after_2, rev_before_2);
     }

@@ -3037,19 +3037,37 @@ mod tests {
         // Other account trigger must not wake early; full delay elapses
         trigger_tx.send("other".into()).unwrap();
         let started = tokio::time::Instant::now();
-        wait_for_retry(&mut trigger_rx, &mut wake_rx, "acct-1", Duration::from_secs(30)).await;
+        wait_for_retry(
+            &mut trigger_rx,
+            &mut wake_rx,
+            "acct-1",
+            Duration::from_secs(30),
+        )
+        .await;
         assert!(started.elapsed() >= Duration::from_secs(30));
 
         // Own account trigger wakes immediately
         trigger_tx.send("acct-1".into()).unwrap();
         let started = tokio::time::Instant::now();
-        wait_for_retry(&mut trigger_rx, &mut wake_rx, "acct-1", Duration::from_secs(120)).await;
+        wait_for_retry(
+            &mut trigger_rx,
+            &mut wake_rx,
+            "acct-1",
+            Duration::from_secs(120),
+        )
+        .await;
         assert!(started.elapsed() < Duration::from_secs(1));
 
         // System wake breaks backoff immediately
         wake_tx.send(()).unwrap();
         let started = tokio::time::Instant::now();
-        wait_for_retry(&mut trigger_rx, &mut wake_rx, "acct-1", Duration::from_secs(300)).await;
+        wait_for_retry(
+            &mut trigger_rx,
+            &mut wake_rx,
+            "acct-1",
+            Duration::from_secs(300),
+        )
+        .await;
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

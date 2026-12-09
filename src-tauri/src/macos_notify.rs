@@ -206,11 +206,15 @@ fn parse_target_from_map(map: &HashMap<String, String>) -> Option<Target> {
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|&v| v > 0)?;
     let uid = match map.get(KEY_UID) {
-        Some(raw) if !raw.trim().is_empty() => Some(raw.trim().parse::<u32>().ok().filter(|&v| v > 0)?),
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(raw.trim().parse::<u32>().ok().filter(|&v| v > 0)?)
+        }
         _ => None,
     };
     let uid_validity = match map.get(KEY_UID_VALIDITY) {
-        Some(raw) if !raw.trim().is_empty() => Some(raw.trim().parse::<u32>().ok().filter(|&v| v > 0)?),
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(raw.trim().parse::<u32>().ok().filter(|&v| v > 0)?)
+        }
         _ => None,
     };
     Some(Target {

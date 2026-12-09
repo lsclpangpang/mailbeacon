@@ -2400,11 +2400,7 @@ mod tests {
         );
 
         let mut relabeled = flipped.clone();
-        relabeled[1].gm_labels = Some(vec![
-            "\\Inbox".into(),
-            "Work".into(),
-            "\\Important".into(),
-        ]);
+        relabeled[1].gm_labels = Some(vec!["\\Inbox".into(), "Work".into(), "\\Important".into()]);
         assert!(
             cursor
                 .take_flags_to_emit(Some(1), relabeled.clone())
@@ -2567,8 +2563,9 @@ mod tests {
         assert_eq!(trimmed.items.last().unwrap().uid, 251);
 
         // Next cycle fetches 102:* -> identical 150 items must NOT emit a spurious Event::Flags
-        let next_window: Vec<FlagState> =
-            (102..=251).map(|uid| flag(uid, true, false, None)).collect();
+        let next_window: Vec<FlagState> = (102..=251)
+            .map(|uid| flag(uid, true, false, None))
+            .collect();
         assert!(
             cursor
                 .take_flags_to_emit(Some(1), next_window.clone())
@@ -2666,47 +2663,29 @@ mod tests {
             "1st healthy drop reconnects immediately"
         );
         assert_eq!(
-            backoff.on_drop(
-                t0 + Duration::from_secs(120),
-                t0 + Duration::from_secs(240),
-            ),
+            backoff.on_drop(t0 + Duration::from_secs(120), t0 + Duration::from_secs(240),),
             None,
             "2nd healthy drop reconnects immediately"
         );
         // 3rd+ drops inside 10 min enter reconnect storm even with >60s uptime: 5 -> 15 -> 30 -> 60 -> 60
         assert_eq!(
-            backoff.on_drop(
-                t0 + Duration::from_secs(240),
-                t0 + Duration::from_secs(360),
-            ),
+            backoff.on_drop(t0 + Duration::from_secs(240), t0 + Duration::from_secs(360),),
             Some(Duration::from_secs(5))
         );
         assert_eq!(
-            backoff.on_drop(
-                t0 + Duration::from_secs(365),
-                t0 + Duration::from_secs(480),
-            ),
+            backoff.on_drop(t0 + Duration::from_secs(365), t0 + Duration::from_secs(480),),
             Some(Duration::from_secs(15))
         );
         assert_eq!(
-            backoff.on_drop(
-                t0 + Duration::from_secs(495),
-                t0 + Duration::from_secs(570),
-            ),
+            backoff.on_drop(t0 + Duration::from_secs(495), t0 + Duration::from_secs(570),),
             Some(Duration::from_secs(30))
         );
         assert_eq!(
-            backoff.on_drop(
-                t0 + Duration::from_secs(600),
-                t0 + Duration::from_secs(670),
-            ),
+            backoff.on_drop(t0 + Duration::from_secs(600), t0 + Duration::from_secs(670),),
             Some(Duration::from_secs(60))
         );
         assert_eq!(
-            backoff.on_drop(
-                t0 + Duration::from_secs(730),
-                t0 + Duration::from_secs(800),
-            ),
+            backoff.on_drop(t0 + Duration::from_secs(730), t0 + Duration::from_secs(800),),
             Some(Duration::from_secs(60))
         );
 
@@ -2748,10 +2727,7 @@ mod tests {
         );
         // >10 min later (e.g. waking from sleep) a quick failure starts fresh at 1s, not 60s
         assert_eq!(
-            aged_quick.on_drop(
-                t0 + Duration::from_secs(700),
-                t0 + Duration::from_secs(702),
-            ),
+            aged_quick.on_drop(t0 + Duration::from_secs(700), t0 + Duration::from_secs(702),),
             Some(Duration::from_secs(1)),
             "aged-out storm state must reset even on a quick failure"
         );

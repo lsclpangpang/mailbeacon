@@ -1041,7 +1041,9 @@ fn query_plans_use_incomplete_body_v2_broken_encoding_and_starred_gm_msgid_index
              ORDER BY COALESCE(inbox.date, i.date) DESC, i.uid DESC",
         )
         .unwrap()
-        .query_map(params!["g", "[Gmail]/All Mail", 9u32], |r| r.get::<_, String>(3))
+        .query_map(params!["g", "[Gmail]/All Mail", 9u32], |r| {
+            r.get::<_, String>(3)
+        })
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
@@ -1074,7 +1076,11 @@ fn upsert_summaries_noop_writes_zero_fts_or_wal_changes_while_real_changes_updat
     let (rev_before, changes_before): (u64, u64) = {
         let conn = index.lock();
         let rev: u64 = conn
-            .query_row("SELECT revision FROM mail_index_revision WHERE id=1", [], |r| r.get(0))
+            .query_row(
+                "SELECT revision FROM mail_index_revision WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         (rev, conn.total_changes())
     };
@@ -1088,14 +1094,24 @@ fn upsert_summaries_noop_writes_zero_fts_or_wal_changes_while_real_changes_updat
     let (rev_after, changes_after): (u64, u64) = {
         let conn = index.lock();
         let rev: u64 = conn
-            .query_row("SELECT revision FROM mail_index_revision WHERE id=1", [], |r| r.get(0))
+            .query_row(
+                "SELECT revision FROM mail_index_revision WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         (rev, conn.total_changes())
     };
     let wal_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
     assert_eq!(rev_after, rev_before);
-    assert_eq!(changes_after, changes_before, "no-op upsert_summaries must touch 0 rows");
-    assert_eq!(wal_after, wal_before, "no-op upsert_summaries must write 0 WAL bytes");
+    assert_eq!(
+        changes_after, changes_before,
+        "no-op upsert_summaries must touch 0 rows"
+    );
+    assert_eq!(
+        wal_after, wal_before,
+        "no-op upsert_summaries must write 0 WAL bytes"
+    );
 
     // A genuine subject change on a has_body=0 row MUST update haystack and FTS5
     let mut mail2 = seeded("a", 1, "INBOX", 2, 2000, "old-subject-token");
@@ -1130,7 +1146,10 @@ fn upsert_summaries_noop_writes_zero_fts_or_wal_changes_while_real_changes_updat
     // Verify FTS5 index integrity
     index
         .lock()
-        .execute("INSERT INTO mail_index_fts(mail_index_fts) VALUES('integrity-check')", [])
+        .execute(
+            "INSERT INTO mail_index_fts(mail_index_fts) VALUES('integrity-check')",
+            [],
+        )
         .unwrap();
 
     // Also verify mutating summary on has_body=1 row keeps full-body haystack & does not corrupt FTS5
@@ -1150,7 +1169,10 @@ fn upsert_summaries_noop_writes_zero_fts_or_wal_changes_while_real_changes_updat
     assert!(body_hits.items[0].seen);
     index
         .lock()
-        .execute("INSERT INTO mail_index_fts(mail_index_fts) VALUES('integrity-check')", [])
+        .execute(
+            "INSERT INTO mail_index_fts(mail_index_fts) VALUES('integrity-check')",
+            [],
+        )
         .unwrap();
 }
 
@@ -1178,8 +1200,8 @@ fn listed_virtual_starred_uses_flags_view_and_gm_msgid_with_exact_parity() {
     index
         .record_snapshot(&gm_storage, "[Gmail]/All Mail", 9)
         .unwrap();
-    let mk_gm = |folder: &str, uv: u32, uid: u32, date: i64, seen: bool, flagged: bool, gm: &str| {
-        Summary {
+    let mk_gm =
+        |folder: &str, uv: u32, uid: u32, date: i64, seen: bool, flagged: bool, gm: &str| Summary {
             account_id: "g".into(),
             receive_epoch: 1,
             uid_validity: uv,
@@ -1196,8 +1218,7 @@ fn listed_virtual_starred_uses_flags_view_and_gm_msgid_with_exact_parity() {
                 vec![]
             },
             ..Default::default()
-        }
-    };
+        };
     index
         .upsert_summaries(
             &gm_storage,
@@ -1300,7 +1321,9 @@ fn listed_virtual_starred_uses_flags_view_and_gm_msgid_with_exact_parity() {
     ] {
         let len = rows.len() as u32;
         index.record_snapshot(&std_storage, folder, 7).unwrap();
-        index.upsert_summaries(&std_storage, folder, 7, &rows).unwrap();
+        index
+            .upsert_summaries(&std_storage, folder, 7, &rows)
+            .unwrap();
         index
             .save_meta(&std_storage, folder, 7, true, len, len, 0)
             .unwrap();
@@ -1439,14 +1462,17 @@ fn search_page_and_attachment_page_left_join_folder_snapshot_ordering_parity_and
         .into_bytes()
     };
 
-    let seed_copy = |acct: &str, folder: &str, uid: u32, date: i64, token: &str, gm: Option<&str>| {
-        let mut s = seeded(acct, 1, folder, uid, date, token);
-        s.gm_msgid = gm.map(str::to_string);
-        s.attachment = true;
-        insert(&index, &s);
-        let raw = raw_for(token);
-        index.index_full_body(&s.message_ref().unwrap(), &raw).unwrap();
-    };
+    let seed_copy =
+        |acct: &str, folder: &str, uid: u32, date: i64, token: &str, gm: Option<&str>| {
+            let mut s = seeded(acct, 1, folder, uid, date, token);
+            s.gm_msgid = gm.map(str::to_string);
+            s.attachment = true;
+            insert(&index, &s);
+            let raw = raw_for(token);
+            index
+                .index_full_body(&s.message_ref().unwrap(), &raw)
+                .unwrap();
+        };
 
     // Group A: INBOX (lowest UID 10) vs All Mail / Work / Trash / Spam / Unlisted (missing snapshot) -> INBOX wins
     for (folder, uid) in [
@@ -1591,7 +1617,10 @@ fn search_page_and_attachment_page_left_join_folder_snapshot_ordering_parity_and
         "token-missing-inbox",
         Some("gm-f"),
     );
-    let g2_targets = vec![target("g2", 1, "INBOX"), target("g2", 1, "[Gmail]/All Mail")];
+    let g2_targets = vec![
+        target("g2", 1, "INBOX"),
+        target("g2", 1, "[Gmail]/All Mail"),
+    ];
     let g2_search = index
         .search_page(&SearchRequest {
             query: "token-missing-inbox".into(),
@@ -1790,15 +1819,19 @@ fn wave3_pure_reads_use_read_conn_and_consistent_wal_snapshots() {
                 .iter()
                 .any(|f| f.path == "Uncommitted")
         );
-        assert!(!reader_index
-            .catalog_contains(&target("g", 1, "Uncommitted"))
-            .unwrap());
+        assert!(
+            !reader_index
+                .catalog_contains(&target("g", 1, "Uncommitted"))
+                .unwrap()
+        );
         assert_eq!(reader_index.catalog_folders("g", 1).unwrap().len(), 2);
         assert_eq!(
             reader_index.gmail_all_mail_source("g", 1).unwrap(),
             Some(("[Gmail]/All Mail".into(), 9))
         );
-        let siblings = reader_index.sibling_sources_by_gm_msgid(&inbox_ref).unwrap();
+        let siblings = reader_index
+            .sibling_sources_by_gm_msgid(&inbox_ref)
+            .unwrap();
         assert_eq!(siblings.len(), 1);
         assert_eq!(siblings[0].folder, "[Gmail]/All Mail");
         let att_page = reader_index
@@ -1821,8 +1854,18 @@ fn wave3_pure_reads_use_read_conn_and_consistent_wal_snapshots() {
     tx.commit().unwrap();
     drop(writer_conn);
 
-    assert_eq!(index.search(&storage, "INBOX", "uncommitted").unwrap().len(), 1);
-    assert!(index.catalog_contains(&target("g", 1, "Uncommitted")).unwrap());
+    assert_eq!(
+        index
+            .search(&storage, "INBOX", "uncommitted")
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        index
+            .catalog_contains(&target("g", 1, "Uncommitted"))
+            .unwrap()
+    );
     assert!(
         index
             .saved_folders("g", 1)

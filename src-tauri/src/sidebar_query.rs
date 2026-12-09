@@ -166,12 +166,7 @@ impl SearchIndex {
         });
         let changed_modseq =
             old.is_some_and(|v| v.4 > 0 && highest_modseq.is_some_and(|m| m > 0 && m != v.4));
-        if old.is_some()
-            && !changed
-            && !changed_total
-            && !changed_uid_next
-            && !changed_modseq
-        {
+        if old.is_some() && !changed && !changed_total && !changed_uid_next && !changed_modseq {
             let existing_status: Option<(u32, u32, u32, u64)> = tx
                 .query_row(
                     "SELECT uid_validity, total, uid_next, highest_modseq FROM mail_sidebar_status WHERE account_id=?1 AND folder=?2",
@@ -496,7 +491,11 @@ impl SearchIndex {
             let rows = stmt.query_map([&key], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    (r.get::<_, u32>(1)?, r.get::<_, u64>(2)?, r.get::<_, i64>(3)?),
+                    (
+                        r.get::<_, u32>(1)?,
+                        r.get::<_, u64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ),
                 ))
             })?;
             rows.collect::<rusqlite::Result<HashMap<_, _>>>()?
@@ -534,9 +533,10 @@ impl SearchIndex {
                     .filter(|(st_uv, ..)| *st_uv == validity)
                     .map(|&(_, total, at)| (total, at))
             });
-            let own_headers_ready = meta.is_some_and(|(_, complete, total, recorded_indexed, _)| {
-                complete || (total > 0 && recorded_indexed == total)
-            });
+            let own_headers_ready =
+                meta.is_some_and(|(_, complete, total, recorded_indexed, _)| {
+                    complete || (total > 0 && recorded_indexed == total)
+                });
 
             let projected_label = if status.is_none()
                 && !own_headers_ready
@@ -606,12 +606,17 @@ impl SearchIndex {
                  WHERE i.account_id = ?1 AND m.uid_validity > 0
                  GROUP BY i.folder, i.uid_validity",
             )?;
-            let rows = stmt.query_map(params![key, crate::attachment_index::PARSER_VERSION], |r| {
-                Ok((
-                    (r.get::<_, String>(0)?, r.get::<_, u32>(1)?),
-                    (r.get::<_, u64>(2)?, r.get::<_, u64>(3)?, r.get::<_, u64>(4)?),
-                ))
-            })?;
+            let rows =
+                stmt.query_map(params![key, crate::attachment_index::PARSER_VERSION], |r| {
+                    Ok((
+                        (r.get::<_, String>(0)?, r.get::<_, u32>(1)?),
+                        (
+                            r.get::<_, u64>(2)?,
+                            r.get::<_, u64>(3)?,
+                            r.get::<_, u64>(4)?,
+                        ),
+                    ))
+                })?;
             rows.collect::<rusqlite::Result<HashMap<_, _>>>()?
         } else {
             HashMap::new()
@@ -647,9 +652,7 @@ impl SearchIndex {
         let (proj_mail_by_label, proj_att_by_label): (
             HashMap<String, (u64, u64, u64)>,
             HashMap<String, u64>,
-        ) = if need_projected
-            && let Some((all_mail, all_uv)) = &gmail_all_mail
-        {
+        ) = if need_projected && let Some((all_mail, all_uv)) = &gmail_all_mail {
             let mail_map = {
                 let mut stmt = conn.prepare_cached(
                     "SELECT d.label,
@@ -679,11 +682,20 @@ impl SearchIndex {
                      GROUP BY d.label",
                 )?;
                 let rows = stmt.query_map(
-                    params![key, all_mail, all_uv, crate::attachment_index::PARSER_VERSION],
+                    params![
+                        key,
+                        all_mail,
+                        all_uv,
+                        crate::attachment_index::PARSER_VERSION
+                    ],
                     |r| {
                         Ok((
                             r.get::<_, String>(0)?,
-                            (r.get::<_, u64>(1)?, r.get::<_, u64>(2)?, r.get::<_, u64>(3)?),
+                            (
+                                r.get::<_, u64>(1)?,
+                                r.get::<_, u64>(2)?,
+                                r.get::<_, u64>(3)?,
+                            ),
                         ))
                     },
                 )?;
@@ -726,10 +738,8 @@ impl SearchIndex {
                     all_uv,
                     label,
                 } => {
-                    let (proj_total, proj_flagged, proj_parsed) = proj_mail_by_label
-                        .get(&label)
-                        .copied()
-                        .unwrap_or((0, 0, 0));
+                    let (proj_total, proj_flagged, proj_parsed) =
+                        proj_mail_by_label.get(&label).copied().unwrap_or((0, 0, 0));
                     let proj_attachments = proj_att_by_label.get(&label).copied().unwrap_or(0);
                     folders.push(FolderCounts {
                         folder: path,
