@@ -226,6 +226,12 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(10))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(
+            None,
+            "journal_size_limit",
+            crate::search_index::WAL_JOURNAL_SIZE_LIMIT,
+        )
+        .ok();
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS send_records (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, created_at INTEGER NOT NULL, previous_id TEXT UNIQUE, record TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS send_records_account ON send_records(account_id, created_at DESC);
@@ -599,3 +605,23 @@ mod reminder_tests;
 pub(crate) mod reminders;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wal_pragma_tests {
+    use super::*;
+
+    #[test]
+    fn send_records_sets_wal_size_limit_and_keeps_synchronous_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let limit: i64 = conn
+            .pragma_query_value(None, "journal_size_limit", |r| r.get(0))
+            .unwrap();
+        let sync_mode: i64 = conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        assert_eq!(limit, crate::search_index::WAL_JOURNAL_SIZE_LIMIT);
+        assert_eq!(sync_mode, 2, "send_records must keep synchronous=FULL");
+    }
+}

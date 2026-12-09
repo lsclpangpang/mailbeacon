@@ -166,6 +166,30 @@ impl SearchIndex {
         });
         let changed_modseq =
             old.is_some_and(|v| v.4 > 0 && highest_modseq.is_some_and(|m| m > 0 && m != v.4));
+        if old.is_some()
+            && !changed
+            && !changed_total
+            && !changed_uid_next
+            && !changed_modseq
+        {
+            let existing_status: Option<(u32, u32, u32, u64)> = tx
+                .query_row(
+                    "SELECT uid_validity, total, uid_next, highest_modseq FROM mail_sidebar_status WHERE account_id=?1 AND folder=?2",
+                    params![key, folder],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let next_uid_next = uid_next.unwrap_or(0);
+            let next_modseq = highest_modseq.unwrap_or(0);
+            if let Some((st_uv, st_total, st_next, st_modseq)) = existing_status
+                && st_uv == validity
+                && st_total == total
+                && (next_uid_next == 0 || st_next == next_uid_next)
+                && (next_modseq == 0 || st_modseq == next_modseq)
+            {
+                return Ok(true);
+            }
+        }
         if changed || changed_total || changed_uid_next {
             *revisions.entry((key.clone(), folder.into())).or_default() += 1;
         }
@@ -435,20 +459,29 @@ impl SearchIndex {
         let (total, starred, parsed): (u64, u64, u64) = conn.query_row(
             "SELECT COUNT(*),
                     COALESCE(SUM(i.flagged = 1), 0),
-                    COALESCE(SUM(EXISTS(
-                        SELECT 1 FROM attachment_sources s
-                        WHERE s.storage_account=i.account_id
-                          AND ((s.folder=i.folder AND s.uid_validity=i.uid_validity AND s.uid=i.uid)
-                               OR (i.gm_msgid != '' AND EXISTS(
-                                   SELECT 1 FROM mail_index sib
-                                   WHERE sib.account_id=i.account_id
-                                     AND sib.gm_msgid=i.gm_msgid
-                                     AND s.folder=sib.folder
-                                     AND s.uid_validity=sib.uid_validity
-                                     AND s.uid=sib.uid
-                               )))
-                          AND s.parser_version=?3
-                    )), 0)
+                    COALESCE(SUM(
+                        EXISTS(
+                            SELECT 1 FROM attachment_sources s
+                            WHERE s.storage_account = i.account_id
+                              AND s.folder = i.folder
+                              AND s.uid_validity = i.uid_validity
+                              AND s.uid = i.uid
+                              AND s.parser_version = ?3
+                        )
+                        OR (i.gm_msgid != '' AND EXISTS(
+                            SELECT 1 FROM mail_index sib
+                            JOIN attachment_sources s
+                              ON s.storage_account = sib.account_id
+                             AND s.folder = sib.folder
+                             AND s.uid_validity = sib.uid_validity
+                             AND s.uid = sib.uid
+                             AND s.parser_version = ?3
+                            WHERE sib.account_id = i.account_id
+                              AND sib.gm_msgid = i.gm_msgid
+                              AND sib.gm_msgid != ''
+                              AND NOT (sib.folder = i.folder AND sib.uid = i.uid)
+                        ))
+                    ), 0)
              FROM mail_index i
              WHERE i.account_id=?1 AND i.folder=?2 AND i.uid_validity=?4",
             params![
@@ -460,16 +493,12 @@ impl SearchIndex {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         let attachments: u64 = conn.query_row(
-            "WITH dedup AS (
-                SELECT a.part_id,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY
-                             CASE WHEN i.gm_msgid != '' THEN 'gm:' || i.gm_msgid
-                                  ELSE 'raw:' || a.folder || char(31) || a.uid_validity || char(31) || a.uid
-                             END,
-                             a.part_id
-                           ORDER BY CASE WHEN upper(a.folder)='INBOX' THEN 0 ELSE 1 END, a.uid DESC
-                       ) AS rn
+            "SELECT COUNT(*) FROM (
+                SELECT DISTINCT
+                    CASE WHEN i.gm_msgid != '' THEN 'gm:' || i.gm_msgid
+                         ELSE 'raw:' || a.folder || char(31) || a.uid_validity || char(31) || a.uid
+                    END AS dedup_key,
+                    a.part_id
                 FROM attachment_metadata a
                 JOIN mail_index i
                   ON a.storage_account=i.account_id
@@ -485,8 +514,7 @@ impl SearchIndex {
                  AND fs.folder=a.folder
                 WHERE a.storage_account=?1
                   AND COALESCE(fs.role, 'other') NOT IN ('trash', 'junk')
-            )
-            SELECT COUNT(*) FROM dedup WHERE rn = 1",
+            )",
             [&key],
             |r| r.get(0),
         )?;

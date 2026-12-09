@@ -95,7 +95,7 @@ fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-pub(super) fn init(conn: &Connection) -> Result<()> {
+pub(super) fn init(conn: &Connection) -> Result<bool> {
     let columns = table_columns(conn, "mail_index")?;
     if !columns.iter().any(|c| c == "body_coverage") {
         conn.execute(
@@ -109,6 +109,7 @@ pub(super) fn init(conn: &Connection) -> Result<()> {
         )?;
     }
     for (col, ddl) in [
+        ("encoding_fixed", "INTEGER NOT NULL DEFAULT 0"),
         ("local_checked", "INTEGER NOT NULL DEFAULT 0"),
         ("seen", "INTEGER NOT NULL DEFAULT 0"),
         ("flagged", "INTEGER NOT NULL DEFAULT 0"),
@@ -146,7 +147,7 @@ pub(super) fn init(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS mail_index_gm_msgid ON mail_index(account_id,gm_msgid) WHERE gm_msgid != '';
         CREATE INDEX IF NOT EXISTS mail_index_message_id ON mail_index(account_id,message_id) WHERE message_id != '';
         CREATE INDEX IF NOT EXISTS mail_index_flags_view ON mail_index(account_id,folder,uid_validity,seen,flagged,date DESC,uid DESC);
-        CREATE INDEX IF NOT EXISTS mail_index_incomplete_body ON mail_index(account_id,folder,local_checked,date DESC,uid DESC) WHERE body_coverage != 'full';
+        CREATE INDEX IF NOT EXISTS mail_index_broken_encoding ON mail_index(account_id,folder,uid DESC) WHERE encoding_fixed = 0;
         CREATE TABLE IF NOT EXISTS mail_pending_flags (
             account_id TEXT NOT NULL,
             folder TEXT NOT NULL,
@@ -162,6 +163,7 @@ pub(super) fn init(conn: &Connection) -> Result<()> {
             PRIMARY KEY (account_id, folder, uid_validity, uid)
         );
         CREATE INDEX IF NOT EXISTS mail_pending_flags_due ON mail_pending_flags(account_id, next_retry_at);
+        CREATE INDEX IF NOT EXISTS mail_pending_flags_gm_msgid ON mail_pending_flags(account_id, gm_msgid) WHERE gm_msgid != '';
         CREATE TABLE IF NOT EXISTS mail_index_revision (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL);
         INSERT OR IGNORE INTO mail_index_revision VALUES(1,0);
         CREATE TRIGGER IF NOT EXISTS mail_index_insert_rev AFTER INSERT ON mail_index BEGIN UPDATE mail_index_revision SET revision=revision+1 WHERE id=1; END;
@@ -227,6 +229,18 @@ pub(super) fn init(conn: &Connection) -> Result<()> {
              INSERT OR IGNORE INTO productivity_migrations VALUES ('mail-index-unified-v1');",
         )?;
     }
+    let inc_body_v2: bool = migration.query_row(
+        "SELECT EXISTS(SELECT 1 FROM productivity_migrations WHERE name='mail-index-incomplete-body-v2')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !inc_body_v2 {
+        migration.execute_batch(
+            "DROP INDEX IF EXISTS mail_index_incomplete_body;
+             CREATE INDEX mail_index_incomplete_body ON mail_index(account_id,folder,uid_validity,local_checked,date DESC,uid DESC) WHERE body_coverage != 'full';
+             INSERT OR IGNORE INTO productivity_migrations VALUES ('mail-index-incomplete-body-v2');",
+        )?;
+    }
     migration.execute_batch(
         "CREATE VIRTUAL TABLE IF NOT EXISTS mail_index_fts USING fts5(
             haystack,
@@ -240,7 +254,9 @@ pub(super) fn init(conn: &Connection) -> Result<()> {
         CREATE TRIGGER IF NOT EXISTS mail_index_fts_ad AFTER DELETE ON mail_index BEGIN
             INSERT INTO mail_index_fts(mail_index_fts, rowid, haystack) VALUES('delete', OLD.rowid, OLD.haystack);
         END;
-        CREATE TRIGGER IF NOT EXISTS mail_index_fts_au AFTER UPDATE OF haystack ON mail_index BEGIN
+        DROP TRIGGER IF EXISTS mail_index_fts_au;
+        CREATE TRIGGER mail_index_fts_au AFTER UPDATE OF haystack ON mail_index
+        WHEN OLD.haystack != NEW.haystack BEGIN
             INSERT INTO mail_index_fts(mail_index_fts, rowid, haystack) VALUES('delete', OLD.rowid, OLD.haystack);
             INSERT INTO mail_index_fts(rowid, haystack) VALUES (NEW.rowid, NEW.haystack);
         END;",
@@ -257,7 +273,7 @@ pub(super) fn init(conn: &Connection) -> Result<()> {
         )?;
     }
     migration.commit()?;
-    Ok(())
+    Ok(!fts_ready)
 }
 
 fn identity(storage: &str) -> (&str, u64) {
@@ -418,6 +434,7 @@ impl SearchIndex {
                           AND upper(inbox.folder) = 'INBOX'
                           AND inbox.uid_validity > 0
                           AND i.gm_msgid != ''
+                          AND inbox.gm_msgid != ''
                           AND inbox.gm_msgid = i.gm_msgid
                          WHERE i.account_id = ?1
                            AND i.folder = ?2
