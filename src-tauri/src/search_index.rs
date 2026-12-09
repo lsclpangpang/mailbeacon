@@ -306,7 +306,6 @@ impl SearchIndex {
     }
 
     /// 应用退出前尝试回收 WAL，避免残留大体积 `-wal` 文件；仅短暂等待，永不阻塞退出。
-    #[allow(dead_code)]
     pub fn checkpoint_on_exit(&self) {
         let _read_guard = match &self.read_conn {
             Some(rc) => match rc.lock() {
