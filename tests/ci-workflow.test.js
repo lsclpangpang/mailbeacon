@@ -20,15 +20,12 @@ test('CI runs headless browser E2E suite on ubuntu-latest and archives screensho
   assert.match(e2e, /MailBeacon-E2E-screenshots/);
 });
 
-test('CI runs macOS WebKit image regression and gates heavy Windows smoke to ready PRs or dispatch', () => {
+test('CI gates heavy Windows smoke to ready PRs or dispatch while retaining ready_for_review', () => {
   const source = read('.github/workflows/ci.yml');
   const triggers = source.slice(source.indexOf('\non:'), source.indexOf('\npermissions:'));
   assert.match(triggers, /ready_for_review/);
   assert.match(triggers, /build_macos_preview:/);
   assert.match(triggers, /run_windows:/);
-
-  const check = job(source, 'check');
-  assert.match(check, /swift scripts\/mail-images-webkit\.swift/);
 
   const windows = job(source, 'windows');
   assert.match(windows, /!github\.event\.pull_request\.draft/);

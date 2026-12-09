@@ -85,7 +85,7 @@ async function install(mode) {
       cc: [], bcc: [], date: summary.date, html, text: '合成缓存正文', hasRemote: true,
       attachments: [], messageId: 'cache-proof@example.invalid', references: [], receiptTo: null } };
     S.acct = 'a1'; S.folder = 'INBOX'; S.query = ''; S.searching = false; S.filter = 'all';
-    S.threads = false; S.thread = null; S.results.clear(); S.lists.clear(); S.loading.clear();
+    S.threads = false; S.thread = null; S.results.clear(); S.lists.clear(); S.messages.clear(); S.byLocation?.clear(); S.byLogicalId?.clear(); S.logicalFlags?.clear(); S.loading.clear();
     S.indexing.clear(); S.removed.clear(); S.sel = null; S.msg = null; S.msgError = '';
     S.showImages.clear(); S.localSnapshots.clear(); S.live.a1.unread = 1;
     S.lists.set('a1|INBOX', [structuredClone(summary)]); S.exhausted.add('a1|INBOX');
@@ -387,7 +387,7 @@ try {
       date:1700000000000-i*60000,subject:'本地历史 '+(2700-i),fromAddr:'cache@example.invalid',seen:true
     }))};
     S.acct='a1'; S.folder='INBOX'; S.query=''; S.searching=false; S.filter='all';
-    S.sel=null; S.msg=null; S.lists.clear(); S.localSnapshots.clear(); S.loading.clear();
+    S.sel=null; S.msg=null; S.lists.clear(); S.messages.clear(); S.byLocation?.clear(); S.byLogicalId?.clear(); S.logicalFlags?.clear(); S.localSnapshots.clear(); S.loading.clear();
     S.exhausted.clear(); S.morePages.clear(); S.removed.clear();
     window.__cachedListPending=loadList('a1','INBOX');
   `);

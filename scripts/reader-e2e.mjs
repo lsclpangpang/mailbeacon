@@ -118,7 +118,7 @@ async function installFixture(kind) {
     S.flagOperations.clear(); S.confirmedFlags.clear();
     window.__readerCalls = [];
     S.acct = 'a1'; S.folder = 'INBOX'; S.query = ''; S.searching = false; S.filter = 'all';
-    S.threads = false; S.thread = null; S.results.clear(); S.lists.clear(); S.loading.clear();
+    S.threads = false; S.thread = null; S.results.clear(); S.lists.clear(); S.messages.clear(); S.byLocation?.clear(); S.byLogicalId?.clear(); S.logicalFlags?.clear(); S.loading.clear();
     S.indexing.clear(); S.removed.clear(); S.sel = null; S.msg = null; S.msgError = '';
     visibleListSnapshot?.reset(); visibleListPending = 0;
     const oldToast = document.querySelector('#toast'); oldToast.hidden = true; oldToast.textContent = '';

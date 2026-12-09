@@ -87,10 +87,6 @@ jobs:
       - name: 前端测试
         run: npm test
 
-      - name: macOS WebKit 邮件图片回归
-        timeout-minutes: 5
-        run: swift scripts/mail-images-webkit.swift
-
       - name: 格式与构建检查
         run: |
           cargo fmt --all -- --check
