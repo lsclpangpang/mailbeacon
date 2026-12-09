@@ -1,27 +1,65 @@
 name: 检查
 
-# 仅在 PR 创建或更新时，以及手动运行时检查（也覆盖叠加 PR），避免分支推送重复执行；
+# 仅在 PR 创建/更新/转正以及手动运行时检查（也覆盖叠加 PR），避免分支推送重复执行；
+# Draft PR 只跑快速检查（浏览器 E2E + macOS 构建单测），转为 Ready for review 后自动补跑 Windows 安装包冒烟；
 # main 上的测试与打包由 release.yml 负责。
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
       windows_release_probe:
         description: '额外复现指定 Windows 已发布安装包的账户流程，如 v0.18.0（不跳过常规检查）'
         type: string
         default: ''
+      run_windows:
+        description: '手动运行时是否执行 Windows 测试与安装包冒烟（默认开启）'
+        type: boolean
+        default: true
+      build_macos_preview:
+        description: '额外构建并上传 macOS (Apple Silicon) 预览 DMG 安装包（默认关闭）'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}-${{ inputs.windows_release_probe || 'current' }}
+  group: ci-${{ github.ref }}-${{ inputs.windows_release_probe || 'current' }}-${{ inputs.build_macos_preview || false }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  e2e:
+    name: 浏览器交互回归
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: 确认 Chrome 可用
+        run: google-chrome --version
+
+      - name: 浏览器端到端回归（Mock 数据）
+        run: |
+          npm run test:e2e
+          node scripts/account-repair-e2e.mjs
+          node scripts/cached-reader-e2e.mjs
+          node scripts/send-records-e2e.mjs
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: MailBeacon-E2E-screenshots
+          path: /tmp/mailbeacon-*.png
+          if-no-files-found: ignore
+
   check:
     name: 测试与构建检查
     runs-on: macos-latest
@@ -49,6 +87,10 @@ jobs:
       - name: 前端测试
         run: npm test
 
+      - name: macOS WebKit 邮件图片回归
+        timeout-minutes: 5
+        run: swift scripts/mail-images-webkit.swift
+
       - name: 格式与构建检查
         run: |
           cargo fmt --all -- --check
@@ -57,7 +99,43 @@ jobs:
       - name: Rust 单元测试
         run: cargo test -p mailbeacon-app --locked
 
+  macos-preview:
+    if: github.event_name == 'workflow_dispatch' && inputs.build_macos_preview
+    name: 构建 macOS 预览安装包
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: 安装 Tauri CLI
+        run: npm ci --no-audit --no-fund
+
+      - name: 构建与检查签名（Apple Silicon）
+        run: |
+          npx tauri build --target aarch64-apple-darwin --bundles app,dmg
+          codesign --verify --deep --strict --verbose=2 target/aarch64-apple-darwin/release/bundle/macos/MailBeacon.app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MailBeacon-macOS-arm64-preview
+          path: target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+
   windows:
+    if: >-
+      (github.event_name == 'pull_request' && !github.event.pull_request.draft) ||
+      (github.event_name == 'workflow_dispatch' && (inputs.run_windows || inputs.windows_release_probe != ''))
     name: Windows 测试与安装包
     runs-on: windows-latest
     timeout-minutes: 45
