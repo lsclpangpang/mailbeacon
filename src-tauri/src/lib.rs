@@ -8633,6 +8633,14 @@ pub fn run() {
                     request_graceful_exit(app, code.unwrap_or(0));
                 }
             }
+            // 退出前短超时回收搜索索引 WAL，避免残留大体积 -wal 文件。
+            tauri::RunEvent::Exit => {
+                if let Some(state) = app.try_state::<AppState>() {
+                    if let Ok(index) = state.search_index() {
+                        index.checkpoint_on_exit();
+                    }
+                }
+            }
             // 点 Dock 图标时把隐藏的主窗口找回来。
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen {
