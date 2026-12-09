@@ -43,8 +43,11 @@ jobs:
         with:
           node-version: 22
 
-      - name: 确认 Chrome 可用
-        run: google-chrome --version
+      - name: 安装中文字体并确认 Chrome 可用
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+          google-chrome --version
 
       - name: 浏览器端到端回归（Mock 数据）
         run: |
