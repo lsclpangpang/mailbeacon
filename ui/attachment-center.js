@@ -31,7 +31,10 @@
   }
   let preview=null,layer=null,restoreFocus=null,resolveRestoreFocus=null,previewOptions=null,previewItems=[],previewIndex=0;
   const requestItem=item=>({source:item.source,partId:item.partId,rawHash:item.rawHash,parserVersion:item.parserVersion});
-  function closePreview(){return preview?.close();}
+  function closePreview(){
+    if(!preview){previewItems=[];previewOptions=null;previewIndex=0;return;}
+    return preview.close();
+  }
   function previewActive(){return !!layer?.isConnected;}
   function showPreview(items,index,options,trigger) {
     if(!items[index])return;
@@ -47,17 +50,19 @@
       layer.addEventListener('click',async event=>{
         const action=event.target.closest('[data-preview-action]')?.dataset.previewAction;if(!action)return;
         event.preventDefault();event.stopPropagation();
-        const item=previewItems[previewIndex];
+        const item=previewItems[previewIndex],opts=previewOptions;
         if(action==='close')return closePreview();
-        if(action==='previous'||action==='next')return showPreview(previewItems,previewIndex+(action==='next'?1:-1),previewOptions,restoreFocus);
-        if(action==='source'){await closePreview();return previewOptions.onSource(item.source);}
-        try {await previewOptions.onFileAction(action,item);}catch(error){previewOptions.onError?.(error);}
+        if(!item||!opts)return;
+        if(action==='previous'||action==='next')return showPreview(previewItems,previewIndex+(action==='next'?1:-1),opts,restoreFocus);
+        if(action==='source'){await closePreview();return opts.onSource(item.source);}
+        try {await opts.onFileAction(action,item);}catch(error){opts.onError?.(error);}
       });
       layer.querySelector('[data-preview-action="close"]').focus();
     }
     if(!preview)preview=createPreview({invoke:options.invoke,onChange:state=>{
       if(state.status==='closed'){
         layer?.remove();layer=null;
+        previewItems=[];previewOptions=null;previewIndex=0;
         const target=resolveRestoreFocus?resolveRestoreFocus():restoreFocus;
         resolveRestoreFocus=null;restoreFocus=null;
         if(target?.isConnected)target.focus({preventScroll:true});
@@ -220,6 +225,6 @@
     });
     void load();return {refresh:()=>load(),scheduleRefresh,dropSource,dispose(){collection?.abort();events.abort();disposed=true;++seq;clearTimeout(timer);},get items(){return rows;}};
   }
-  const api={createPreview,mount,showPreview,closePreview,previewActive,nativeClosed};
+  const api={createPreview,mount,showPreview,closePreview,previewActive,nativeClosed,_previewState:()=>({items:previewItems.length,hasOptions:previewOptions!==null,index:previewIndex})};
   if(typeof module==='object'&&module.exports)module.exports=api;else root.MailBeaconAttachments=api;
 })(typeof window!=='undefined'?window:globalThis);
