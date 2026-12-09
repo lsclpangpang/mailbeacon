@@ -184,7 +184,8 @@ try {
     return { labels: [...menu.querySelectorAll('button')].map(b => b.querySelector('.menu-label')?.textContent || b.textContent.trim()), width:r.width, height:r.height,
       submenu: !!menu.querySelector('[aria-haspopup="menu"]'), expanded: menu.querySelector('[aria-haspopup="menu"]')?.getAttribute('aria-expanded') };
   `);
-  check('attachment root menu contains four compact actions', JSON.stringify(main.labels) === JSON.stringify(['打开', '打开方式', '保存到「下载」', '在 Finder 中显示']), main);
+  const expectedRevealLabel = process.platform === 'darwin' ? '在 Finder 中显示' : process.platform === 'win32' ? '在文件资源管理器中显示' : '在文件管理器中显示';
+  check('attachment root menu contains four compact actions', JSON.stringify(main.labels) === JSON.stringify(['打开', '打开方式', '保存到「下载」', expectedRevealLabel]), main);
   check('root menu is compact and exposes a collapsed submenu', main.width <= 290 && main.height <= 200 && main.submenu && main.expanded === 'false', main);
   if (!main.submenu) throw new Error('The attachment root menu has no open-with submenu.');
 
