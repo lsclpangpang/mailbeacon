@@ -133,30 +133,33 @@ pub(crate) fn candidates(root: &Path, storage: &str, disk: &BodyStore) -> Vec<Ca
 fn legacy_candidates(root: &Path, storage: &str, disk: &BodyStore) -> Vec<Candidate> {
     // Legacy indexed paths are shared by raw hash; do not remove one when any
     // other account/source still owns it. Missing ownership evidence is retained.
-    let Ok(conn) = rusqlite::Connection::open_with_flags(
-        root.join("local.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ) else {
-        return Vec::new();
+    let rows: Vec<_> = {
+        let Ok(conn) = rusqlite::Connection::open_with_flags(
+            root.join("local.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) else {
+            return Vec::new();
+        };
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+        let Ok(mut statement) = conn.prepare("SELECT m.account_id,m.receive_epoch,m.folder,m.uid_validity,m.uid,m.part_id,s.raw_hash,m.storage_account FROM attachment_metadata m JOIN attachment_sources s ON s.storage_account=m.storage_account AND s.folder=m.folder AND s.uid_validity=m.uid_validity AND s.uid=m.uid") else { return Vec::new(); };
+        let Ok(rows) = statement.query_map([], |r| {
+            Ok((
+                MessageRef {
+                    account_id: r.get(0)?,
+                    receive_epoch: r.get(1)?,
+                    folder: r.get(2)?,
+                    uid_validity: r.get(3)?,
+                    uid: r.get(4)?,
+                },
+                r.get::<_, usize>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
     };
-    let Ok(mut statement) = conn.prepare("SELECT m.account_id,m.receive_epoch,m.folder,m.uid_validity,m.uid,m.part_id,s.raw_hash,m.storage_account FROM attachment_metadata m JOIN attachment_sources s ON s.storage_account=m.storage_account AND s.folder=m.folder AND s.uid_validity=m.uid_validity AND s.uid=m.uid") else { return Vec::new(); };
-    let Ok(rows) = statement.query_map([], |r| {
-        Ok((
-            MessageRef {
-                account_id: r.get(0)?,
-                receive_epoch: r.get(1)?,
-                folder: r.get(2)?,
-                uid_validity: r.get(3)?,
-                uid: r.get(4)?,
-            },
-            r.get::<_, usize>(5)?,
-            r.get::<_, String>(6)?,
-            r.get::<_, String>(7)?,
-        ))
-    }) else {
-        return Vec::new();
-    };
-    let rows: Vec<_> = rows.filter_map(Result::ok).collect();
     let mut indexed: HashMap<PathBuf, Vec<(MessageRef, i64, String)>> = HashMap::new();
     let mut result = Vec::new();
     let mut visited = HashSet::new();

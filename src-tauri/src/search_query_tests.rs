@@ -897,3 +897,259 @@ async fn sync_folder_delta_fetches_todays_new_arrivals_and_condstore_flag_label_
         "All Mail delta flag update must propagate to INBOX sibling via gm_msgid"
     );
 }
+
+#[test]
+fn legacy_db_without_encoding_fixed_column_upgrades_cleanly_on_open() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("local.db");
+    {
+        let raw_db = Connection::open(&path).unwrap();
+        raw_db
+            .execute_batch(
+                "CREATE TABLE mail_index (
+                    account_id TEXT NOT NULL,
+                    folder TEXT NOT NULL,
+                    uid INTEGER NOT NULL,
+                    uid_validity INTEGER NOT NULL DEFAULT 0,
+                    date INTEGER NOT NULL DEFAULT 0,
+                    summary TEXT NOT NULL,
+                    haystack TEXT NOT NULL DEFAULT '',
+                    has_body INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (account_id, folder, uid)
+                );
+                CREATE TABLE mail_index_meta (
+                    account_id TEXT NOT NULL,
+                    folder TEXT NOT NULL,
+                    uid_validity INTEGER NOT NULL DEFAULT 0,
+                    complete INTEGER NOT NULL DEFAULT 0,
+                    indexed INTEGER NOT NULL DEFAULT 0,
+                    total INTEGER NOT NULL DEFAULT 0,
+                    body_indexed INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (account_id, folder)
+                );",
+            )
+            .unwrap();
+        let json = serde_json::to_string(&seeded("a", 1, "INBOX", 1, 100, "pre-encoding")).unwrap();
+        raw_db
+            .execute(
+                "INSERT INTO mail_index VALUES('a','INBOX',1,7,100,?1,'pre-encoding',0)",
+                [json],
+            )
+            .unwrap();
+    }
+
+    let index = SearchIndex::open(&path).unwrap();
+    let encoding_fixed: i64 = index
+        .lock()
+        .query_row(
+            "SELECT encoding_fixed FROM mail_index WHERE account_id='a' AND folder='INBOX' AND uid=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(encoding_fixed, 0);
+    let idx_exists: bool = index
+        .lock()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='mail_index_broken_encoding')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(idx_exists);
+}
+
+#[test]
+fn query_plans_use_incomplete_body_v2_broken_encoding_and_starred_gm_msgid_indexes() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("local.db");
+    {
+        // Seed a DB with the old v1 mail_index_incomplete_body (missing uid_validity)
+        let index = SearchIndex::open(&path).unwrap();
+        let conn = index.lock();
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS mail_index_incomplete_body;
+             CREATE INDEX mail_index_incomplete_body ON mail_index(account_id,folder,local_checked,date DESC,uid DESC) WHERE body_coverage != 'full';
+             DELETE FROM productivity_migrations WHERE name='mail-index-incomplete-body-v2';",
+        )
+        .unwrap();
+    }
+
+    // Reopening must migrate mail_index_incomplete_body to v2 (with uid_validity)
+    let index = SearchIndex::open(&path).unwrap();
+    let conn = index.lock();
+
+    let inc_plan: Vec<String> = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT i.uid,i.uid_validity
+             FROM mail_index i
+             JOIN mail_index_meta m
+               ON i.account_id=m.account_id AND i.folder=m.folder AND i.uid_validity=m.uid_validity
+             WHERE i.account_id=?1 AND i.folder=?2 AND i.uid_validity>0 AND i.body_coverage!='full'
+             ORDER BY i.local_checked ASC,i.date DESC,i.uid DESC LIMIT ?3",
+        )
+        .unwrap()
+        .query_map(params!["a", "INBOX", 50i64], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let inc_joined = inc_plan.join("\n");
+    assert!(
+        inc_joined.contains("USING INDEX mail_index_incomplete_body"),
+        "incomplete_references must use mail_index_incomplete_body, got:\n{inc_joined}"
+    );
+    assert!(
+        !inc_joined.contains("TEMP B-TREE"),
+        "incomplete_references must not sort with TEMP B-TREE, got:\n{inc_joined}"
+    );
+
+    let enc_plan: Vec<String> = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT uid FROM mail_index
+             WHERE account_id = ?1 AND folder = ?2 AND encoding_fixed = 0
+               AND instr(summary, ?3) > 0
+             ORDER BY uid DESC",
+        )
+        .unwrap()
+        .query_map(params!["a", "INBOX", "\u{fffd}"], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        enc_plan
+            .iter()
+            .any(|l| l.contains("USING INDEX mail_index_broken_encoding")),
+        "uids_with_broken_encoding must use mail_index_broken_encoding, got: {enc_plan:?}"
+    );
+
+    let star_plan: Vec<String> = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT COALESCE(inbox.summary, i.summary)
+             FROM mail_index i
+             LEFT JOIN mail_index inbox
+               ON inbox.account_id = i.account_id
+              AND upper(inbox.folder) = 'INBOX'
+              AND inbox.uid_validity > 0
+              AND i.gm_msgid != ''
+              AND inbox.gm_msgid != ''
+              AND inbox.gm_msgid = i.gm_msgid
+             WHERE i.account_id = ?1 AND i.folder = ?2 AND i.uid_validity = ?3 AND i.flagged = 1
+             ORDER BY COALESCE(inbox.date, i.date) DESC, i.uid DESC",
+        )
+        .unwrap()
+        .query_map(params!["g", "[Gmail]/All Mail", 9u32], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        star_plan
+            .iter()
+            .any(|l| l.contains("USING INDEX mail_index_gm_msgid")),
+        "listed_virtual __starred LEFT JOIN must use mail_index_gm_msgid, got: {star_plan:?}"
+    );
+}
+
+#[test]
+fn upsert_summaries_noop_writes_zero_fts_or_wal_changes_while_real_changes_update_fts() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("local.db");
+    let index = SearchIndex::open(&path).unwrap();
+    let storage = crate::mail_ref::namespace("a", 1);
+
+    let mut mail = seeded("a", 1, "INBOX", 1, 1000, "quarterly report alpha");
+    index.record_snapshot(&storage, "INBOX", 7).unwrap();
+    index
+        .upsert_summaries(&storage, "INBOX", 7, &[mail.clone()])
+        .unwrap();
+    let raw = b"From: s@example.test\r\nSubject: quarterly report alpha\r\nContent-Type: text/plain\r\n\r\nfullbody-unique-token-xyz\r\n";
+    index
+        .index_full_body(&mail.message_ref().unwrap(), raw)
+        .unwrap();
+    index.checkpoint_on_exit();
+
+    let (rev_before, changes_before): (u64, u64) = {
+        let conn = index.lock();
+        let rev: u64 = conn
+            .query_row("SELECT revision FROM mail_index_revision WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        (rev, conn.total_changes())
+    };
+    let wal_path = root.path().join("local.db-wal");
+    let wal_before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+
+    // Re-upserting identical summary on has_body=1 row must be a complete no-op (0 changes, 0 WAL growth)
+    index
+        .upsert_summaries(&storage, "INBOX", 7, &[mail.clone()])
+        .unwrap();
+    let (rev_after, changes_after): (u64, u64) = {
+        let conn = index.lock();
+        let rev: u64 = conn
+            .query_row("SELECT revision FROM mail_index_revision WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        (rev, conn.total_changes())
+    };
+    let wal_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(rev_after, rev_before);
+    assert_eq!(changes_after, changes_before, "no-op upsert_summaries must touch 0 rows");
+    assert_eq!(wal_after, wal_before, "no-op upsert_summaries must write 0 WAL bytes");
+
+    // A genuine subject change on a has_body=0 row MUST update haystack and FTS5
+    let mut mail2 = seeded("a", 1, "INBOX", 2, 2000, "old-subject-token");
+    index
+        .upsert_summaries(&storage, "INBOX", 7, &[mail2.clone()])
+        .unwrap();
+    mail2.subject = "brand-new-fts-token".into();
+    index
+        .upsert_summaries(&storage, "INBOX", 7, &[mail2.clone()])
+        .unwrap();
+    let hits = index
+        .search_page(&SearchRequest {
+            query: "brand-new-fts-token".into(),
+            targets: vec![target("a", 1, "INBOX")],
+            page_size: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(hits.items.len(), 1);
+    assert_eq!(hits.items[0].uid, 2);
+
+    let old_hits = index
+        .search_page(&SearchRequest {
+            query: "old-subject-token".into(),
+            targets: vec![target("a", 1, "INBOX")],
+            page_size: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(old_hits.items.is_empty());
+
+    // Verify FTS5 index integrity
+    index
+        .lock()
+        .execute("INSERT INTO mail_index_fts(mail_index_fts) VALUES('integrity-check')", [])
+        .unwrap();
+
+    // Also verify mutating summary on has_body=1 row keeps full-body haystack & does not corrupt FTS5
+    mail.seen = true;
+    index
+        .upsert_summaries(&storage, "INBOX", 7, &[mail])
+        .unwrap();
+    let body_hits = index
+        .search_page(&SearchRequest {
+            query: "fullbody-unique-token-xyz".into(),
+            targets: vec![target("a", 1, "INBOX")],
+            page_size: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(body_hits.items.len(), 1);
+    assert!(body_hits.items[0].seen);
+    index
+        .lock()
+        .execute("INSERT INTO mail_index_fts(mail_index_fts) VALUES('integrity-check')", [])
+        .unwrap();
+}

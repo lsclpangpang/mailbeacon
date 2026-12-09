@@ -418,3 +418,257 @@ fn sidebar_gmail_projected_folder_counts_and_deduplicated_totals_are_exact() {
     );
     assert!(att_total.exact);
 }
+
+#[test]
+fn sidebar_gmail_totals_query_uses_indexed_sibling_and_attachment_source_lookups() {
+    let index = SearchIndex::in_memory().unwrap();
+    let key = crate::mail_ref::namespace("g", 1);
+    let q1_plan: Vec<String> = {
+        let conn = index.lock();
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT COUNT(*),
+                        COALESCE(SUM(i.flagged = 1), 0),
+                        COALESCE(SUM(
+                            EXISTS(
+                                SELECT 1 FROM attachment_sources s
+                                WHERE s.storage_account = i.account_id
+                                  AND s.folder = i.folder
+                                  AND s.uid_validity = i.uid_validity
+                                  AND s.uid = i.uid
+                                  AND s.parser_version = ?3
+                            )
+                            OR (i.gm_msgid != '' AND EXISTS(
+                                SELECT 1 FROM mail_index sib
+                                JOIN attachment_sources s
+                                  ON s.storage_account = sib.account_id
+                                 AND s.folder = sib.folder
+                                 AND s.uid_validity = sib.uid_validity
+                                 AND s.uid = sib.uid
+                                 AND s.parser_version = ?3
+                                WHERE sib.account_id = i.account_id
+                                  AND sib.gm_msgid = i.gm_msgid
+                                  AND sib.gm_msgid != ''
+                                  AND NOT (sib.folder = i.folder AND sib.uid = i.uid)
+                            ))
+                        ), 0)
+                 FROM mail_index i
+                 WHERE i.account_id=?1 AND i.folder=?2 AND i.uid_validity=?4",
+            )
+            .unwrap();
+        stmt.query_map(
+            params![key, "[Gmail]/All Mail", crate::attachment_index::PARSER_VERSION, 9u32],
+            |r| r.get::<_, String>(3),
+        )
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    };
+    let joined = q1_plan.join("\n");
+    assert!(
+        joined.contains("USING INDEX mail_index_gm_msgid"),
+        "Q1 sibling lookup must use partial index mail_index_gm_msgid, got:\n{joined}"
+    );
+    assert!(
+        joined.contains("sqlite_autoindex_attachment_sources_1 (storage_account=? AND folder=? AND uid_validity=? AND uid=?)"),
+        "Q1 must probe attachment_sources by full PK, got:\n{joined}"
+    );
+    assert!(
+        !joined.contains("sqlite_autoindex_attachment_sources_1 (storage_account=?)"),
+        "Q1 must never fall back to account-wide scan of attachment_sources, got:\n{joined}"
+    );
+}
+
+#[test]
+fn sidebar_gmail_totals_handles_sibling_parsed_stale_parser_version_empty_gm_msgid_and_trash_exclusion() {
+    let index = SearchIndex::in_memory().unwrap();
+    index
+        .save_folders(
+            "g",
+            1,
+            &[
+                crate::imap::Folder {
+                    path: "INBOX".into(),
+                    name: "收件箱".into(),
+                    role: "inbox".into(),
+                },
+                crate::imap::Folder {
+                    path: "[Gmail]/All Mail".into(),
+                    name: "所有邮件".into(),
+                    role: "all".into(),
+                },
+                crate::imap::Folder {
+                    path: "[Gmail]/Trash".into(),
+                    name: "已删除".into(),
+                    role: "trash".into(),
+                },
+            ],
+        )
+        .unwrap();
+    let key = crate::mail_ref::namespace("g", 1);
+    for (folder, uv) in [("INBOX", 7), ("[Gmail]/All Mail", 9), ("[Gmail]/Trash", 11)] {
+        index.record_snapshot(&key, folder, uv).unwrap();
+    }
+
+    let raw_att = b"From: s@example.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhi\r\n--x\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=a.pdf\r\n\r\n%PDF\r\n--x--\r\n";
+
+    // 1) gm_msgid=7001: parsed ONLY in INBOX (not All Mail) -> sibling parsed counts & 1 attachment
+    let mut m1_in = seeded("g", 1, "INBOX", 7, 1, "m1");
+    m1_in.gm_msgid = Some("7001".into());
+    let mut m1_all = seeded("g", 1, "[Gmail]/All Mail", 9, 101, "m1");
+    m1_all.gm_msgid = Some("7001".into());
+    m1_all.flagged = true;
+
+    // 2) gm_msgid=7002: parsed ONLY in All Mail with 1 attachment
+    let mut m2_all = seeded("g", 1, "[Gmail]/All Mail", 9, 102, "m2");
+    m2_all.gm_msgid = Some("7002".into());
+
+    // 3) gm_msgid=7003: INBOX copy has STALE parser_version=0 -> must NOT count as parsed
+    let mut m3_in = seeded("g", 1, "INBOX", 7, 3, "m3");
+    m3_in.gm_msgid = Some("7003".into());
+    let mut m3_all = seeded("g", 1, "[Gmail]/All Mail", 9, 103, "m3");
+    m3_all.gm_msgid = Some("7003".into());
+
+    // 4) empty gm_msgid in both INBOX (parsed) and All Mail (unparsed) -> must NOT cross-match
+    let m4_in = seeded("g", 1, "INBOX", 7, 4, "m4");
+    let m4_all = seeded("g", 1, "[Gmail]/All Mail", 9, 104, "m4");
+
+    // 5) Trash copy with attachment -> must be excluded from Q2 attachment count
+    let mut m5_trash = seeded("g", 1, "[Gmail]/Trash", 11, 5, "m5");
+    m5_trash.gm_msgid = Some("7005".into());
+
+    index
+        .upsert_summaries(&key, "INBOX", 7, &[m1_in.clone(), m3_in.clone(), m4_in.clone()])
+        .unwrap();
+    index.save_meta(&key, "INBOX", 7, true, 3, 3, 3).unwrap();
+    index
+        .upsert_summaries(
+            &key,
+            "[Gmail]/All Mail",
+            9,
+            &[m1_all.clone(), m2_all.clone(), m3_all.clone(), m4_all.clone()],
+        )
+        .unwrap();
+    index
+        .save_meta(&key, "[Gmail]/All Mail", 9, true, 4, 4, 4)
+        .unwrap();
+    index
+        .upsert_summaries(&key, "[Gmail]/Trash", 11, &[m5_trash.clone()])
+        .unwrap();
+    index
+        .save_meta(&key, "[Gmail]/Trash", 11, true, 1, 1, 1)
+        .unwrap();
+
+    index
+        .index_full_body(&m1_in.message_ref().unwrap(), raw_att)
+        .unwrap();
+    index
+        .index_full_body(&m2_all.message_ref().unwrap(), raw_att)
+        .unwrap();
+    index
+        .index_full_body(&m4_in.message_ref().unwrap(), raw_att)
+        .unwrap();
+    index
+        .index_full_body(&m5_trash.message_ref().unwrap(), raw_att)
+        .unwrap();
+    // Stale parser_version=0 for m3_in
+    index
+        .lock()
+        .execute(
+            "INSERT INTO attachment_sources VALUES(?1,'INBOX',7,3,'stale-hash',0)",
+            [&key],
+        )
+        .unwrap();
+
+    let (starred, attachments) = index
+        .sidebar_gmail_starred_and_attachment_totals("g", 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(starred.value, Some(1));
+    assert!(starred.exact);
+    // Attachments: m1_in (gm:7001) + m2_all (gm:7002) + m4_in (raw:INBOX...) = 3; trash excluded.
+    assert_eq!(attachments.value, Some(3));
+    assert!(
+        !attachments.exact,
+        "stale parser_version=0 and empty gm_msgid unparsed row must keep attachments partial"
+    );
+
+    // Now parse m3_in at current PARSER_VERSION AND m4_all directly -> exact becomes true!
+    index
+        .index_full_body(&m3_in.message_ref().unwrap(), b"From: s@example.test\r\n\r\nplain\r\n")
+        .unwrap();
+    index
+        .index_full_body(&m4_all.message_ref().unwrap(), b"From: s@example.test\r\n\r\nplain\r\n")
+        .unwrap();
+    let (_, attachments_after) = index
+        .sidebar_gmail_starred_and_attachment_totals("g", 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(attachments_after.value, Some(3));
+    assert!(
+        attachments_after.exact,
+        "once all All Mail rows or their non-empty gm_msgid siblings are parsed at PARSER_VERSION, total must be exact"
+    );
+}
+
+#[test]
+fn sidebar_status_skips_redundant_write_when_unchanged_but_writes_new_cursors() {
+    let index = SearchIndex::in_memory().unwrap();
+    let key = crate::mail_ref::namespace("a", 1);
+    index
+        .record_sidebar_status_full("a", 1, "INBOX", 7, 10, Some(11), Some(100))
+        .unwrap();
+    index
+        .lock()
+        .execute(
+            "UPDATE mail_sidebar_status SET updated_at = 1234 WHERE account_id=?1 AND folder='INBOX'",
+            [&key],
+        )
+        .unwrap();
+
+    // Identical status (and status omitting optional cursors) must skip rewriting mail_sidebar_status
+    index
+        .record_sidebar_status_full("a", 1, "INBOX", 7, 10, Some(11), Some(100))
+        .unwrap();
+    let updated_at: i64 = index
+        .lock()
+        .query_row(
+            "SELECT updated_at FROM mail_sidebar_status WHERE account_id=?1 AND folder='INBOX'",
+            [&key],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(updated_at, 1234, "identical STATUS must not rewrite row");
+
+    index
+        .record_sidebar_status_full("a", 1, "INBOX", 7, 10, None, None)
+        .unwrap();
+    let updated_at_2: i64 = index
+        .lock()
+        .query_row(
+            "SELECT updated_at FROM mail_sidebar_status WHERE account_id=?1 AND folder='INBOX'",
+            [&key],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        updated_at_2, 1234,
+        "STATUS without new uid_next/modseq must not rewrite unchanged status row"
+    );
+
+    // Advancing highest_modseq must write the new cursor and update timestamp
+    index
+        .record_sidebar_status_full("a", 1, "INBOX", 7, 10, Some(11), Some(101))
+        .unwrap();
+    let (updated_at_3, stored_modseq): (i64, u64) = index
+        .lock()
+        .query_row(
+            "SELECT updated_at, highest_modseq FROM mail_sidebar_status WHERE account_id=?1 AND folder='INBOX'",
+            [&key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(stored_modseq, 101);
+    assert_ne!(updated_at_3, 1234);
+}

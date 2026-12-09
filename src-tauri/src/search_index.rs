@@ -107,6 +107,8 @@ const BATCH_HEADERS: usize = 120;
 const BATCH_BODIES: usize = 20;
 /// 一次搜索最多返回多少封，避免关键词太宽时把界面卡住。
 const SEARCH_LIMIT: usize = 2000;
+/// 共享 `local.db` 的 WAL 文件大小上限（8 MB），PASSIVE 自动检查点在重置时会截断回此上限。
+pub(crate) const WAL_JOURNAL_SIZE_LIMIT: i64 = 8_388_608;
 
 /// 建索引的进度，会随 `searchIndex` 事件推给界面，也作为 search_messages 的返回值。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,20 +235,35 @@ impl SearchIndex {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL").ok();
         conn.pragma_update(None, "synchronous", "NORMAL").ok();
+        conn.pragma_update(None, "journal_size_limit", WAL_JOURNAL_SIZE_LIMIT)
+            .ok();
         conn.pragma_update(None, "temp_store", "MEMORY").ok();
         conn.pragma_update(None, "cache_size", -32000).ok();
         conn.pragma_update(None, "mmap_size", 134_217_728i64).ok();
+        let wal_path = {
+            let mut os = path.as_os_str().to_os_string();
+            os.push("-wal");
+            std::path::PathBuf::from(os)
+        };
+        let wal_oversized_before = std::fs::metadata(&wal_path)
+            .map(|m| m.len() > WAL_JOURNAL_SIZE_LIMIT as u64)
+            .unwrap_or(false);
         conn.execute_batch(SCHEMA).context("创建搜索索引表失败")?;
         let _ = conn.execute("DROP INDEX IF EXISTS mail_index_folder", []);
-        query::init(&conn)?;
-        // 旧库升级：加一列标记摘要是不是用会修邮件头编码的解析器建的
-        let _ = conn.execute(
-            "ALTER TABLE mail_index ADD COLUMN encoding_fixed INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
+        let fts_rebuilt = query::init(&conn)?;
         let wal_active = conn
             .pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
             .is_ok_and(|mode| mode.eq_ignore_ascii_case("wal"));
+        if wal_active {
+            let wal_oversized_after = std::fs::metadata(&wal_path)
+                .map(|m| m.len() > WAL_JOURNAL_SIZE_LIMIT as u64)
+                .unwrap_or(false);
+            if fts_rebuilt || wal_oversized_before || wal_oversized_after {
+                let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                });
+            }
+        }
         let read_conn = if wal_active {
             Connection::open_with_flags(
                 path,
@@ -278,7 +295,7 @@ impl SearchIndex {
     pub(crate) fn in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
-        query::init(&conn)?;
+        let _ = query::init(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             read_conn: None,
@@ -286,6 +303,26 @@ impl SearchIndex {
             flags_revisions: Mutex::default(),
             unindexed_flags: Mutex::default(),
         })
+    }
+
+    /// 应用退出前尝试回收 WAL，避免残留大体积 `-wal` 文件；仅短暂等待，永不阻塞退出。
+    #[allow(dead_code)]
+    pub fn checkpoint_on_exit(&self) {
+        let _read_guard = match &self.read_conn {
+            Some(rc) => match rc.lock() {
+                Ok(guard) => Some(guard),
+                Err(_) => return,
+            },
+            None => None,
+        };
+        let Ok(conn) = self.conn.lock() else {
+            return;
+        };
+        let _ = conn.busy_timeout(Duration::from_millis(200));
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        });
+        let _ = conn.busy_timeout(Duration::from_secs(5));
     }
 
     pub(crate) fn read_lock(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -1025,7 +1062,24 @@ impl SearchIndex {
                                      ELSE '' END,
                      gm_labels = CASE WHEN excluded.gm_labels != '' OR excluded.gm_msgid != '' THEN excluded.gm_labels
                                       WHEN mail_index.uid_validity = excluded.uid_validity THEN mail_index.gm_labels
-                                      ELSE '' END",
+                                      ELSE '' END
+                 WHERE mail_index.uid_validity != excluded.uid_validity
+                    OR mail_index.date != excluded.date
+                    OR mail_index.summary != excluded.summary
+                    OR (mail_index.has_body != 1 AND mail_index.haystack != excluded.haystack)
+                    OR mail_index.encoding_fixed != 1
+                    OR mail_index.seen != excluded.seen
+                    OR mail_index.flagged != excluded.flagged
+                    OR mail_index.message_id != excluded.message_id
+                    OR mail_index.gm_msgid != (CASE WHEN excluded.gm_msgid != '' THEN excluded.gm_msgid
+                                                    WHEN mail_index.uid_validity = excluded.uid_validity THEN mail_index.gm_msgid
+                                                    ELSE '' END)
+                    OR mail_index.gm_thrid != (CASE WHEN excluded.gm_thrid != '' THEN excluded.gm_thrid
+                                                    WHEN mail_index.uid_validity = excluded.uid_validity THEN mail_index.gm_thrid
+                                                    ELSE '' END)
+                    OR mail_index.gm_labels != (CASE WHEN excluded.gm_labels != '' OR excluded.gm_msgid != '' THEN excluded.gm_labels
+                                                     WHEN mail_index.uid_validity = excluded.uid_validity THEN mail_index.gm_labels
+                                                     ELSE '' END)",
             )?;
             for summary in summaries {
                 let mut merged = summary.clone();
@@ -3229,6 +3283,104 @@ mod tests {
             body_fetches[0].starts_with("UID FETCH 2 "),
             "cached uid 1 must not be fetched over IMAP: {body_fetches:?}"
         );
+    }
+
+    #[test]
+    fn wal_journal_size_limit_startup_truncation_and_exit_checkpoint_bound_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.db");
+        let wal_path = dir.path().join("local.db-wal");
+
+        // 1. Fresh open sets journal_size_limit == 8_388_608
+        let index = SearchIndex::open(&path).unwrap();
+        let limit: i64 = index
+            .lock()
+            .pragma_query_value(None, "journal_size_limit", |r| r.get(0))
+            .unwrap();
+        assert_eq!(limit, WAL_JOURNAL_SIZE_LIMIT);
+
+        // 2. Write data while read_conn is alive -> checkpoint_on_exit truncates WAL to 0
+        index.record_snapshot("acct", "INBOX", 7).unwrap();
+        let batch: Vec<Summary> = (1..=20u32)
+            .map(|uid| summary(uid, "wal-exit-check", "A", "a@x.test", "b@x.test"))
+            .collect();
+        index.upsert_summaries("acct", "INBOX", 7, &batch).unwrap();
+        assert!(
+            std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) > 0,
+            "writes with open read_conn should create a non-empty WAL"
+        );
+        index.checkpoint_on_exit();
+        assert_eq!(
+            std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0),
+            0,
+            "checkpoint_on_exit must truncate WAL to 0 bytes"
+        );
+        drop(index);
+
+        // 3. Simulate a pre-existing bloated (>8MB) WAL file before startup:
+        // keep a secondary reader connection open while writing >8.5MB with autocheckpoint=0,
+        // then drop the writer cleanly only after SearchIndex::open sees the oversized WAL,
+        // OR drop both without checkpointing by leaving a reader open until after write.
+        {
+            let mut raw_w = Connection::open(&path).unwrap();
+            let raw_r = Connection::open_with_flags(
+                &path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            raw_w.pragma_update(None, "journal_mode", "WAL").unwrap();
+            raw_w.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+            raw_w
+                .execute_batch("CREATE TABLE IF NOT EXISTS _wal_pad(id INTEGER PRIMARY KEY, b BLOB)")
+                .unwrap();
+            // Pin a read mark while writing ~9 MB so WAL grows past 8 MB
+            raw_r.execute_batch("BEGIN; SELECT COUNT(*) FROM _wal_pad;").unwrap();
+            let blob = vec![0xABu8; 4000];
+            {
+                let tx = raw_w.transaction().unwrap();
+                let mut stmt = tx.prepare("INSERT INTO _wal_pad(b) VALUES(?1)").unwrap();
+                for _ in 0..2400 {
+                    stmt.execute([&blob]).unwrap();
+                }
+                drop(stmt);
+                tx.commit().unwrap();
+            }
+            let bloated = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+            assert!(
+                bloated > WAL_JOURNAL_SIZE_LIMIT as u64,
+                "setup expected WAL > 8MB, got {bloated}"
+            );
+            raw_r.execute_batch("ROLLBACK;").unwrap();
+            // Open SearchIndex while raw_r is still open (so closing raw_w does not auto-delete WAL),
+            // then drop raw_r/raw_w and verify reopening SearchIndex truncates the oversized WAL.
+            drop(raw_w);
+            // Closing raw_w while raw_r is still open keeps the oversized WAL intact on disk!
+            let still_bloated = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+            assert!(
+                still_bloated > WAL_JOURNAL_SIZE_LIMIT as u64,
+                "WAL should remain >8MB while another connection exists, got {still_bloated}"
+            );
+            // Open SearchIndex::open BEFORE dropping raw_r? No, raw_r holds no active tx,
+            // so SearchIndex::open's startup PRAGMA wal_checkpoint(TRUNCATE) can truncate it immediately!
+            let reopened = SearchIndex::open(&path).unwrap();
+            let after_open = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+            assert_eq!(
+                after_open, 0,
+                "SearchIndex::open must truncate pre-existing oversized (>8MB) WAL before opening read_conn"
+            );
+            drop(reopened);
+            drop(raw_r);
+        }
+
+        // 4. Verify contacts::Db, send_records::Store, credentials::Store share local.db cleanly
+        let index = SearchIndex::open(&path).unwrap();
+        let contacts_db = crate::contacts::Db::open(&path).unwrap();
+        let send_store = crate::send_records::Store::open(dir.path()).unwrap();
+        let cred_store = crate::credentials::Store::open(dir.path()).unwrap();
+        contacts_db.record_received("Test", "test@example.com").unwrap();
+        assert_eq!(send_store.count("acct").unwrap(), 0);
+        assert!(cred_store.load("acct").unwrap().is_none());
+        index.checkpoint_on_exit();
     }
 }
 
