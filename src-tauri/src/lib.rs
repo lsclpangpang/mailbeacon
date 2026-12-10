@@ -2911,6 +2911,22 @@ fn save_signature(
         .map_err(err)
 }
 
+/// 按前端指定顺序重排账号列表；不修改账号凭据或服务器连接状态。
+#[tauri::command]
+async fn reorder_accounts(app: AppHandle, account_ids: Vec<String>) -> CmdResult<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state
+            .store
+            .lock()
+            .unwrap()
+            .reorder_accounts(&account_ids)
+            .map_err(err)
+    })
+    .await
+    .map_err(|e| format!("保存账号顺序任务中断：{e}"))?
+}
+
 #[tauri::command]
 async fn add_account(
     app: AppHandle,
@@ -8595,6 +8611,7 @@ pub fn run() {
             account_repair::update_account_connection,
             account_repair::reconnect_account,
             remove_account,
+            reorder_accounts,
             save_signature,
             save_auto_download,
             choose_download_directory,

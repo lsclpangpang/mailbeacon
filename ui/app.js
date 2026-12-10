@@ -66,6 +66,7 @@ const ICON = {
   help: '<circle cx="12" cy="12" r="9.5"/><path d="M9.3 9.2a2.8 2.8 0 0 1 5.4.9c0 1.8-2.7 2.4-2.7 4"/><path d="M12 17.2h.01"/>',
   shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
   userPlus: '<path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><path d="M20 8v6M23 11h-6"/>',
+  grip: '<circle cx="9" cy="6" r="1.15" fill="currentColor" stroke="none"/><circle cx="15" cy="6" r="1.15" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="9" cy="18" r="1.15" fill="currentColor" stroke="none"/><circle cx="15" cy="18" r="1.15" fill="currentColor" stroke="none"/>',
 };
 const icon = (name, cls = "") => `<svg class="i ${cls}" viewBox="0 0 24 24">${ICON[name]}</svg>`;
 
@@ -119,6 +120,10 @@ const S = {
   bulkInheritFilters: new Map(), // accountId → 本次会话的全量下载过滤选择
   accountRepairEvents: new Map(),
   settingsExpanded: new Map(), // 折叠只隐藏现有表单，保留未保存输入
+  accountOrderSeq: 0,
+  accountOrderQueue: Promise.resolve(),
+  accountOrderCommitted: null,
+  accountListMutating: 0,
   folders: {},         // accountId → [{ path, name, role }]
   sidebarCounts: new Map(), // 账户级数量快照，不从当前分页或搜索结果推算
   remindersLoaded: false,
@@ -821,7 +826,19 @@ const sidebarLocalInFlight = new Map();
 const sidebarRemoteRequests = new Map();
 const sidebarRemoteFolders = new Map();
 const sidebarRemoteRunning = new Set();
-const sidebarAccountScope = () => JSON.stringify(S.accounts.map(a => [a.id, a.receiveEpoch ?? 1, a.connectionRevision ?? 1]));
+function accountSetKeyCompat(accounts, withRevision = false) {
+  if (window.MailBeaconAccountOrder?.accountSetKey) {
+    return window.MailBeaconAccountOrder.accountSetKey(accounts, withRevision);
+  }
+  return JSON.stringify(
+    [...(accounts || [])]
+      .sort((a, b) => String(a?.id || "").localeCompare(String(b?.id || "")))
+      .map((a) => (withRevision
+        ? [a.id, a.receiveEpoch ?? 1, a.connectionRevision ?? 1]
+        : [a.id, a.receiveEpoch ?? 1]))
+  );
+}
+const sidebarAccountScope = () => accountSetKeyCompat(S.accounts, true);
 function mergeRequestedSidebarFolders(map, accountId, folders) {
   if (Array.isArray(folders) && folders.length) {
     if (!map.has(accountId)) map.set(accountId, new Set(folders.filter(Boolean)));
@@ -2100,7 +2117,7 @@ function requestServerSearch({ more = false } = {}) {
   S.searchErrors = [];
   if (!searchActive()) { S.results.clear(); S.searchPage = null; S.indexing.clear(); return; }
   if (!more) S.searchPage = null;
-  const epochs = JSON.stringify(S.accounts.map(a => [a.id, a.receiveEpoch ?? 1]));
+  const epochs = accountSetKeyCompat(S.accounts, false);
   const cursor = more ? S.results.get("__search")?.nextCursor : null;
   const input = S.activeSavedView ? {id:null,spec:window.MailBeaconSearch.editSpec(S.savedSearchSpec,S),cursor} : window.MailBeaconSearch.request(S, cursor);
   const requestKey = JSON.stringify({ ...input, cursor: null });
@@ -2108,7 +2125,7 @@ function requestServerSearch({ more = false } = {}) {
   searchTimer = setTimeout(async () => {
     try {
       const page = await invoke(S.activeSavedView ? "search_saved_view" : "search_mail", S.activeSavedView ? input : { input });
-      if (seq !== S.searchSeq || query !== S.query.trim() || epochs !== JSON.stringify(S.accounts.map(a => [a.id, a.receiveEpoch ?? 1]))) return;
+      if (seq !== S.searchSeq || query !== S.query.trim() || epochs !== accountSetKeyCompat(S.accounts, false)) return;
       if (!page || !Array.isArray(page.items)) throw new Error("搜索结果格式无效，请重试");
       const revByFolder = new Map((page.coverage || [])
         .filter(c => Number.isSafeInteger(c.flagsRevision))
@@ -6660,17 +6677,39 @@ function suppressBatchClick(e) {
   if (suppressed) { e.preventDefault(); e.stopPropagation(); }
   return suppressed;
 }
-document.addEventListener('pointerdown', startBatchDrag);
-document.addEventListener('pointermove', moveBatchDrag);
+document.addEventListener('pointerdown', e => {
+  startBatchDrag(e);
+  startAccountDrag(e);
+});
+document.addEventListener('pointermove', e => {
+  moveBatchDrag(e);
+  moveAccountDrag(e);
+});
 document.addEventListener('pointerup', e => {
-  if (batchDrag?.pointerId !== e.pointerId) return;
-  moveBatchDrag(e); // the release can arrive beyond the last move event.
-  finishBatchDrag(false);
+  if (batchDrag?.pointerId === e.pointerId) {
+    moveBatchDrag(e); // the release can arrive beyond the last move event.
+    finishBatchDrag(false);
+  }
+  if (accountDrag?.pointerId === e.pointerId) {
+    if (accountDrag.dragging) moveAccountDrag(e);
+    finishAccountDrag(false);
+  }
 });
-for (const type of ['pointercancel','lostpointercapture']) document.addEventListener(type, e => {
+document.addEventListener('pointercancel', e => {
   if (batchDrag?.pointerId === e.pointerId) finishBatchDrag(true);
+  if (accountDrag?.pointerId === e.pointerId) finishAccountDrag(true);
 });
-window.addEventListener?.('blur', () => finishBatchDrag(true));
+document.addEventListener('lostpointercapture', e => {
+  if (batchDrag?.pointerId === e.pointerId) finishBatchDrag(true);
+  // 触屏拖动把隐式捕获从把手转移到容器时，把手会冒泡 lostpointercapture，只响应容器自身失捕。
+  if (accountDrag?.dragging && accountDrag.pointerId === e.pointerId && (!e.target || e.target === accountDrag.list)) {
+    finishAccountDrag(true);
+  }
+});
+window.addEventListener?.('blur', () => {
+  finishBatchDrag(true);
+  finishAccountDrag(true);
+});
 
 function confirmPermanent(items) {
   return new Promise(resolve => {
@@ -7294,6 +7333,7 @@ function requestOverlayClose() {
 }
 
 function closeOverlay() {
+  finishAccountDrag(true);
   ++mailAttachmentRequest;
   if (pendingDeleteConfirm) { const resolve=pendingDeleteConfirm; pendingDeleteConfirm=null; resolve(false); }
   window.MailBeaconSendRecords?.close();
@@ -7313,6 +7353,7 @@ function closeOverlay() {
 
 function showMenu(anchor, entries, point = null) {
   finishBatchDrag(true);
+  finishAccountDrag(true);
   ++attachmentMenuRequest;
   menuCleanup?.();
   const overlay = $("#overlay");
@@ -9609,9 +9650,14 @@ async function submitAccount(form) {
   const btn = $("button[type=submit]", form);
   btn.disabled = true;
   btn.textContent = "正在登录…";
+  finishAccountDrag(true);
+  S.accountListMutating++;
   try {
+    await S.accountOrderQueue;
     const a = await invoke("add_account", { input });
     S.accounts.push(a);
+    ++S.accountOrderSeq;
+    S.accountOrderCommitted = S.accounts.map((x) => x.id);
     S.live[a.id] = { state: "connecting", detail: "", unread: 0 };
     closeOverlay();
     go("INBOX", a.id);
@@ -9624,6 +9670,8 @@ async function submitAccount(form) {
     window.MailBeaconAccountRepair.restore(nf, keep);
     syncProxyFields(nf);
     nf.password.focus();
+  } finally {
+    S.accountListMutating--;
   }
 }
 
@@ -9784,17 +9832,21 @@ function openAccountRepair(id) {
 }
 
 function openSettings(addOnly = false) {
+  finishAccountDrag(true);
   hideReaderHint({ immediate: true });
   const initialAccount = account(S.acct)?.id || S.accounts[0]?.id;
   for (const a of S.accounts) {
     if (!S.settingsExpanded.has(a.id)) S.settingsExpanded.set(a.id, a.id === initialAccount);
   }
-  const rows = S.accounts.map((a) => {
+  const canReorder = S.accounts.length > 1;
+  const rows = S.accounts.map((a, index) => {
     const l = S.live[a.id] || {};
     const st = { online: "已连接 · " + (l.detail || ""), connecting: "正在连接…", offline: "连接中断，正在重试：" + (l.detail || ""), error: l.detail }[l.state] || "";
     const expanded = S.settingsExpanded.get(a.id);
     const proxySummary = formatProxySummary(a.proxy);
-    return `<section class="settings-account" data-settings-account="${esc(a.id)}"><div class="acct-row">
+    const dragAria = accountDragAriaLabel(a.email, index, S.accounts.length);
+    return `<section class="settings-account" data-settings-account="${esc(a.id)}"><div class="acct-row${canReorder ? " is-draggable" : ""}">
+      ${canReorder ? `<button class="account-drag-handle" type="button" data-account-drag="${esc(a.id)}" aria-label="${esc(dragAria)}" title="拖动调整顺序（聚焦后可用 ↑ ↓ 或 Home/End 移动）">${icon("grip")}</button>` : ""}
       <button class="settings-account-toggle" type="button" data-action="toggle-settings-account" aria-expanded="${expanded}" aria-controls="settings-account-details-${esc(a.id)}">
         ${accountBadge(a)}
         <span class="meta"><span class="n">${esc(a.email)}</span><span class="s ${l.state === "error" ? "err" : ""}">${esc(a.name)} · ${esc(st)}</span><span class="account-proxy-summary"${proxySummary ? "" : " hidden"}>${proxySummary ? `代理 · ${esc(proxySummary)}` : ""}</span><span class="account-bulk-summary" hidden></span></span>
@@ -9820,7 +9872,7 @@ function openSettings(addOnly = false) {
     <div class="settings-unsaved-confirm" role="alert" hidden><span class="settings-unsaved-text">有尚未保存的账户设置修改，确定放弃修改并关闭？</span><div class="settings-unsaved-actions"><button class="secondary" type="button" data-action="settings-stay">留在设置</button><button class="danger" type="button" data-action="settings-discard-close">放弃并关闭</button></div></div>
     ${settingsNav}
     <div class="settings-body">
-      ${addOnly ? "" : `${prefsForm()}<div class="form-title" id="settings-sec-accounts">邮箱账户</div>${rows}<div class="form-title" id="settings-sec-add">添加邮箱</div>`}
+      ${addOnly ? "" : `${prefsForm()}<div class="settings-accounts-head" id="settings-sec-accounts"><div class="form-title">邮箱账户</div>${canReorder ? '<span class="settings-accounts-hint">拖动调整顺序</span>' : ""}</div><div class="settings-account-list" data-settings-account-list>${rows}</div><span class="sr-only account-order-live" role="status" aria-live="polite"></span><div class="form-title" id="settings-sec-add">添加邮箱</div>`}
       <div id="acct-form-wrap">${accountForm()}</div>
     </div></div></div>`;
   renderAutoDownloadStatus();
@@ -9828,6 +9880,371 @@ function openSettings(addOnly = false) {
   renderSettingsAccounts();
   if (!addOnly) loadBodyCacheStatus();
   if (!addOnly) for (const a of S.accounts) if (!Array.isArray(S.folders[a.id])) loadNotifyFolders(a.id);
+}
+
+// ---------------------------------------------------------------------------
+// 邮箱账户排序（Pointer Events 拖拽 + 键盘方向键，原地重排 DOM 并串行落盘）
+// ---------------------------------------------------------------------------
+let accountDrag = null, accountDragRaf = 0, accountDragClickUntil = 0;
+
+function accountDragAriaLabel(email, index, total) {
+  return `调整 ${email} 的顺序，当前第 ${index + 1} / ${total} 位，拖动或按方向键及 Home/End 移动`;
+}
+
+function sameAccountOrderCompat(a, b) {
+  if (window.MailBeaconAccountOrder?.sameOrder) return window.MailBeaconAccountOrder.sameOrder(a, b);
+  return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((id, i) => id === b[i]);
+}
+
+function reorderAccountsCompat(accounts, orderedIds) {
+  if (window.MailBeaconAccountOrder?.reorder) return window.MailBeaconAccountOrder.reorder(accounts, orderedIds);
+  if (!Array.isArray(accounts) || !Array.isArray(orderedIds) || accounts.length !== orderedIds.length) return null;
+  const byId = new Map(accounts.map((a) => [a.id, a]));
+  const seen = new Set(), next = [];
+  let changed = false;
+  for (let i = 0; i < orderedIds.length; i++) {
+    const id = orderedIds[i];
+    if (seen.has(id) || !byId.has(id)) return null;
+    seen.add(id);
+    const item = byId.get(id);
+    if (accounts[i] !== item) changed = true;
+    next.push(item);
+  }
+  return { changed, accounts: next, ids: next.map((a) => a.id) };
+}
+
+function projectAccountOrderCompat(accounts, preferredIds) {
+  if (window.MailBeaconAccountOrder?.projectOrder) return window.MailBeaconAccountOrder.projectOrder(accounts, preferredIds);
+  if (!Array.isArray(accounts) || !Array.isArray(preferredIds)) return null;
+  const byId = new Map(accounts.map((a) => [a.id, a]));
+  const used = new Set(), next = [];
+  for (const id of preferredIds) {
+    if (used.has(id) || !byId.has(id)) continue;
+    used.add(id);
+    next.push(byId.get(id));
+  }
+  for (const item of accounts) if (!used.has(item.id)) { used.add(item.id); next.push(item); }
+  const changed = next.some((item, i) => accounts[i] !== item);
+  return { changed, accounts: next, ids: next.map((a) => a.id) };
+}
+
+function moveAccountToCompat(accounts, accountId, targetIndex) {
+  if (window.MailBeaconAccountOrder?.moveTo) return window.MailBeaconAccountOrder.moveTo(accounts, accountId, targetIndex);
+  const from = accounts.findIndex((a) => a.id === accountId);
+  if (from < 0 || accounts.length < 2) return { changed: false, index: from, ids: accounts.map((a) => a.id), accounts: [...accounts] };
+  const to = Math.max(0, Math.min(accounts.length - 1, targetIndex));
+  if (to === from) return { changed: false, index: from, ids: accounts.map((a) => a.id), accounts: [...accounts] };
+  const next = [...accounts];
+  const [moved] = next.splice(from, 1);
+  next.splice(to, 0, moved);
+  return { changed: true, index: to, ids: next.map((a) => a.id), accounts: next };
+}
+
+function targetIndexForAccountPointer(pointerY, rects, draggedIndex) {
+  if (window.MailBeaconAccountOrder?.targetIndexForPointer) {
+    return window.MailBeaconAccountOrder.targetIndexForPointer(pointerY, rects, draggedIndex);
+  }
+  let target = 0;
+  for (let i = 0; i < rects.length; i++) {
+    if (i === draggedIndex) continue;
+    if (pointerY > rects[i].top + rects[i].height / 2) target++;
+  }
+  return target;
+}
+
+function accountDragEdgeVelocity(y, top, bottom) {
+  if (window.MailBeaconAccountOrder?.edgeVelocity) return window.MailBeaconAccountOrder.edgeVelocity(y, top, bottom);
+  if (y < top + 48) return -Math.ceil(Math.min(1, (top + 48 - y) / 48) * 14);
+  if (y > bottom - 48) return Math.ceil(Math.min(1, (y - (bottom - 48)) / 48) * 14);
+  return 0;
+}
+
+function announceAccountOrder(message) {
+  if (!message) return;
+  const live = $("#overlay .account-order-live");
+  if (!live) return;
+  // 连续播报相同文案时补零宽空格，确保读屏软件重新播报。
+  live.textContent = live.textContent === message ? `${message}​` : message;
+}
+
+function syncSettingsAccountDomOrder(ids, listEl = null) {
+  const list = listEl || $("#overlay .settings-account-list");
+  if (!list || typeof list.querySelectorAll !== "function") return;
+  const existing = [...list.querySelectorAll(".settings-account")];
+  if (existing.length < 2) return;
+  const byId = new Map(existing.map((el) => [el.dataset.settingsAccount, el]));
+  const ordered = ids.map((id) => byId.get(id)).filter(Boolean);
+  for (const el of existing) if (!ordered.includes(el)) ordered.push(el);
+  for (let i = 0; i < ordered.length; i++) {
+    const current = list.children?.[i] || null;
+    if (current !== ordered[i]) list.insertBefore(ordered[i], current);
+    const id = ordered[i].dataset?.settingsAccount;
+    const handle = ordered[i].querySelector?.(".account-drag-handle");
+    const acct = id && account(id);
+    if (handle?.setAttribute && acct) {
+      handle.setAttribute("aria-label", accountDragAriaLabel(acct.email, i, ordered.length));
+    }
+  }
+}
+
+function syncOpenAccountSelectors() {
+  const composeSheet = activeCompose();
+  if (composeSheet) {
+    const fromSel = $("#c-from", composeSheet);
+    if (fromSel) {
+      const keepVal = fromSel.value;
+      fromSel.innerHTML = S.accounts.map((acc) => `<option value="${esc(acc.id)}"${acc.id === keepVal ? " selected" : ""}>${esc(acc.name)} &lt;${esc(acc.email)}&gt;</option>`).join("");
+      if (keepVal && S.accounts.some((acc) => acc.id === keepVal)) fromSel.value = keepVal;
+      window.MailBeaconDropdown?.refresh(fromSel);
+    }
+  }
+  const attachSel = $('#list [data-center-filter="account"]');
+  if (attachSel) {
+    const keepVal = attachSel.value;
+    const scopedAccounts = S.acct === "all" ? S.accounts : S.accounts.filter((a) => a.id === S.acct);
+    const imapAccounts = scopedAccounts.filter((a) => a.receiveProtocol !== "pop3");
+    attachSel.innerHTML = `<option value="">全部当前账户</option>${imapAccounts.map((a) => `<option value="${esc(a.id)}"${a.id === keepVal ? " selected" : ""}>${esc(a.email)}</option>`).join("")}`;
+    attachSel.value = keepVal && imapAccounts.some((a) => a.id === keepVal) ? keepVal : "";
+    window.MailBeaconDropdown?.refresh(attachSel);
+  }
+}
+
+function applyAccountOrderLocally(ids, { announce = "" } = {}) {
+  const result = reorderAccountsCompat(S.accounts, ids);
+  if (!result) return false;
+  const focusedHandleId = document.activeElement?.closest?.(".account-drag-handle")?.dataset?.accountDrag || null;
+  S.accounts = result.accounts;
+  syncSettingsAccountDomOrder(result.ids);
+  if (focusedHandleId) {
+    const handle = [...($("#overlay .settings-account-list")?.querySelectorAll(".account-drag-handle") || [])]
+      .find((el) => el.dataset.accountDrag === focusedHandleId);
+    handle?.focus?.({ preventScroll: true });
+  }
+  syncOpenAccountSelectors();
+  renderSidebar();
+  announceAccountOrder(announce);
+  return result.changed;
+}
+
+async function commitAccountOrder(nextIds, { announce = "" } = {}) {
+  if (S.accountListMutating > 0) return false;
+  const previousIds = S.accounts.map((a) => a.id);
+  const preview = reorderAccountsCompat(S.accounts, nextIds);
+  if (!preview || !preview.changed) return false;
+  if (!S.accountOrderCommitted) S.accountOrderCommitted = previousIds;
+  applyAccountOrderLocally(preview.ids, { announce });
+  const seq = ++S.accountOrderSeq;
+  let ok = false;
+  const run = S.accountOrderQueue.then(async () => {
+    let error = null;
+    let committed = null;
+    try {
+      committed = await invoke("reorder_accounts", { accountIds: preview.ids });
+      const nextCommitted = Array.isArray(committed) ? [...committed] : [...preview.ids];
+      if (reorderAccountsCompat(S.accounts, nextCommitted)) {
+        S.accountOrderCommitted = nextCommitted;
+      }
+      ok = true;
+    } catch (e) {
+      error = e;
+    }
+    if (seq !== S.accountOrderSeq) return;
+    if (error !== null) {
+      finishAccountDrag(true);
+      const projected = projectAccountOrderCompat(S.accounts, S.accountOrderCommitted);
+      if (projected) {
+        applyAccountOrderLocally(projected.ids, { announce: "保存账户顺序失败，已恢复原顺序" });
+      } else {
+        syncSettingsAccountDomOrder(S.accounts.map((a) => a.id));
+        announceAccountOrder("保存账户顺序失败，已恢复原顺序");
+      }
+      fail(error);
+      return;
+    }
+    if (Array.isArray(committed)) {
+      const reconciled = reorderAccountsCompat(S.accounts, committed);
+      if (reconciled?.changed) applyAccountOrderLocally(reconciled.ids);
+    }
+  });
+  S.accountOrderQueue = run;
+  await run;
+  return ok;
+}
+
+function positionAccountDragGhost(drag) {
+  if (!drag.ghost) return;
+  const ghostHeight = drag.ghost.offsetHeight || drag.rowHeight || 60;
+  const viewH = typeof window !== "undefined" && Number.isFinite(window.innerHeight) ? window.innerHeight : 900;
+  const top = Math.max(8, Math.min(viewH - ghostHeight - 8, drag.y - drag.offsetY));
+  drag.ghost.style.top = `${top}px`;
+}
+
+function updateAccountDragPosition(drag) {
+  if (!drag.list.isConnected || !drag.section.isConnected) return finishAccountDrag(true);
+  const items = [...drag.list.querySelectorAll(".settings-account")];
+  const draggedIndex = items.indexOf(drag.section);
+  if (draggedIndex < 0) return;
+  const rects = items.map((el) => el.getBoundingClientRect());
+  const target = targetIndexForAccountPointer(drag.y, rects, draggedIndex);
+  if (target === draggedIndex) return;
+  const others = items.filter((el) => el !== drag.section);
+  drag.list.insertBefore(drag.section, others[target] || null);
+}
+
+function tickAccountDrag() {
+  accountDragRaf = 0;
+  const drag = accountDrag;
+  if (!drag?.dragging) return;
+  if (!drag.list.isConnected || !drag.section.isConnected) return finishAccountDrag(true);
+  if (drag.scrollBox) {
+    const rect = drag.scrollBox.getBoundingClientRect();
+    const velocity = accountDragEdgeVelocity(drag.y, rect.top, rect.bottom);
+    if (velocity) {
+      const maxScroll = Math.max(0, drag.scrollBox.scrollHeight - drag.scrollBox.clientHeight);
+      const nextTop = Math.max(0, Math.min(maxScroll, drag.scrollBox.scrollTop + velocity));
+      if (nextTop !== drag.scrollBox.scrollTop) {
+        drag.scrollBox.scrollTop = nextTop;
+        updateAccountDragPosition(drag);
+      }
+    }
+  }
+  if (accountDrag === drag) accountDragRaf = requestAnimationFrame(tickAccountDrag);
+}
+
+function createAccountDragGhost(drag) {
+  if (typeof document.createElement !== "function" || !document.body?.append || typeof drag.row.cloneNode !== "function") {
+    return null;
+  }
+  const ghost = document.createElement("div");
+  ghost.className = "account-drag-ghost";
+  ghost.setAttribute("aria-hidden", "true");
+  const clone = drag.row.cloneNode(true);
+  clone.querySelectorAll?.("[id]").forEach((el) => el.removeAttribute("id"));
+  clone.querySelectorAll?.("button").forEach((el) => { el.tabIndex = -1; });
+  // 浮层自带左右 10px 内边距 + 1px 边框，向外补偿 11px 以保持内部行宽与水平对齐一致。
+  const viewW = typeof window !== "undefined" && Number.isFinite(window.innerWidth) ? window.innerWidth : 1320;
+  const padInset = 11;
+  const left = Math.max(8, drag.left - padInset);
+  const width = Math.min(Math.max(120, viewW - left - 8), drag.width + padInset * 2);
+  ghost.style.left = `${left}px`;
+  ghost.style.width = `${width}px`;
+  ghost.append(clone);
+  document.body.append(ghost);
+  return ghost;
+}
+
+function startAccountDrag(e) {
+  accountDragClickUntil = 0;
+  if (e.button !== 0 || e.isPrimary === false || S.accounts.length < 2 || S.accountListMutating > 0) return;
+  if (e.target?.closest?.("[data-remove], .settings-account-details, input, textarea, select, a")) return;
+  const handle = e.target?.closest?.(".account-drag-handle");
+  if (e.pointerType === "touch" && !handle) return;
+  const row = e.target?.closest?.(".acct-row");
+  const section = row?.closest?.(".settings-account");
+  const list = section?.closest?.(".settings-account-list");
+  if (!row || !section || !list) return;
+  const startOrder = [...list.querySelectorAll(".settings-account")].map((el) => el.dataset.settingsAccount).filter(Boolean);
+  if (startOrder.length < 2) return;
+  finishAccountDrag(true);
+  const rect = typeof row.getBoundingClientRect === "function"
+    ? row.getBoundingClientRect()
+    : { top: e.clientY, left: 0, width: 480, height: 60 };
+  accountDrag = {
+    list,
+    scrollBox: list.closest?.(".settings-body") || null,
+    section,
+    row,
+    accountId: section.dataset.settingsAccount,
+    startOrder,
+    pointerId: e.pointerId,
+    startX: e.clientX,
+    startY: e.clientY,
+    y: e.clientY,
+    offsetY: e.clientY - rect.top,
+    left: rect.left,
+    width: rect.width,
+    rowHeight: rect.height || 60,
+    dragging: false,
+    ghost: null,
+  };
+}
+
+function moveAccountDrag(e) {
+  const drag = accountDrag;
+  if (!drag || drag.pointerId !== e.pointerId) return;
+  if (!drag.list.isConnected || !drag.section.isConnected) return finishAccountDrag(true);
+  drag.y = e.clientY;
+  if (!drag.dragging) {
+    if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < 5) return;
+    drag.dragging = true;
+    drag.list.classList.add("is-reordering");
+    drag.section.classList.add("is-drag-placeholder");
+    drag.ghost = createAccountDragGhost(drag);
+    try { drag.list.setPointerCapture?.(drag.pointerId); } catch {}
+    if (typeof requestAnimationFrame === "function") accountDragRaf = requestAnimationFrame(tickAccountDrag);
+  }
+  e.preventDefault?.();
+  positionAccountDragGhost(drag);
+  updateAccountDragPosition(drag);
+}
+
+function finishAccountDrag(cancel = false) {
+  const drag = accountDrag;
+  if (!drag) return;
+  accountDrag = null; // releasePointerCapture 可能同步触发 lostpointercapture
+  if (accountDragRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(accountDragRaf);
+  accountDragRaf = 0;
+  drag.ghost?.remove?.();
+  drag.list.classList?.remove("is-reordering");
+  drag.section.classList?.remove("is-drag-placeholder");
+  if (drag.dragging) {
+    accountDragClickUntil = Date.now() + 250;
+    try { drag.list.releasePointerCapture?.(drag.pointerId); } catch {}
+    if (cancel) {
+      syncSettingsAccountDomOrder(S.accounts.map((a) => a.id), drag.list);
+      return;
+    }
+    const finalIds = [...drag.list.querySelectorAll(".settings-account")]
+      .map((el) => el.dataset.settingsAccount)
+      .filter(Boolean);
+    if (!sameAccountOrderCompat(S.accounts.map((a) => a.id), finalIds)) {
+      const moved = account(drag.accountId);
+      const pos = finalIds.indexOf(drag.accountId) + 1;
+      const announce = moved && pos > 0 ? `已将 ${moved.email} 移至第 ${pos} 位` : "已调整账户顺序";
+      commitAccountOrder(finalIds, { announce });
+    }
+  }
+}
+
+function suppressAccountDragClick(e) {
+  if (!accountDragClickUntil) return false;
+  const onListOrScrim = !!e.target?.closest?.(".settings-account-list") || !!e.target?.classList?.contains?.("scrim");
+  const suppressed = Date.now() <= accountDragClickUntil && e.detail !== 0 && onListOrScrim;
+  accountDragClickUntil = 0;
+  if (suppressed) { e.preventDefault(); e.stopPropagation(); }
+  return suppressed;
+}
+
+function moveAccountByKeyboard(handle, key) {
+  const accountId = handle?.dataset?.accountDrag;
+  if (!accountId || S.accounts.length < 2 || S.accountListMutating > 0) return false;
+  if (accountDrag?.dragging) finishAccountDrag(true);
+  const from = S.accounts.findIndex((a) => a.id === accountId);
+  if (from < 0) return false;
+  const target = key === "ArrowUp" ? from - 1
+    : key === "ArrowDown" ? from + 1
+    : key === "Home" ? 0
+    : key === "End" ? S.accounts.length - 1
+    : from;
+  const moved = moveAccountToCompat(S.accounts, accountId, target);
+  if (!moved.changed) return true;
+  const acct = account(accountId);
+  commitAccountOrder(moved.ids, {
+    announce: acct ? `已将 ${acct.email} 移至第 ${moved.index + 1} 位` : "已调整账户顺序",
+  });
+  handle.focus?.({ preventScroll: true });
+  handle.scrollIntoView?.({ block: "nearest" });
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -11101,7 +11518,7 @@ document.addEventListener("click", async (e) => {
   if (recoveryButton) return restoreComposeRecovery(recoveryButton.dataset.recoverCompose);
   const bufferedDraft = t.closest('[data-buffer-draft]');
   if (bufferedDraft) return continueBufferedDraft(Number(bufferedDraft.dataset.bufferDraft));
-  if (suppressBatchClick(e)) return;
+  if (suppressBatchClick(e) || suppressAccountDragClick(e)) return;
   if (t.closest("[data-close]")) return closeOverlay();
   if (t.classList.contains("scrim") && !t.querySelector(".sheet .compose-body")) return requestOverlayClose();
 
@@ -11147,7 +11564,10 @@ document.addEventListener("click", async (e) => {
     if (!a) return;
     const pending = S.outbox.filter((i) => i.accountId === a.id).length;
     if (!confirm(`移除 ${a.email}？\n只会从 MailBeacon 中移除，不影响服务器上的邮件。${pending ? `\n还有 ${pending} 封定时邮件没发出，会一起删除。` : ""}`)) return;
+    finishAccountDrag(true);
+    S.accountListMutating++;
     try {
+      await S.accountOrderQueue;
       await invoke("remove_account", { accountId: a.id });
       ++openSeq; ++S.threadSeq;
       viewCache.invalidateAccount(a.id);
@@ -11160,6 +11580,8 @@ document.addEventListener("click", async (e) => {
       S.bufferDrafts = (S.bufferDrafts || []).filter((d) => d.draftRef?.accountId !== a.id);
       S.composeRecoveries = (S.composeRecoveries || []).filter((r) => r.accountId !== a.id);
       S.accounts = S.accounts.filter((x) => x.id !== a.id);
+      ++S.accountOrderSeq;
+      S.accountOrderCommitted = S.accounts.map((x) => x.id);
       const belongs = (k) => k.startsWith(a.id + "|");
       for (const k of new Set([...S.listSeq.keys(), ...S.loading, ...S.localLoading])) if (belongs(k)) {
         S.listSeq.set(k, (S.listSeq.get(k) || 0) + 1);
@@ -11231,6 +11653,8 @@ document.addEventListener("click", async (e) => {
       render();
     } catch (err) {
       fail(err);
+    } finally {
+      S.accountListMutating--;
     }
     return;
   }
@@ -12048,6 +12472,17 @@ function onKey(e) {
       || (e.target?.id === "q" && S.searchComposing)) return;
   if (window.MailImageLightbox?.isOpen?.()) return;
   if (["Enter", " "].includes(e.key) && e.target.closest?.("#app-menu")) return;
+  if (e.key === "Escape" && accountDrag?.dragging) {
+    e.preventDefault();
+    finishAccountDrag(true);
+    return;
+  }
+  const dragHandle = e.target?.closest?.(".account-drag-handle");
+  if (dragHandle && !e.metaKey && !e.ctrlKey && !e.altKey && ["ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)) {
+    e.preventDefault();
+    moveAccountByKeyboard(dragHandle, e.key);
+    return;
+  }
   if(e.key === "Escape")++mailAttachmentRequest;
   const productivitySheet=$("#overlay .productivity-sheet");
   if(productivitySheet && window.MailBeaconProductivity?.trapFocus(e,productivitySheet))return;
@@ -12593,7 +13028,7 @@ function renderProductivityList() {
   if(S.folder==='__attachments'){
     const accounts=S.acct==='all'?S.accounts:S.accounts.filter(a=>a.id===S.acct);
     const targets=accounts.filter(a=>a.receiveProtocol!=='pop3').flatMap(a=>(S.folders[a.id]||[]).filter(f=>!['trash','junk','drafts'].includes(f.role)&&!f.path.startsWith('__')).map(f=>({accountId:a.id,receiveEpoch:a.receiveEpoch||1,folder:f.path})));
-    const scope=JSON.stringify([S.acct,targets]);
+    const scope=JSON.stringify([S.acct,[...targets].sort((a,b)=>a.accountId.localeCompare(b.accountId)||a.folder.localeCompare(b.folder))]);
     if(!attachmentCenter || scope!==attachmentCenterScope){attachmentCenter?.dispose();attachmentCenterScope=scope;attachmentCenter=window.MailBeaconAttachments.mount({...attachmentOptions(),container:$('#list'),targets,accounts,onCollect:collectAttachmentMetadata,resetCollection:()=>attachmentMetadataVisited.clear()});}
     return true;
   }
@@ -12755,6 +13190,7 @@ document.addEventListener('visibilitychange', onDocumentVisibilityChange);
     syncWindowSuspensionState({ forceDataset: true });
   }
   S.accounts = snap.accounts;
+  S.accountOrderCommitted = S.accounts.map((a) => a.id);
   refreshComposeRecoveries();
   refreshProductivity();
   S.autoDownloads = { ...(snap.autoDownloads || {}), ...S.autoDownloads };

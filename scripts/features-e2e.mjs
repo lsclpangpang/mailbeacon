@@ -345,6 +345,86 @@ try {
   `);
   check("a requested read receipt is offered, never sent automatically", /回执/.test(rcpt.bar) && rcpt.autoSent === 0, JSON.stringify(rcpt));
   check("after answering, the receipt prompt doesn't come back", !rcpt.after && !rcpt.again && rcpt.receipts?.join() === "sent", JSON.stringify(rcpt));
+
+  // 邮箱账户排序：设置页拖动排序，保留未保存输入与账户颜色，账户切换菜单与侧栏自动跟随
+  await fresh();
+  const acctOrder = await run(`
+    document.querySelector('[data-action="settings"]').click(); await sleep(300);
+    const list = document.querySelector('#overlay .settings-account-list');
+    const ids = () => [...list.querySelectorAll('.settings-account')].map(el => el.dataset.settingsAccount);
+    const initialIds = ids();
+    const first = list.querySelector('[data-settings-account="a1"]');
+    const second = list.querySelector('[data-settings-account="a2"]');
+    const toggle = first.querySelector('.settings-account-toggle');
+    const wasExpanded = toggle.getAttribute('aria-expanded');
+    const colorOf = (id) => getComputedStyle(list.querySelector('[data-settings-account="' + id + '"] .account-color')).backgroundColor;
+    const colorsBefore = { a1: colorOf('a1'), a2: colorOf('a2') };
+    // 写入一条未保存签名，验证拖拽排序原地移位不丢失表单输入
+    const sig = first.querySelector('textarea[name="signature"]');
+    sig.value = '未保存草稿签名';
+    sig.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const r1 = toggle.getBoundingClientRect();
+    const r2 = second.getBoundingClientRect();
+    const startX = r1.left + 80, startY = r1.top + r1.height / 2;
+    const targetY = r2.top + r2.height / 2 + 20;
+    toggle.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 11, pointerType: 'mouse', clientX: startX, clientY: startY }));
+    document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 11, pointerType: 'mouse', clientX: startX, clientY: startY + 20 }));
+    const duringDrag = {
+      reordering: list.classList.contains('is-reordering'),
+      ghost: !!document.querySelector('.account-drag-ghost'),
+      detailsHidden: getComputedStyle(first.querySelector('.settings-account-details')).display === 'none',
+    };
+    document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 11, pointerType: 'mouse', clientX: startX, clientY: targetY }));
+    document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 11, pointerType: 'mouse', clientX: startX, clientY: targetY }));
+    // 模拟真实浏览器松手后派发的尾随 click，确认不会误折叠/展开
+    toggle.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));
+    await sleep(200);
+
+    const afterDragIds = ids();
+    const preservedSig = list.querySelector('[data-settings-account="a1"] textarea[name="signature"]').value;
+    const expandedAfterDrag = list.querySelector('[data-settings-account="a1"] .settings-account-toggle').getAttribute('aria-expanded');
+    const colorsAfter = { a1: colorOf('a1'), a2: colorOf('a2') };
+    const snapIds = (await inv('snapshot')).accounts.map(a => a.id);
+    const sidebarIds = [...document.querySelectorAll('#sidebar .account-nav')].map(el => el.dataset.switch);
+
+    // 关闭设置（放弃未保存签名），打开账户切换下拉菜单核对第二张图顺序
+    document.querySelector('#overlay [data-action="overlay-close"]').click(); await sleep(100);
+    document.querySelector('#overlay [data-action="settings-discard-close"]')?.click(); await sleep(200);
+    document.querySelector('#sidebar [data-action="account-menu"]').click(); await sleep(200);
+    const menuItems = [...document.querySelectorAll('.menu .account-choice-label')].map(el => el.textContent.trim());
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await sleep(100);
+
+    // 键盘方向键恢复原顺序
+    document.querySelector('[data-action="settings"]').click(); await sleep(250);
+    const handle = document.querySelector('#overlay [data-account-drag="a1"]');
+    handle.focus();
+    handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
+    await sleep(200);
+    const afterKeyIds = [...document.querySelectorAll('#overlay .settings-account')].map(el => el.dataset.settingsAccount);
+    document.querySelector('#overlay [data-action="overlay-close"]').click(); await sleep(150);
+    document.querySelector('#sidebar [data-action="account-menu"]').click(); await sleep(200);
+    const menuAfterKey = [...document.querySelectorAll('.menu .account-choice-label')].map(el => el.textContent.trim());
+
+    return { initialIds, duringDrag, afterDragIds, preservedSig, wasExpanded, expandedAfterDrag, colorsBefore, colorsAfter, snapIds, sidebarIds, menuItems, afterKeyIds, menuAfterKey };
+  `);
+  check("dragging accounts in settings shows ghost, hides dragged details, preserves unsaved form input and colors",
+    acctOrder.initialIds.join() === "a1,a2"
+    && acctOrder.duringDrag.reordering && acctOrder.duringDrag.ghost && acctOrder.duringDrag.detailsHidden
+    && acctOrder.afterDragIds.join() === "a2,a1"
+    && acctOrder.preservedSig === "未保存草稿签名"
+    && acctOrder.wasExpanded === acctOrder.expandedAfterDrag
+    && acctOrder.colorsBefore.a1 === acctOrder.colorsAfter.a1
+    && acctOrder.colorsBefore.a2 === acctOrder.colorsAfter.a2
+    && acctOrder.snapIds.join() === "a2,a1",
+    JSON.stringify(acctOrder));
+  check("account switcher menu and sidebar automatically follow reordered accounts (drag and keyboard)",
+    acctOrder.sidebarIds.join() === "a2,a1"
+    && acctOrder.menuItems.indexOf("li@company.com") > 0
+    && acctOrder.menuItems.indexOf("li@company.com") < acctOrder.menuItems.indexOf("jarvis@gmail.com")
+    && acctOrder.afterKeyIds.join() === "a1,a2"
+    && acctOrder.menuAfterKey.indexOf("jarvis@gmail.com") < acctOrder.menuAfterKey.indexOf("li@company.com"),
+    JSON.stringify({ sidebarIds: acctOrder.sidebarIds, menuItems: acctOrder.menuItems, afterKeyIds: acctOrder.afterKeyIds, menuAfterKey: acctOrder.menuAfterKey }));
 } finally {
   chrome.kill();
 }
