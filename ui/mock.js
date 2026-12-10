@@ -900,6 +900,24 @@
       return { ...created, proxy: { ...proxy } };
     },
     remove_account: () => null,
+    reorder_accounts: ({ accountIds } = {}) => {
+      if (!Array.isArray(accountIds) || accountIds.length !== accounts.length) {
+        throw "账号列表已变化，请刷新后重试";
+      }
+      const byId = new Map(accounts.map(a => [a.id, a]));
+      const seen = new Set();
+      const next = [];
+      for (const id of accountIds) {
+        if (typeof id !== "string") throw "账号标识必须是文本";
+        if (seen.has(id)) throw "账号顺序包含重复项";
+        const item = byId.get(id);
+        if (!item) throw "账号列表已变化，请刷新后重试";
+        seen.add(id);
+        next.push(item);
+      }
+      accounts.splice(0, accounts.length, ...next);
+      return accounts.map(a => a.id);
+    },
   };
   let mockSeq = 10;
   let mockContacts = [

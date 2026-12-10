@@ -815,6 +815,37 @@ impl Store {
         }
         Ok(self.accounts[index].clone())
     }
+
+    /// 按指定 ID 顺序重排账号列表；落盘失败时恢复原内存顺序。
+    pub fn reorder_accounts(&mut self, account_ids: &[String]) -> Result<Vec<String>> {
+        if account_ids.len() != self.accounts.len() {
+            bail!("账号列表已变化，请刷新后重试");
+        }
+        let mut seen = std::collections::HashSet::with_capacity(account_ids.len());
+        let mut positions = Vec::with_capacity(account_ids.len());
+        for id in account_ids {
+            if !seen.insert(id.as_str()) {
+                bail!("账号顺序包含重复项");
+            }
+            let Some(pos) = self.accounts.iter().position(|a| a.id == *id) else {
+                bail!("账号列表已变化，请刷新后重试");
+            };
+            positions.push(pos);
+        }
+        if positions.iter().enumerate().all(|(i, &pos)| i == pos) {
+            return Ok(self.accounts.iter().map(|a| a.id.clone()).collect());
+        }
+        let previous = self.accounts.clone();
+        self.accounts = positions
+            .into_iter()
+            .map(|pos| previous[pos].clone())
+            .collect();
+        if let Err(error) = self.save() {
+            self.accounts = previous;
+            return Err(error.context("保存账号顺序失败"));
+        }
+        Ok(self.accounts.iter().map(|a| a.id.clone()).collect())
+    }
 }
 
 /// 只在旧账号尚无本地凭据时读取旧钥匙串；保留原条目供旧版回退使用。
@@ -1495,5 +1526,153 @@ mod tests {
                 "expected NewAccount validation failure for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn reorder_accounts_persists_new_order_and_skips_noop_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load(dir.path().to_path_buf()).unwrap();
+
+        // 空列表和单账号重排属于无操作，不触发写盘。
+        fs::create_dir(dir.path().join("accounts.json.tmp")).unwrap();
+        assert_eq!(store.reorder_accounts(&[]).unwrap(), Vec::<String>::new());
+        fs::remove_dir(dir.path().join("accounts.json.tmp")).unwrap();
+
+        let mut a1 = credential_account("a1", "one@example.test");
+        a1.signature = "签名一".into();
+        a1.connection_revision = 4;
+        a1.receive_epoch = 2;
+        a1.proxy = ProxyConfig {
+            enabled: true,
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: 7897,
+            username: String::new(),
+            has_password: false,
+        };
+        store.accounts = vec![a1.clone()];
+        store.save().unwrap();
+        fs::create_dir(dir.path().join("accounts.json.tmp")).unwrap();
+        assert_eq!(
+            store.reorder_accounts(&["a1".to_string()]).unwrap(),
+            vec!["a1".to_string()]
+        );
+        fs::remove_dir(dir.path().join("accounts.json.tmp")).unwrap();
+
+        store
+            .accounts
+            .push(credential_account("a2", "two@example.test"));
+        store
+            .accounts
+            .push(credential_account("a3", "three@example.test"));
+        store.save().unwrap();
+
+        let order = vec!["a3".to_string(), "a1".to_string(), "a2".to_string()];
+        let saved = store.reorder_accounts(&order).unwrap();
+        assert_eq!(saved, order);
+        assert_eq!(
+            store
+                .accounts
+                .iter()
+                .map(|a| a.email.as_str())
+                .collect::<Vec<_>>(),
+            vec!["three@example.test", "one@example.test", "two@example.test"]
+        );
+
+        let reloaded = Store::load(dir.path().to_path_buf()).unwrap();
+        assert_eq!(
+            reloaded
+                .accounts
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a3", "a1", "a2"]
+        );
+        // 重排不得篡改任何账号字段（签名、修订号、代次、代理等）。
+        assert_eq!(reloaded.accounts[1].signature, a1.signature);
+        assert_eq!(
+            reloaded.accounts[1].connection_revision,
+            a1.connection_revision
+        );
+        assert_eq!(reloaded.accounts[1].receive_epoch, a1.receive_epoch);
+        assert_eq!(reloaded.accounts[1].proxy, a1.proxy);
+
+        // 顺序未变时不触发落盘，即使 tmp 路径被阻塞也不报错。
+        fs::create_dir(dir.path().join("accounts.json.tmp")).unwrap();
+        let noop = store.reorder_accounts(&order).unwrap();
+        assert_eq!(noop, order);
+    }
+
+    #[test]
+    fn reorder_accounts_rejects_mismatched_or_duplicate_ids_without_modifying_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load(dir.path().to_path_buf()).unwrap();
+        store.accounts = vec![
+            credential_account("a1", "one@example.test"),
+            credential_account("a2", "two@example.test"),
+        ];
+        store.save().unwrap();
+
+        for (bad, expected_msg) in [
+            (vec![], "账号列表已变化"),
+            (vec!["a1".to_string()], "账号列表已变化"),
+            (vec!["a1".to_string(), "a1".to_string()], "重复项"),
+            (
+                vec!["a1".to_string(), "unknown".to_string()],
+                "账号列表已变化",
+            ),
+            (
+                vec!["a1".to_string(), "a2".to_string(), "a3".to_string()],
+                "账号列表已变化",
+            ),
+        ] {
+            let err = store.reorder_accounts(&bad).unwrap_err();
+            assert!(
+                format!("{err:#}").contains(expected_msg),
+                "expected error containing {expected_msg:?} for {bad:?}, got {err:#}"
+            );
+        }
+        assert_eq!(
+            store
+                .accounts
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a1", "a2"]
+        );
+    }
+
+    #[test]
+    fn reorder_accounts_rolls_back_in_memory_on_save_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load(dir.path().to_path_buf()).unwrap();
+        store.accounts = vec![
+            credential_account("a1", "one@example.test"),
+            credential_account("a2", "two@example.test"),
+        ];
+        store.save().unwrap();
+
+        fs::create_dir(dir.path().join("accounts.json.tmp")).unwrap();
+        let err = store
+            .reorder_accounts(&["a2".to_string(), "a1".to_string()])
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("保存账号顺序失败"));
+        assert_eq!(
+            store
+                .accounts
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a1", "a2"]
+        );
+        let reloaded = Store::load(dir.path().to_path_buf()).unwrap();
+        assert_eq!(
+            reloaded
+                .accounts
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a1", "a2"]
+        );
     }
 }
