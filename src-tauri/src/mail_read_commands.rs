@@ -710,34 +710,50 @@ fn spawn_legacy_auto_read(app: &AppHandle, source: MessageRef, read_revision: Op
 
 /// 单账号合并后台标已读刷新器：把连续点击邮件产生的 `mail_pending_flags` 合并为批量 `UID STORE`，
 /// 彻底消除 `flags_revision` 互相取消、断网丢失与每封邮件单独派生后台任务的竞态。
-#[derive(Clone, Default)]
-pub(crate) struct PendingFlagFlusher(
-    Arc<Mutex<std::collections::HashMap<String, Arc<tokio::sync::Notify>>>>,
+type FlusherSlot = (
+    Arc<tokio::sync::Notify>,
+    Arc<std::sync::atomic::AtomicBool>,
 );
+
+#[derive(Clone, Default)]
+pub(crate) struct PendingFlagFlusher(Arc<Mutex<std::collections::HashMap<String, FlusherSlot>>>);
 
 impl PendingFlagFlusher {
     pub(crate) fn wake(&self, app: &AppHandle, account_id: &str) {
-        let notify = {
+        self.wake_inner(app, account_id, false);
+    }
+
+    /// 网络恢复、睡眠唤醒或 IMAP 重连成功时唤醒，并跳过之前的瞬态失败退避时间戳立即重试。
+    pub(crate) fn wake_network_recovered(&self, app: &AppHandle, account_id: &str) {
+        self.wake_inner(app, account_id, true);
+    }
+
+    fn wake_inner(&self, app: &AppHandle, account_id: &str, reset_backoff: bool) {
+        let (notify, reset_flag) = {
             let mut map = self.0.lock().unwrap();
-            if let Some(existing) = map.get(account_id) {
-                existing.notify_one();
+            if let Some((existing_notify, existing_flag)) = map.get(account_id) {
+                if reset_backoff {
+                    existing_flag.store(true, std::sync::atomic::Ordering::Release);
+                }
+                existing_notify.notify_one();
                 return;
             }
             let notify = Arc::new(tokio::sync::Notify::new());
+            let flag = Arc::new(std::sync::atomic::AtomicBool::new(reset_backoff));
             notify.notify_one();
-            map.insert(account_id.to_string(), notify.clone());
-            notify
+            map.insert(account_id.to_string(), (notify.clone(), flag.clone()));
+            (notify, flag)
         };
         let flusher = self.clone();
         let app = app.clone();
         let account_id = account_id.to_string();
         tauri::async_runtime::spawn(async move {
-            run_pending_flag_worker(flusher, app, account_id, notify).await;
+            run_pending_flag_worker(flusher, app, account_id, notify, reset_flag).await;
         });
     }
 
     pub(crate) fn stop(&self, account_id: &str) {
-        if let Some(notify) = self.0.lock().unwrap().remove(account_id) {
+        if let Some((notify, _)) = self.0.lock().unwrap().remove(account_id) {
             notify.notify_waiters();
         }
     }
@@ -748,6 +764,7 @@ async fn run_pending_flag_worker(
     app: AppHandle,
     account_id: String,
     notify: Arc<tokio::sync::Notify>,
+    reset_backoff: Arc<std::sync::atomic::AtomicBool>,
 ) {
     loop {
         let is_active = flusher
@@ -755,7 +772,7 @@ async fn run_pending_flag_worker(
             .lock()
             .unwrap()
             .get(&account_id)
-            .is_some_and(|cur| Arc::ptr_eq(cur, &notify));
+            .is_some_and(|(cur, _)| Arc::ptr_eq(cur, &notify));
         if !is_active {
             return;
         }
@@ -779,6 +796,9 @@ async fn run_pending_flag_worker(
         tokio::time::sleep(Duration::from_millis(15)).await;
 
         let now_ms = chrono::Utc::now().timestamp_millis();
+        if reset_backoff.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let _ = index.reset_pending_flag_backoff(&account_id, acct.receive_epoch, now_ms);
+        }
         let due = index
             .due_pending_flags(&account_id, acct.receive_epoch, now_ms)
             .unwrap_or_default();

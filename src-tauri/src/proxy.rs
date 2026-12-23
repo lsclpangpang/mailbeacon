@@ -53,10 +53,14 @@ pub fn is_auth_failed(err: &anyhow::Error) -> bool {
     })
 }
 
-/// 错误链中是否包含不可自动重试的认证失败或代理配置错误（邮箱认证失败、代理认证失败、代理配置非法）。
+/// 错误链中是否包含不可自动重试的本地确定性认证失败或配置错误
+/// （IMAP/POP3 认证失败、代理认证失败、代理/服务器地址端口配置非法、TLS 主机名格式非法）。
+/// 注意：严禁将网络侧 `tokio_rustls::rustls::Error` 归入此类，防止校园网/门户劫持恢复后无法自愈重连。
 pub fn is_non_retryable_auth_or_config(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause.is::<crate::imap::AuthFailed>()
+            || cause.is::<crate::pop3::AuthFailed>()
+            || cause.is::<rustls_pki_types::InvalidDnsNameError>()
             || matches!(
                 cause.downcast_ref::<ProxyError>(),
                 Some(ProxyError::AuthFailed(_) | ProxyError::Config(_))
@@ -154,6 +158,12 @@ fn validate_connect_inputs(
 async fn connect_happy_eyeballs(host: &str, port: u16) -> std::io::Result<TcpStream> {
     let resolved: Vec<std::net::SocketAddr> =
         tokio::net::lookup_host((host, port)).await?.collect();
+    connect_happy_eyeballs_addrs(resolved).await
+}
+
+pub(crate) async fn connect_happy_eyeballs_addrs(
+    resolved: Vec<std::net::SocketAddr>,
+) -> std::io::Result<TcpStream> {
     if resolved.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AddrNotAvailable,
@@ -254,30 +264,40 @@ pub async fn connect_tcp(
                 c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '[' | ']')
             })
         {
-            anyhow::bail!("目标服务器地址无效");
+            return Err(ProxyError::Config("目标服务器地址无效".into()).into());
         }
         if target_port == 0 {
-            anyhow::bail!("目标服务器端口无效");
+            return Err(ProxyError::Config("目标服务器端口无效".into()).into());
         }
+        let target_label = format_host_port(dial_host, target_port);
         let tcp = timeout(op_timeout, connect_happy_eyeballs(dial_host, target_port))
             .await
-            .context("连接服务器超时")?
-            .with_context(|| format!("无法连接 {target_host}"))?;
+            .map_err(|_| anyhow::anyhow!("直连 {target_label} 超时（未启用代理）"))?
+            .with_context(|| format!("无法连接 {target_label}"))?;
         return Ok(tcp);
     };
 
     let proxy_host = validate_connect_inputs(proxy, proxy_password, target_host, target_port)?;
     let proxy_addr_label = format_host_port(&proxy_host, proxy.port);
+    let target_label = format_host_port(target_host, target_port);
 
-    let stream = timeout(op_timeout, async {
-        let mut stream = TcpStream::connect((proxy_host.as_str(), proxy.port))
-            .await
-            .map_err(|e| {
-                anyhow::Error::from(ProxyError::Unreachable(format!(
-                    "无法连接代理服务器 {proxy_addr_label}：{e}"
-                )))
-            })?;
-        let _ = stream.set_nodelay(true);
+    // 阶段 1：TCP 连接代理服务器本身（失败或超时均归为 ProxyError::Unreachable）。
+    let mut stream = timeout(op_timeout, TcpStream::connect((proxy_host.as_str(), proxy.port)))
+        .await
+        .map_err(|_| {
+            anyhow::Error::from(ProxyError::Unreachable(format!(
+                "无法连接本地代理 {proxy_addr_label}（请确认代理软件已启动）"
+            )))
+        })?
+        .map_err(|e| {
+            anyhow::Error::from(ProxyError::Unreachable(format!(
+                "无法连接本地代理 {proxy_addr_label}（请确认代理软件已启动）：{e}"
+            )))
+        })?;
+    let _ = stream.set_nodelay(true);
+
+    // 阶段 2：代理握手与 CONNECT 远端目标主机（超时归为 ProxyError::ConnectFailed，避免把节点故障误报为本地代理未启动）。
+    timeout(op_timeout, async {
         match proxy.kind {
             ProxyKind::Socks5 => {
                 socks5_handshake(
@@ -300,12 +320,12 @@ pub async fn connect_tcp(
                 .await?;
             }
         }
-        Ok::<TcpStream, anyhow::Error>(stream)
+        Ok::<(), anyhow::Error>(())
     })
     .await
     .map_err(|_| {
-        anyhow::Error::from(ProxyError::Unreachable(format!(
-            "连接代理服务器 {proxy_addr_label} 超时"
+        anyhow::Error::from(ProxyError::ConnectFailed(format!(
+            "通过代理 {proxy_addr_label} 连接 {target_label} 超时（请检查代理节点或规则）"
         )))
     })??;
 
@@ -1833,5 +1853,65 @@ mod tests {
             observed.lock().unwrap()[0].request_line,
             "CONNECT localhost:995 HTTP/1.1"
         );
+    }
+
+    #[tokio::test]
+    async fn proxy_handshake_stall_reports_connect_failed_not_unreachable() {
+        let stalled_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = stalled_proxy.local_addr().unwrap();
+        let _accept_hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = stalled_proxy.accept().await {
+                held.push(sock);
+            }
+        });
+
+        for kind in [ProxyKind::Socks5, ProxyKind::Http] {
+            let cfg = ProxyConfig {
+                enabled: true,
+                kind,
+                host: "127.0.0.1".into(),
+                port: addr.port(),
+                username: String::new(),
+                has_password: false,
+            };
+            let err = connect_tcp(
+                Some(&cfg),
+                None,
+                "imap.gmail.com",
+                993,
+                Duration::from_millis(60),
+            )
+            .await
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                matches!(err.downcast_ref::<ProxyError>(), Some(ProxyError::ConnectFailed(_))),
+                "stalled upstream CONNECT must be ConnectFailed, got: {err:?}"
+            );
+            assert!(msg.contains("imap.gmail.com:993") && msg.contains("超时"), "{msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_invalid_inputs_and_non_retryable_classification_exclude_rustls_errors() {
+        for (host, port) in [("", 993u16), ("bad host", 993), ("imap.gmail.com", 0)] {
+            let err = connect_tcp(None, None, host, port, Duration::from_secs(1))
+                .await
+                .unwrap_err();
+            assert!(is_non_retryable_auth_or_config(&err), "expected non-retryable for {host}:{port}");
+        }
+
+        let pop_auth = crate::pop3::AuthFailed::for_test("-ERR [AUTH] bad password");
+        assert!(is_non_retryable_auth_or_config(&pop_auth.into()));
+
+        let bad_dns = rustls_pki_types::ServerName::try_from("bad..host..invalid/path".to_string())
+            .unwrap_err();
+        assert!(is_non_retryable_auth_or_config(&anyhow::Error::new(bad_dns)));
+
+        let tls_err = anyhow::Error::new(tokio_rustls::rustls::Error::General(
+            "captive portal self-signed cert".into(),
+        ));
+        assert!(!is_non_retryable_auth_or_config(&tls_err));
     }
 }

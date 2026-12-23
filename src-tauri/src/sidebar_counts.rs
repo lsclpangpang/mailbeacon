@@ -931,6 +931,8 @@ mod tests {
             gmail_delta_jobs: Mutex::default(),
             freshness_jobs: Mutex::default(),
             wake,
+            account_wakes: sync::AccountWakes::default(),
+            offline_wake_cooldown: Mutex::default(),
             checks: sync::CheckMail::default(),
             main_window_visible: AtomicBool::new(true),
         }
@@ -1428,5 +1430,67 @@ mod tests {
             state.sidebar_counts_cache.lock().unwrap().contains_key("a"),
             "healthy read after recovery must populate sidebar_counts_cache"
         );
+    }
+
+    #[tokio::test]
+    async fn wake_offline_accounts_only_wakes_offline_targets_enforces_cooldown_and_spares_online() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_app_state(tmp.path(), &[("online_a", 1), ("offline_b", 1), ("err_c", 1)]);
+        let mut global_rx = state.wake.subscribe();
+        let mut rx_a = state.account_wakes.register("online_a").subscribe();
+        let mut rx_b = state.account_wakes.register("offline_b").subscribe();
+        let mut rx_c = state.account_wakes.register("err_c").subscribe();
+
+        {
+            let mut live = state.live.lock().unwrap();
+            live.insert(
+                "online_a".into(),
+                crate::Live {
+                    state: "online".into(),
+                    detail: String::new(),
+                    ..Default::default()
+                },
+            );
+            live.insert(
+                "offline_b".into(),
+                crate::Live {
+                    state: "offline".into(),
+                    detail: "直连 imap.gmail.com:993 超时（未启用代理）".into(),
+                    ..Default::default()
+                },
+            );
+            live.insert(
+                "err_c".into(),
+                crate::Live {
+                    state: "error".into(),
+                    detail: "登录失败".into(),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let epoch_before = state.lanes.network_epoch();
+        let woken = state.wake_offline_accounts_with_app(None, None, true);
+        assert_eq!(woken, 1, "only offline_b should be woken");
+        assert_eq!(
+            state.lanes.network_epoch(),
+            epoch_before,
+            "must NOT bump global network_epoch"
+        );
+        assert!(rx_b.try_recv().is_ok(), "offline_b receiver must receive wake");
+        assert!(rx_a.try_recv().is_err(), "online_a must NOT be disturbed");
+        assert!(rx_c.try_recv().is_err(), "error account must NOT be woken");
+        assert!(global_rx.try_recv().is_err(), "global state.wake must NOT fire");
+
+        // 3s 冷却期内重复自动唤醒返回 0（防切窗刷屏风暴）
+        assert_eq!(state.wake_offline_accounts_with_app(None, None, true), 0);
+        assert!(rx_b.try_recv().is_err());
+
+        // 用户显式点重连（enforce_cooldown = false）可立即绕过冷却
+        assert_eq!(
+            state.wake_offline_accounts_with_app(None, Some("offline_b"), false),
+            1
+        );
+        assert!(rx_b.try_recv().is_ok());
     }
 }

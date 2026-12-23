@@ -476,21 +476,19 @@ async fn dial_upstream(
         return Err("已拦截对本机或内网地址的图片请求".into());
     }
 
-    let mut last_err = None;
-    for addr in resolved {
-        match timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
-            Ok(Ok(stream)) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(stream);
-            }
-            Ok(Err(e)) => last_err = Some(e.to_string()),
-            Err(_) => last_err = Some("连接超时".into()),
+    match timeout(
+        CONNECT_TIMEOUT,
+        crate::proxy::connect_happy_eyeballs_addrs(resolved),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => {
+            let _ = stream.set_nodelay(true);
+            Ok(stream)
         }
+        Ok(Err(e)) => Err(format!("无法连接图片服务器 {dial_host}：{e}")),
+        Err(_) => Err(format!("无法连接图片服务器 {dial_host}：连接超时")),
     }
-    Err(format!(
-        "无法连接图片服务器 {dial_host}：{}",
-        last_err.unwrap_or_else(|| "连接失败".into())
-    ))
 }
 
 fn parse_connect_authority(authority: &str) -> Result<(String, u16), String> {
@@ -808,8 +806,9 @@ async fn fetch_image_inner(
         normalize_remote_url_input(raw_url).ok_or_else(|| "不支持打开这种图片地址".to_string())?;
     let parsed =
         reqwest::Url::parse(&normalized).map_err(|_| "不支持打开这种图片地址".to_string())?;
-    let proxy_enabled = proxy.is_some_and(|(cfg, _)| cfg.enabled);
-    let enforce_ssrf = !proxy_enabled && !allow_private_direct_for_test;
+    // 无论是否启用账号代理（桌面端通常为本地 127.0.0.1:7897 Clash），始终执行 URL 字面量与重定向 SSRF 拦截，
+    // 阻断恶意邮件借本机代理反射访问 127.0.0.1 端口或内网 VPN 地址。
+    let enforce_ssrf = !allow_private_direct_for_test;
     validate_url(&parsed, enforce_ssrf).map_err(str::to_string)?;
 
     let cache_key = CacheKey {
@@ -1347,6 +1346,50 @@ mod tests {
             )
             .as_deref(),
             Some("image/webp")
+        );
+    }
+
+    #[tokio::test]
+    async fn proxied_mode_still_blocks_ssrf_loopback_private_and_redirect_targets() {
+        let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_addr = socks_listener.local_addr().unwrap();
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = proxy_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = socks_listener.accept().await {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 64];
+                let _ = client.read(&mut buf).await;
+            }
+        });
+
+        let cfg = ProxyConfig {
+            enabled: true,
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: socks_addr.port(),
+            username: String::new(),
+            has_password: false,
+        };
+
+        for forbidden in [
+            "http://127.0.0.1:8080/admin.png",
+            "http://localhost:3000/secret.png",
+            "http://10.158.16.82/intranet.png",
+            "http://192.168.1.1/router.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]:8080/loop.png",
+        ] {
+            let res = fetch_image(forbidden, 1024, Some((&cfg, None))).await;
+            assert!(
+                res.is_err(),
+                "proxied fetch must still block SSRF URL {forbidden}: {res:?}"
+            );
+        }
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            0,
+            "SSRF URLs must be rejected before dialing local proxy"
         );
     }
 }

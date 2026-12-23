@@ -22,7 +22,7 @@ use tokio::{
 
 use crate::{
     config::{Account, ReceiveProtocol},
-    imap::{self, AuthFailed, FlagState, Imap, OP_TIMEOUT, Summary},
+    imap::{self, FlagState, Imap, OP_TIMEOUT, Summary},
 };
 
 const INBOX: &str = "INBOX";
@@ -56,6 +56,59 @@ pub type CheckReply = oneshot::Sender<std::result::Result<usize, String>>;
 
 /// 把界面的「立即收信」交给对应账号的收信连接：连接自己持有游标，由它检查才不会
 /// 和后台同步重复提醒或漏掉邮件。每个账号一个队列，重启收信连接时换成新队列。
+/// 按账号独立触发轻量重连唤醒（仅唤醒离线或指定账号，绝不踢断其它健康在线账号的 IDLE 连接）。
+#[derive(Clone, Default)]
+pub struct AccountWakes(Arc<Mutex<HashMap<String, broadcast::Sender<()>>>>);
+
+impl AccountWakes {
+    pub fn register(&self, account_id: &str) -> broadcast::Sender<()> {
+        let (tx, _) = broadcast::channel(4);
+        self.0
+            .lock()
+            .unwrap()
+            .insert(account_id.to_string(), tx.clone());
+        tx
+    }
+
+    pub fn wake(&self, account_id: &str) -> bool {
+        let tx = self.0.lock().unwrap().get(account_id).cloned();
+        tx.is_some_and(|tx| tx.send(()).is_ok())
+    }
+
+    pub fn is_listening(&self, account_id: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .get(account_id)
+            .is_some_and(|tx| tx.receiver_count() > 0)
+    }
+
+    pub fn remove(&self, account_id: &str) {
+        self.0.lock().unwrap().remove(account_id);
+    }
+}
+
+struct WakeRx {
+    global: broadcast::Receiver<()>,
+    account: broadcast::Receiver<()>,
+}
+
+impl WakeRx {
+    async fn recv_one(rx: &mut broadcast::Receiver<()>) {
+        match rx.recv().await {
+            Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+            Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
+        }
+    }
+
+    async fn recv(&mut self) {
+        tokio::select! {
+            _ = Self::recv_one(&mut self.global) => {}
+            _ = Self::recv_one(&mut self.account) => {}
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct CheckMail(Arc<Mutex<HashMap<String, mpsc::UnboundedSender<CheckReply>>>>);
 
@@ -367,12 +420,16 @@ pub async fn watch(
     acct: Account,
     secrets: crate::credentials::AccountSecrets,
     wake: broadcast::Sender<()>,
+    account_wake: broadcast::Sender<()>,
     mut checks: mpsc::UnboundedReceiver<CheckReply>,
 ) {
     let mut cursor = Cursor::default();
     let mut reconnect = ReconnectBackoff::default();
     loop {
-        let mut wake_rx = wake.subscribe();
+        let mut wake_rx = WakeRx {
+            global: wake.subscribe(),
+            account: account_wake.subscribe(),
+        };
         let started = Instant::now();
         if cursor.should_emit_connecting() {
             emit(
@@ -398,12 +455,8 @@ pub async fn watch(
                 reconnect.on_clean_restart();
                 continue;
             }
-            Err(e)
-                if e.is::<AuthFailed>()
-                    || e.is::<crate::pop3::AuthFailed>()
-                    || crate::proxy::is_auth_failed(&e) =>
-            {
-                emit_status_if_changed(&app, &acct.id, &mut cursor, "error", e.to_string());
+            Err(e) if crate::proxy::is_non_retryable_auth_or_config(&e) => {
+                emit_status_if_changed(&app, &acct.id, &mut cursor, "error", format!("{e:#}"));
                 return;
             }
             Err(e) => {
@@ -796,18 +849,22 @@ async fn run_pop3(
     acct: &Account,
     secrets: &crate::credentials::AccountSecrets,
     cursor: &mut Cursor,
-    wake_rx: &mut broadcast::Receiver<()>,
+    wake_rx: &mut WakeRx,
     checks: &mut mpsc::UnboundedReceiver<CheckReply>,
 ) -> Result<()> {
     let was_initialized = cursor.pop3_initialized;
     let known = cursor.pop3_uidls.clone();
-    let (first, current, unread) = pop3_snapshot(
-        app,
-        acct,
-        secrets,
-        if was_initialized { Some(&known) } else { None },
-    )
-    .await?;
+    let Some((first, current, unread)) = (tokio::select! {
+        _ = wake_rx.recv() => None,
+        res = pop3_snapshot(
+            app,
+            acct,
+            secrets,
+            if was_initialized { Some(&known) } else { None },
+        ) => Some(res?),
+    }) else {
+        return Ok(());
+    };
     cursor.pop3_initialized = true;
     if was_initialized {
         cursor.update_pop3_snapshot(current);
@@ -916,23 +973,38 @@ async fn run(
     acct: &Account,
     secrets: &crate::credentials::AccountSecrets,
     cursor: &mut Cursor,
-    wake_rx: &mut broadcast::Receiver<()>,
+    wake_rx: &mut WakeRx,
     checks: &mut mpsc::UnboundedReceiver<CheckReply>,
 ) -> Result<()> {
     if acct.receive_protocol == ReceiveProtocol::Pop3 {
         return run_pop3(app, acct, secrets, cursor, wake_rx, checks).await;
     }
-    let (mut s, caps) =
-        imap::login_with_proxy_and_caps(acct, &secrets.password, secrets.proxy_password()).await?;
+    // 连接与打开收件箱阶段支持被全局切网或单账号轻量唤醒立即抢占取消，避免旧网络 SYN_SENT 硬等剩余 20s。
+    let Some((mut s, caps, mb)) = (tokio::select! {
+        _ = wake_rx.recv() => None,
+        res = async {
+            let (mut s, caps) = imap::login_with_proxy_and_caps(
+                acct,
+                &secrets.password,
+                secrets.proxy_password(),
+            )
+            .await?;
+            let mb = timeout(OP_TIMEOUT, s.select(INBOX))
+                .await?
+                .context("打开收件箱失败")?;
+            Ok::<_, anyhow::Error>((s, caps, mb))
+        } => Some(res?),
+    }) else {
+        return Ok(());
+    };
     let use_idle = caps.idle;
-    let mb = timeout(OP_TIMEOUT, s.select(INBOX))
-        .await?
-        .context("打开收件箱失败")?;
     let validity = mb.uid_validity.unwrap_or(0);
     // 打开已缓存邮件时直接用这个 UIDVALIDITY 读本地，不用再等一次 SELECT
     if let Some(state) = app.try_state::<crate::AppState>() {
         state.set_server_caps(&acct.id, caps);
-        state.pending_flag_flusher.wake(app, &acct.id);
+        state
+            .pending_flag_flusher
+            .wake_network_recovered(app, &acct.id);
         state.remember_body_validity(&acct.id, INBOX, validity);
         if state.connection_is_current(acct) {
             if let Some(next) = mb.uid_next {
@@ -2750,6 +2822,46 @@ mod tests {
         assert_eq!(
             quick.on_drop(t0 + Duration::from_secs(10), t0 + Duration::from_secs(12)),
             Some(Duration::from_secs(1))
+        );
+    }
+
+    #[tokio::test]
+    async fn account_wakes_targets_single_offline_watcher_without_waking_peers_or_spinning_on_close() {
+        let (global_tx, _) = broadcast::channel(4);
+        let wakes = AccountWakes::default();
+        let tx_online = wakes.register("online_acct");
+        let tx_offline = wakes.register("offline_acct");
+
+        let mut rx_online = WakeRx {
+            global: global_tx.subscribe(),
+            account: tx_online.subscribe(),
+        };
+        let mut rx_offline = WakeRx {
+            global: global_tx.subscribe(),
+            account: tx_offline.subscribe(),
+        };
+        assert!(wakes.is_listening("online_acct"));
+        assert!(wakes.is_listening("offline_acct"));
+
+        assert!(wakes.wake("offline_acct"));
+        timeout(Duration::from_millis(50), rx_offline.recv())
+            .await
+            .expect("offline account should wake immediately");
+        assert!(
+            timeout(Duration::from_millis(25), rx_online.recv())
+                .await
+                .is_err(),
+            "online account IDLE watcher must NOT be disturbed by peer wake"
+        );
+
+        // 即使单账号 sender 被移除并 drop，WakeRx 也不得空转假唤醒
+        wakes.remove("offline_acct");
+        drop(tx_offline);
+        assert!(
+            timeout(Duration::from_millis(25), rx_offline.recv())
+                .await
+                .is_err(),
+            "dropped account sender must park rather than busy-spin"
         );
     }
 }

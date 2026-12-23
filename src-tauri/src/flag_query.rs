@@ -812,6 +812,20 @@ impl SearchIndex {
         )?)
     }
 
+    /// 网络恢复、睡眠唤醒或 IMAP 重连成功后，立即跨过瞬态网络失败的 `next_retry_at` 退避时间戳。
+    pub fn reset_pending_flag_backoff(
+        &self,
+        account_id: &str,
+        epoch: u64,
+        now_ms: i64,
+    ) -> Result<usize> {
+        let storage = namespace(account_id, epoch);
+        Ok(self.lock().execute(
+            "UPDATE mail_pending_flags SET next_retry_at = ?2 WHERE account_id = ?1 AND next_retry_at > ?2",
+            params![storage, now_ms],
+        )?)
+    }
+
     /// 仅当 `intent_seq` 与入队时一致时清理已刷入 IMAP 的待写标记（防止覆盖途中用户显式改回未读）。
     #[allow(dead_code)]
     pub fn complete_pending_flags(
@@ -2661,5 +2675,35 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rev_after_2, rev_before_2);
+    }
+
+    #[test]
+    fn reset_pending_flag_backoff_releases_future_retry_timestamps_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = SearchIndex::open(&dir.path().join("local.db")).unwrap();
+        let msg = MessageRef {
+            account_id: "acct1".into(),
+            receive_epoch: 1,
+            folder: "INBOX".into(),
+            uid_validity: 7,
+            uid: 100,
+        };
+        index.mark_auto_read_local(&msg).unwrap();
+        let storage = namespace("acct1", 1);
+        index
+            .lock()
+            .execute(
+                "UPDATE mail_pending_flags SET next_retry_at = 9999999999999 WHERE account_id = ?1",
+                [&storage],
+            )
+            .unwrap();
+        let now_ms = 1_700_000_000_000i64;
+        assert!(index.due_pending_flags("acct1", 1, now_ms).unwrap().is_empty());
+
+        let updated = index.reset_pending_flag_backoff("acct1", 1, now_ms).unwrap();
+        assert_eq!(updated, 1);
+        let due = index.due_pending_flags("acct1", 1, now_ms).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].uid, 100);
     }
 }

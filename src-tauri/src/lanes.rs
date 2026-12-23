@@ -30,8 +30,51 @@ use crate::{
 };
 
 /// IMAP 连接底下的字节流
-pub trait Stream: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send> Stream for T {}
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send + 'static {}
+impl<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send + 'static> Stream for T {}
+
+/// 空闲套接字在 45s 免 NOOP 窗口内的零消费 `MSG_PEEK` 探测结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleSocketProbe {
+    /// 接收缓冲区为空且连接未关闭（`WouldBlock`），或内存测试流（如 `DuplexStream`）。
+    Clean,
+    /// 内核接收缓冲区已有未读字节（可能是 TLS Ticket / `* OK` 保活，也可能是 `* BYE` + `close_notify`）：
+    /// 严禁绕过 TLS 消费字节，必须升级执行 `NOOP` 由 `async_imap` 安全排空或检出断连。
+    PendingBytes,
+    /// 对端已发送裸 `FIN`（`Ok(0)`）或连接已重置/失效（`RST` / 错误）：立即丢弃重连。
+    Dead,
+}
+
+pub fn peek_tcp_stream(tcp: &tokio::net::TcpStream) -> IdleSocketProbe {
+    let mut byte = [std::mem::MaybeUninit::<u8>::uninit(); 1];
+    loop {
+        match socket2::SockRef::from(tcp).peek(&mut byte) {
+            Ok(0) => return IdleSocketProbe::Dead,
+            Ok(_) => return IdleSocketProbe::PendingBytes,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                return IdleSocketProbe::Clean;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return IdleSocketProbe::Dead,
+        }
+    }
+}
+
+fn peek_idle_stream<T: 'static>(stream: &T) -> IdleSocketProbe {
+    let any = stream as &dyn std::any::Any;
+    if let Some(imap_stream) =
+        any.downcast_ref::<Counting<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>>()
+    {
+        return peek_tcp_stream(imap_stream.inner.get_ref().0);
+    }
+    if let Some(counting_tcp) = any.downcast_ref::<Counting<tokio::net::TcpStream>>() {
+        return peek_tcp_stream(&counting_tcp.inner);
+    }
+    if let Some(tcp) = any.downcast_ref::<tokio::net::TcpStream>() {
+        return peek_tcp_stream(tcp);
+    }
+    IdleSocketProbe::Clean
+}
 
 /// 服务器拒绝再开一条连接（连接数超限等）以后，这么久内读信都走命令连接
 const READER_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
@@ -40,6 +83,10 @@ const READER_RETRY_AFTER_NETWORK: Duration = Duration::from_secs(60);
 /// 墙上时钟空闲超过这么久先发 3 秒 NOOP 探活（macOS 休眠期间 Instant 停走，必须用 SystemTime）
 const PROBE_IDLE_AFTER: Duration = Duration::from_secs(45);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// 命令连接空闲这么久自动 LOGOUT 释放客户端 FD 与服务端槽位（根治 lsof CLOSED/CLOSE_WAIT 堆积）
+pub const CMD_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+/// 读信连接空闲这么久自动 LOGOUT 释放客户端 FD 与服务端槽位
+pub const READER_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// 共享后台连接空闲这么久自动 LOGOUT 释放服务端连接槽位
 pub const BG_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// 丢弃旧连接或空闲后台连接时尽力发送 LOGOUT 的快速超时
@@ -207,6 +254,7 @@ struct PriorityQueueState {
 struct PrioritySlot<T: Stream> {
     queue: Mutex<PriorityQueueState>,
     conn: Slot<T>,
+    idle_timer: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 impl<T: Stream> Default for PrioritySlot<T> {
@@ -214,6 +262,7 @@ impl<T: Stream> Default for PrioritySlot<T> {
         Self {
             queue: Mutex::default(),
             conn: Arc::default(),
+            idle_timer: Mutex::default(),
         }
     }
 }
@@ -266,6 +315,34 @@ impl<T: Stream> PrioritySlot<T> {
 
     fn is_busy(&self) -> bool {
         self.queue.lock().unwrap().busy
+    }
+
+    fn abort_idle_timer(&self) {
+        if let Some(prev) = self.idle_timer.lock().unwrap().take() {
+            prev.abort();
+        }
+    }
+
+    fn replace_idle_timer(&self, next: tokio::task::AbortHandle) {
+        if let Some(prev) = self.idle_timer.lock().unwrap().replace(next) {
+            prev.abort();
+        }
+    }
+
+    /// 仅当队列完全空闲且底层锁无竞争时，按条件原子取出连接（零阻塞前景任务）。
+    fn try_take_if(&self, pred: impl FnOnce(&Conn<T>) -> bool) -> Option<Conn<T>> {
+        let q = self.queue.lock().unwrap();
+        if q.busy {
+            return None;
+        }
+        let Ok(mut guard) = self.conn.try_lock() else {
+            return None;
+        };
+        if guard.as_ref().is_some_and(pred) {
+            guard.take()
+        } else {
+            None
+        }
     }
 }
 
@@ -323,13 +400,15 @@ impl ActiveFolders {
 pub struct Lanes<T: Stream> {
     cmd: Mutex<HashMap<String, Arc<PrioritySlot<T>>>>,
     reader: Mutex<HashMap<String, Slot<T>>>,
+    reader_timers: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     bg: Mutex<HashMap<String, Slot<T>>>,
+    bg_timers: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     bg_budgets: Mutex<HashMap<String, Arc<AccountBgBudget>>>,
     /// 读信连接开不出来的账号：到这个时间之前读信都走命令连接
     no_reader: Mutex<HashMap<String, Instant>>,
     /// 每个账号当前在前端打开的真实文件夹集合（用于拦截切走目录后积压的旧 get_previews）
     active_folders: ActiveFolders,
-    /// 网络/睡眠恢复纪元：递增后旧纪元连接在下次借用时零等待丢弃重连
+    /// 网络/睡眠恢复纪元：递增后旧纪元连接主动清扫并在借用时零等待丢弃重连
     network_epoch: AtomicU64,
 }
 
@@ -338,7 +417,9 @@ impl<T: Stream> Default for Lanes<T> {
         Self {
             cmd: Mutex::default(),
             reader: Mutex::default(),
+            reader_timers: Mutex::default(),
             bg: Mutex::default(),
+            bg_timers: Mutex::default(),
             bg_budgets: Mutex::default(),
             no_reader: Mutex::default(),
             active_folders: ActiveFolders::default(),
@@ -392,8 +473,27 @@ where
         if epoch_changed {
             // 系统刚从睡眠唤醒或切换了网络：旧套接字大概率已成半开僵尸连接，直接丢弃重连。
             **guard = None;
-        } else if stale && !matches!(timeout(PROBE_TIMEOUT, c.s.noop()).await, Ok(Ok(_))) {
-            **guard = None;
+        } else if stale {
+            if !matches!(timeout(PROBE_TIMEOUT, c.s.noop()).await, Ok(Ok(_))) {
+                **guard = None;
+            } else {
+                c.last_wall = SystemTime::now();
+            }
+        } else {
+            // 45s 窗口内：非消费型 1 字节 MSG_PEEK 零开销探死，严禁消费 TcpStream 字节破坏 TLS 记录边界。
+            match peek_idle_stream::<T>(c.s.get_mut()) {
+                IdleSocketProbe::Clean => {}
+                IdleSocketProbe::Dead => {
+                    **guard = None;
+                }
+                IdleSocketProbe::PendingBytes => {
+                    if !matches!(timeout(PROBE_TIMEOUT, c.s.noop()).await, Ok(Ok(_))) {
+                        **guard = None;
+                    } else {
+                        c.last_wall = SystemTime::now();
+                    }
+                }
+            }
         }
     }
     if guard.is_none() {
@@ -429,23 +529,25 @@ where
     Ok(guard)
 }
 
-/// 在拿到的连接上执行；出错就丢弃连接，下次重新登录。
+/// 在拿到的连接上执行（Cancel-Safe）：先将 `Conn` 从槽位 `take()` 移入当前栈帧，
+/// 仅当 `f` 成功完成时才写回槽位；若出错或调用方 Future 在半途被取消/drop，
+/// `conn`（含底层 `TcpStream` FD 与 `bg_permit`）自动销毁，绝不留下半读脏帧或泄漏信号量。
 async fn run<T, X, R, F>(mut guard: OwnedMutexGuard<Option<Conn<T>>>, ctx: &X, f: F) -> Result<R>
 where
     T: Stream,
     X: ?Sized,
     F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
 {
-    let c = guard.as_mut().expect("connected() 保证有连接");
-    let r = f(c, ctx).await;
-    match &r {
-        Ok(_) => c.last_wall = SystemTime::now(),
-        Err(_) => *guard = None,
+    let mut conn = guard.take().expect("connected() 保证有连接");
+    let r = f(&mut conn, ctx).await;
+    if r.is_ok() {
+        conn.last_wall = SystemTime::now();
+        *guard = Some(conn);
     }
     r
 }
 
-/// 读信/后台连接专用的执行包装：当换信主动取消（携带 `RetireOnCancel`）时异步快超时发送 `LOGOUT`。
+/// 读信/后台连接专用的 Cancel-Safe 执行包装：当换信主动取消（携带 `RetireOnCancel`）时异步快超时发送 `LOGOUT`。
 async fn run_retiring<T, X, R, F>(
     mut guard: OwnedMutexGuard<Option<Conn<T>>>,
     ctx: &X,
@@ -456,22 +558,97 @@ where
     X: ?Sized,
     F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
 {
-    let c = guard.as_mut().expect("connected() 保证有连接");
-    let r = f(c, ctx).await;
+    let mut conn = guard.take().expect("connected() 保证有连接");
+    let r = f(&mut conn, ctx).await;
     match &r {
-        Ok(_) => c.last_wall = SystemTime::now(),
+        Ok(_) => {
+            conn.last_wall = SystemTime::now();
+            *guard = Some(conn);
+        }
         Err(err) => {
             let should_logout = err
                 .chain()
                 .any(|cause| cause.is::<RetireOnCancel<SupersededMarker>>());
-            if let Some(old) = guard.take()
-                && should_logout
-            {
-                retire_session(old.s);
+            drop(conn.bg_permit.take());
+            drop(guard);
+            if should_logout {
+                retire_session(conn.s);
             }
         }
     }
     r
+}
+
+fn schedule_cmd_idle_reaper<T: Stream>(pslot: Arc<PrioritySlot<T>>, idle_timeout: Duration) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let reaper_pslot = pslot.clone();
+    let task = handle.spawn(async move {
+        tokio::time::sleep(idle_timeout).await;
+        let retired = reaper_pslot.try_take_if(|c| {
+            SystemTime::now()
+                .duration_since(c.last_wall)
+                .map_or(true, |d| d >= idle_timeout)
+        });
+        if let Some(mut conn) = retired {
+            drop(conn.bg_permit.take());
+            let _ = timeout(FAST_LOGOUT_TIMEOUT, conn.s.logout()).await;
+        }
+    });
+    pslot.replace_idle_timer(task.abort_handle());
+}
+
+fn schedule_slot_idle_reaper<T: Stream>(
+    reaper_slot: Slot<T>,
+    timers: &Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    id: &str,
+    idle_timeout: Duration,
+) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let task = handle.spawn(async move {
+        tokio::time::sleep(idle_timeout).await;
+        let retired = {
+            let Ok(mut guard) = reaper_slot.try_lock() else {
+                return;
+            };
+            let expired = guard.as_ref().is_some_and(|c| {
+                SystemTime::now()
+                    .duration_since(c.last_wall)
+                    .map_or(true, |d| d >= idle_timeout)
+            });
+            if expired { guard.take() } else { None }
+        };
+        if let Some(mut conn) = retired {
+            drop(conn.bg_permit.take());
+            let _ = timeout(FAST_LOGOUT_TIMEOUT, conn.s.logout()).await;
+        }
+    });
+    if let Some(prev) = timers
+        .lock()
+        .unwrap()
+        .insert(id.to_string(), task.abort_handle())
+    {
+        prev.abort();
+    }
+}
+
+fn drop_evicted_conns<T: Stream>(mut evicted: Vec<Conn<T>>) {
+    if evicted.is_empty() {
+        return;
+    }
+    for c in &mut evicted {
+        drop(c.bg_permit.take());
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            drop(evicted);
+        });
+    } else {
+        drop(evicted);
+    }
 }
 
 #[derive(Debug)]
@@ -490,10 +667,93 @@ impl<T: Stream> Lanes<T> {
         self.network_epoch.load(Ordering::Acquire)
     }
 
-    /// 系统睡眠唤醒或前端检测到网络恢复时递增纪元，下次命令/读信/后台操作自动换新连接。
+    /// 系统睡眠唤醒或前端检测到网络恢复时递增纪元，并立即非阻塞清扫所有空闲的旧纪元连接，
+    /// 避免不活跃账号长期占用 `(CLOSED)` / `(CLOSE_WAIT)` 僵尸 FD。
     pub fn bump_network_epoch(&self) -> u64 {
         self.no_reader.lock().unwrap().clear();
-        self.network_epoch.fetch_add(1, Ordering::AcqRel) + 1
+        let new_epoch = self.network_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut evicted = Vec::new();
+
+        let cmd_slots: Vec<Arc<PrioritySlot<T>>> =
+            self.cmd.lock().unwrap().values().cloned().collect();
+        for pslot in cmd_slots {
+            if let Some(conn) = pslot.try_take_if(|c| c.network_epoch < new_epoch) {
+                pslot.abort_idle_timer();
+                evicted.push(conn);
+            }
+        }
+
+        let reader_slots: Vec<(String, Slot<T>)> = self
+            .reader
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (id, rslot) in reader_slots {
+            if let Ok(mut guard) = rslot.try_lock()
+                && guard.as_ref().is_some_and(|c| c.network_epoch < new_epoch)
+                && let Some(conn) = guard.take()
+            {
+                if let Some(t) = self.reader_timers.lock().unwrap().remove(&id) {
+                    t.abort();
+                }
+                evicted.push(conn);
+            }
+        }
+
+        let bg_slots: Vec<(String, Slot<T>)> = self
+            .bg
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (id, bslot) in bg_slots {
+            if let Ok(mut guard) = bslot.try_lock()
+                && guard.as_ref().is_some_and(|c| c.network_epoch < new_epoch)
+                && let Some(conn) = guard.take()
+            {
+                if let Some(t) = self.bg_timers.lock().unwrap().remove(&id) {
+                    t.abort();
+                }
+                evicted.push(conn);
+            }
+        }
+
+        drop_evicted_conns(evicted);
+        new_epoch
+    }
+
+    /// 仅清理单个离线账号的空闲通道连接与 `no_reader` 退避，绝不惊扰其它健康在线账号。
+    pub fn evict_account(&self, id: &str) {
+        self.no_reader.lock().unwrap().remove(id);
+        let mut evicted = Vec::new();
+        if let Some(pslot) = self.cmd.lock().unwrap().get(id).cloned()
+            && let Some(conn) = pslot.try_take_if(|_| true)
+        {
+            pslot.abort_idle_timer();
+            evicted.push(conn);
+        }
+        if let Some(rslot) = self.reader.lock().unwrap().get(id).cloned()
+            && let Ok(mut guard) = rslot.try_lock()
+            && let Some(conn) = guard.take()
+        {
+            if let Some(t) = self.reader_timers.lock().unwrap().remove(id) {
+                t.abort();
+            }
+            evicted.push(conn);
+        }
+        if let Some(bslot) = self.bg.lock().unwrap().get(id).cloned()
+            && let Ok(mut guard) = bslot.try_lock()
+            && let Some(conn) = guard.take()
+        {
+            if let Some(t) = self.bg_timers.lock().unwrap().remove(id) {
+                t.abort();
+            }
+            evicted.push(conn);
+        }
+        drop_evicted_conns(evicted);
     }
 
     /// 记录账号当前活跃浏览的真实文件夹：`exclusive = true` 表示单文件夹切换，淘汰旧文件夹摘要批次；
@@ -647,11 +907,35 @@ impl<T: Stream> Lanes<T> {
         Fut: Future<Output = Result<(Session<T>, imap::ServerCaps)>>,
         F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
     {
+        self.with_cmd_priority_idle_caps(id, priority, CMD_IDLE_TIMEOUT, ctx, connect, f)
+            .await
+    }
+
+    pub async fn with_cmd_priority_idle_caps<X, R, C, Fut, F>(
+        &self,
+        id: &str,
+        priority: CmdPriority,
+        idle_timeout: Duration,
+        ctx: &X,
+        connect: C,
+        f: F,
+    ) -> Result<R>
+    where
+        X: ?Sized,
+        C: Fn() -> Fut,
+        Fut: Future<Output = Result<(Session<T>, imap::ServerCaps)>>,
+        F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
+    {
         let pslot = cmd_slot(&self.cmd, id);
         let mut guard = pslot.acquire(priority).await;
+        pslot.abort_idle_timer();
         let _turn = PriorityTurn { slot: &pslot };
         ensure_guard_connected(&mut guard, self.network_epoch(), &connect, None).await?;
-        run(guard, ctx, f).await
+        let result = run(guard, ctx, f).await;
+        if result.is_ok() {
+            schedule_cmd_idle_reaper(pslot.clone(), idle_timeout);
+        }
+        result
     }
 
     /// 在该账号的读信连接上执行；读信连接开不出来时退回命令连接。
@@ -693,14 +977,40 @@ impl<T: Stream> Lanes<T> {
         Fut: Future<Output = Result<(Session<T>, imap::ServerCaps)>>,
         F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
     {
+        self.with_reader_idle_caps(id, READER_IDLE_TIMEOUT, ctx, connect, f)
+            .await
+    }
+
+    pub async fn with_reader_idle_caps<X, R, C, Fut, F>(
+        &self,
+        id: &str,
+        idle_timeout: Duration,
+        ctx: &X,
+        connect: C,
+        f: F,
+    ) -> Result<R>
+    where
+        T: 'static,
+        X: ?Sized,
+        C: Fn() -> Fut,
+        Fut: Future<Output = Result<(Session<T>, imap::ServerCaps)>>,
+        F: for<'c> FnOnce(&'c mut Conn<T>, &'c X) -> BoxFuture<'c, Result<R>>,
+    {
         if !self.reader_available(id) {
             return self.with_cmd_caps(id, ctx, connect, f).await;
         }
-        let refused = match connected(slot(&self.reader, id), self.network_epoch(), &connect).await
-        {
+        let reader_slot = slot(&self.reader, id);
+        let refused = match connected(reader_slot.clone(), self.network_epoch(), &connect).await {
             Ok(guard) => {
+                if let Some(prev) = self.reader_timers.lock().unwrap().remove(id) {
+                    prev.abort();
+                }
                 self.no_reader.lock().unwrap().remove(id);
-                return run_retiring(guard, ctx, f).await;
+                let res = run_retiring(guard, ctx, f).await;
+                if res.is_ok() {
+                    schedule_slot_idle_reaper(reader_slot, &self.reader_timers, id, idle_timeout);
+                }
+                return res;
             }
             Err(e) => e,
         };
@@ -804,6 +1114,9 @@ impl<T: Stream> Lanes<T> {
         let bg_slot = slot(&self.bg, id);
         let budget = self.bg_budget(id);
         let mut guard = bg_slot.clone().lock_owned().await;
+        if let Some(prev) = self.bg_timers.lock().unwrap().remove(id) {
+            prev.abort();
+        }
         ensure_guard_connected(
             &mut guard,
             self.network_epoch(),
@@ -812,29 +1125,8 @@ impl<T: Stream> Lanes<T> {
         )
         .await?;
         let result = run(guard, ctx, f).await;
-        if result.is_ok()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            let reaper_slot = bg_slot;
-            handle.spawn(async move {
-                tokio::time::sleep(idle_timeout).await;
-                let retired = {
-                    let Ok(mut guard) = reaper_slot.try_lock() else {
-                        return;
-                    };
-                    let expired = guard.as_ref().is_some_and(|c| {
-                        SystemTime::now()
-                            .duration_since(c.last_wall)
-                            .map_or(true, |d| d >= idle_timeout)
-                    });
-                    if expired { guard.take() } else { None }
-                };
-                if let Some(mut conn) = retired {
-                    // 先释放后台连接预算许可，再在锁外发 LOGOUT
-                    drop(conn.bg_permit.take());
-                    let _ = timeout(FAST_LOGOUT_TIMEOUT, conn.s.logout()).await;
-                }
-            });
+        if result.is_ok() {
+            schedule_slot_idle_reaper(bg_slot, &self.bg_timers, id, idle_timeout);
         }
         result
     }
@@ -865,10 +1157,18 @@ impl<T: Stream> Lanes<T> {
         false
     }
 
-    /// 删除账号：丢掉它的连接（进行中的操作结束后连接随之关闭）。
+    /// 删除账号：丢掉它的连接与空闲回收定时器（进行中的操作结束后连接随之关闭）。
     pub fn remove_account(&self, id: &str) {
-        self.cmd.lock().unwrap().remove(id);
+        if let Some(pslot) = self.cmd.lock().unwrap().remove(id) {
+            pslot.abort_idle_timer();
+        }
+        if let Some(t) = self.reader_timers.lock().unwrap().remove(id) {
+            t.abort();
+        }
         self.reader.lock().unwrap().remove(id);
+        if let Some(t) = self.bg_timers.lock().unwrap().remove(id) {
+            t.abort();
+        }
         self.bg.lock().unwrap().remove(id);
         self.bg_budgets.lock().unwrap().remove(id);
         self.no_reader.lock().unwrap().remove(id);
@@ -1482,5 +1782,322 @@ mod tests {
         assert!(!got.is_empty());
         assert!(got.windows(2).all(|w| w[0] <= w[1]), "{got:?}");
         assert!(got.iter().all(|n| *n <= 300), "只算这次下载的：{got:?}");
+    }
+
+    #[tokio::test]
+    async fn cmd_and_reader_lanes_reap_idle_connections_and_active_epoch_sweep_evicts_immediately() {
+        let lanes: Lanes<DuplexStream> = Lanes::default();
+        let srv = server();
+        let connect = || {
+            let srv = srv.clone();
+            async move { Ok((test_imap::session(srv).await, imap::ServerCaps::default())) }
+        };
+
+        lanes
+            .with_cmd_priority_idle_caps(
+                "a",
+                CmdPriority::Interactive,
+                Duration::from_millis(35),
+                &(),
+                connect,
+                |c, _| Box::pin(c.ensure_selected("INBOX")),
+            )
+            .await
+            .unwrap();
+        lanes
+            .with_reader_idle_caps("a", Duration::from_millis(35), &(), connect, |c, _| {
+                Box::pin(c.ensure_selected("INBOX"))
+            })
+            .await
+            .unwrap();
+        assert!(cmd_slot(&lanes.cmd, "a").conn.lock().await.is_some());
+        assert!(slot(&lanes.reader, "a").lock().await.is_some());
+
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert!(
+            cmd_slot(&lanes.cmd, "a").conn.lock().await.is_none(),
+            "空闲到期的 cmd 连接必须被自动 LOGOUT 回收"
+        );
+        assert!(
+            slot(&lanes.reader, "a").lock().await.is_none(),
+            "空闲到期的 reader 连接必须被自动 LOGOUT 回收"
+        );
+
+        // 验证 bump_network_epoch 主动清扫（无需等待下一次借用即刻释放空闲槽位与 bg 许可）
+        lanes
+            .with_cmd_caps("b", &(), connect, |c, _| Box::pin(c.ensure_selected("INBOX")))
+            .await
+            .unwrap();
+        lanes
+            .with_bg_caps("b", &(), connect, |c, _| Box::pin(c.ensure_selected("INBOX")))
+            .await
+            .unwrap();
+        assert_eq!(
+            lanes.bg_budget("b").connections.available_permits(),
+            ACCOUNT_BG_CONCURRENCY - 1
+        );
+        lanes.bump_network_epoch();
+        tokio::task::yield_now().await;
+        assert!(cmd_slot(&lanes.cmd, "b").conn.lock().await.is_none());
+        assert!(slot(&lanes.bg, "b").lock().await.is_none());
+        assert_eq!(
+            lanes.bg_budget("b").connections.available_permits(),
+            ACCOUNT_BG_CONCURRENCY,
+            "bump_network_epoch 主动清扫后应立即归还 bg 信号量许可"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_in_flight_lane_operation_drops_dirty_session_and_releases_bg_permit() {
+        let lanes: Arc<Lanes<DuplexStream>> = Arc::default();
+        let srv = server();
+        let logins = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = oneshot::channel();
+
+        let connect_cancelled = {
+            let (srv, logins) = (srv.clone(), logins.clone());
+            move || {
+                let (srv, logins) = (srv.clone(), logins.clone());
+                async move {
+                    logins.fetch_add(1, Ordering::SeqCst);
+                    Ok((test_imap::session(srv).await, imap::ServerCaps::default()))
+                }
+            }
+        };
+        let lanes_task = lanes.clone();
+        let handle = tokio::spawn(async move {
+            let _ = lanes_task
+                .with_bg_caps("a", &(), connect_cancelled, |_, _| {
+                    Box::pin(async move {
+                        let _ = entered_tx.send(());
+                        std::future::pending::<Result<()>>().await
+                    })
+                })
+                .await;
+        });
+
+        entered_rx.await.unwrap();
+        assert_eq!(
+            lanes.bg_budget("a").connections.available_permits(),
+            ACCOUNT_BG_CONCURRENCY - 1
+        );
+        handle.abort();
+        let _ = handle.await;
+
+        assert_eq!(
+            lanes.bg_budget("a").connections.available_permits(),
+            ACCOUNT_BG_CONCURRENCY,
+            "Future 中途取消后必须自动归还 bg_permit"
+        );
+        assert!(
+            slot(&lanes.bg, "a").lock().await.is_none(),
+            "Future 中途取消后脏会话绝不能残留在槽位中"
+        );
+
+        // 下一次请求正常新建干净连接
+        let connect_fresh = || {
+            let (srv, logins) = (srv.clone(), logins.clone());
+            async move {
+                logins.fetch_add(1, Ordering::SeqCst);
+                Ok((test_imap::session(srv).await, imap::ServerCaps::default()))
+            }
+        };
+        lanes
+            .with_bg_caps("a", &(), connect_fresh, |c, _| {
+                Box::pin(c.ensure_selected("INBOX"))
+            })
+            .await
+            .unwrap();
+        assert_eq!(logins.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn msg_peek_detects_peer_fin_within_45s_window_without_corrupting_unread_frames() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let drop_first = Arc::new(tokio::sync::Notify::new());
+        let dropped_ack = Arc::new(tokio::sync::Notify::new());
+        let drop_first_srv = drop_first.clone();
+        let dropped_ack_srv = dropped_ack.clone();
+
+        tokio::spawn(async move {
+            let mut conn_no = 0usize;
+            while let Ok((stream, _)) = listener.accept().await {
+                conn_no += 1;
+                let drop_notify = drop_first_srv.clone();
+                let ack_notify = dropped_ack_srv.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    let _ = reader
+                        .get_mut()
+                        .write_all(b"* OK [CAPABILITY IMAP4rev1] Ready\r\n")
+                        .await;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        tokio::select! {
+                            _ = drop_notify.notified(), if conn_no == 1 => {
+                                // 模拟 Clash 重启或服务器静默 FIN 关闭连接
+                                drop(reader);
+                                ack_notify.notify_one();
+                                return;
+                            }
+                            res = reader.read_line(&mut line) => {
+                                let Ok(n) = res else { return; };
+                                if n == 0 { return; }
+                                let tag = line.split_whitespace().next().unwrap_or("A1");
+                                if line.contains("LOGIN") {
+                                    let _ = reader.get_mut().write_all(format!("{tag} OK Logged in\r\n").as_bytes()).await;
+                                } else if line.contains("SELECT") {
+                                    let _ = reader.get_mut().write_all(
+                                        format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 42] ok\r\n{tag} OK [READ-WRITE] Selected\r\n").as_bytes()
+                                    ).await;
+                                } else if line.to_ascii_uppercase().contains("NOOP") {
+                                    let _ = reader.get_mut().write_all(format!("{tag} OK NOOP\r\n").as_bytes()).await;
+                                } else if line.contains("LOGOUT") {
+                                    let _ = reader.get_mut().write_all(format!("* BYE bye\r\n{tag} OK LOGOUT\r\n").as_bytes()).await;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let lanes: Lanes<Counting<TcpStream>> = Lanes::default();
+        let connects = Arc::new(AtomicUsize::new(0));
+        let connect = || {
+            let connects = connects.clone();
+            async move {
+                connects.fetch_add(1, Ordering::SeqCst);
+                let tcp = TcpStream::connect(addr).await?;
+                tcp.set_nodelay(true)?;
+                let mut client = async_imap::Client::new(Counting::new(tcp));
+                client.read_response().await?.unwrap();
+                let session = client
+                    .login("u", "p")
+                    .await
+                    .map_err(|(e, _)| anyhow!("{e}"))?;
+                Ok((session, imap::ServerCaps::default()))
+            }
+        };
+
+        let v1 = lanes
+            .with_cmd_caps("a", &(), connect, |c, _| Box::pin(c.ensure_selected("INBOX")))
+            .await
+            .unwrap();
+        assert_eq!(v1, 42);
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+
+        // 45s 窗口内（< 1s）对端发送 FIN 关闭套接字：MSG_PEEK 立即识别 Ok(0) 静默重连，前景命令零报错！
+        drop_first.notify_one();
+        dropped_ack.notified().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let v2 = lanes
+            .with_cmd_caps("a", &(), connect, |c, _| Box::pin(c.force_select("INBOX")))
+            .await
+            .expect("MSG_PEEK 应检出 45s 窗口内的死连接并透明重连");
+        assert_eq!(v2, 42);
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn msg_peek_pending_bytes_escalates_to_noop_without_consuming_stream_bytes() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let push_keepalive = Arc::new(tokio::sync::Notify::new());
+        let pushed_ack = Arc::new(tokio::sync::Notify::new());
+        let push_srv = push_keepalive.clone();
+        let ack_srv = pushed_ack.clone();
+        let noops_seen = Arc::new(AtomicUsize::new(0));
+        let noops_srv = noops_seen.clone();
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let push_notify = push_srv.clone();
+                let ack_notify = ack_srv.clone();
+                let noops = noops_srv.clone();
+                tokio::spawn(async move {
+                    stream.set_nodelay(true).unwrap();
+                    let mut reader = BufReader::new(stream);
+                    let _ = reader
+                        .get_mut()
+                        .write_all(b"* OK [CAPABILITY IMAP4rev1] Ready\r\n")
+                        .await;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        tokio::select! {
+                            _ = push_notify.notified() => {
+                                let _ = reader.get_mut().write_all(b"* OK Still here\r\n").await;
+                                let _ = reader.get_mut().flush().await;
+                                ack_notify.notify_one();
+                            }
+                            res = reader.read_line(&mut line) => {
+                                let Ok(n) = res else { return; };
+                                if n == 0 { return; }
+                                let tag = line.split_whitespace().next().unwrap_or("A1");
+                                if line.contains("LOGIN") {
+                                    let _ = reader.get_mut().write_all(format!("{tag} OK Logged in\r\n").as_bytes()).await;
+                                } else if line.contains("SELECT") {
+                                    let _ = reader.get_mut().write_all(
+                                        format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK [READ-WRITE] Selected\r\n").as_bytes()
+                                    ).await;
+                                } else if line.to_ascii_uppercase().contains("NOOP") {
+                                    noops.fetch_add(1, Ordering::SeqCst);
+                                    let _ = reader.get_mut().write_all(format!("{tag} OK NOOP\r\n").as_bytes()).await;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let lanes: Lanes<Counting<TcpStream>> = Lanes::default();
+        let connects = Arc::new(AtomicUsize::new(0));
+        let connect = || {
+            let connects = connects.clone();
+            async move {
+                connects.fetch_add(1, Ordering::SeqCst);
+                let tcp = TcpStream::connect(addr).await?;
+                tcp.set_nodelay(true)?;
+                let mut client = async_imap::Client::new(Counting::new(tcp));
+                client.read_response().await?.unwrap();
+                let session = client
+                    .login("u", "p")
+                    .await
+                    .map_err(|(e, _)| anyhow!("{e}"))?;
+                Ok((session, imap::ServerCaps::default()))
+            }
+        };
+
+        lanes
+            .with_cmd_caps("a", &(), connect, |c, _| Box::pin(c.ensure_selected("INBOX")))
+            .await
+            .unwrap();
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+        assert_eq!(noops_seen.load(Ordering::SeqCst), 0);
+
+        // 空闲期内服务器主动发来未读保活行 `* OK Still here\r\n`：MSG_PEEK 检出 PendingBytes，不吞字节，升级调一次 NOOP 排空并继续复用原连接！
+        push_keepalive.notify_one();
+        pushed_ack.notified().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let v = lanes
+            .with_cmd_caps("a", &(), connect, |c, _| Box::pin(c.force_select("INBOX")))
+            .await
+            .unwrap();
+        assert_eq!(v, 77);
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "健康保活连接排空后应继续复用而非重连");
+        assert_eq!(noops_seen.load(Ordering::SeqCst), 1, "PendingBytes 应精确升级执行一次 NOOP");
     }
 }
