@@ -8995,11 +8995,15 @@ function stripStyleNoise(editor) {
   for (const el of editor.querySelectorAll("[style]")) {
     if (!el.style?.removeProperty) return;
     for (const prop of [...el.style]) {
-      if (/^(initial|inherit|unset)$/.test(el.style.getPropertyValue(prop).trim())) el.style.removeProperty(prop);
+      const val = el.style.getPropertyValue(prop).trim().toLowerCase();
+      if (/^(initial|inherit|unset)$/.test(val)
+        || (prop === "background-color" && (val === "transparent" || /^rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0(?:\.0+)?\s*\)$/.test(val)))) {
+        el.style.removeProperty(prop);
+      }
     }
-    if (!el.getAttribute("style")) el.removeAttribute("style");
+    if (!el.getAttribute("style")?.trim()) el.removeAttribute("style");
   }
-  for (const span of editor.querySelectorAll("span")) {
+  for (const span of [...editor.querySelectorAll("span")].reverse()) {
     if (!span.attributes.length) span.replaceWith(...span.childNodes);
   }
 }
