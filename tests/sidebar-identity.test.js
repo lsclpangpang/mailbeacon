@@ -186,7 +186,7 @@ test('account colors stay unique after the initial color palette is exhausted', 
   assert.deepEqual(badgeColors(t), original, 'generated colors must remain assigned to the same account');
 });
 
-for (const [state, cls, text] of [['online', '', '已同步 · 实时推送'], ['connecting', 'connecting', '正在同步…'], ['error', 'error', 'personal@example.test 登录失败'], ['offline', 'offline', '网络断开，正在重连…']]) {
+for (const [state, cls, text] of [['online', '', '已同步 · 实时推送'], ['connecting', 'connecting', '正在同步…'], ['error', 'error', '1 个邮箱登录失败'], ['offline', 'partial', '1 个邮箱未连接']]) {
   test(`${state} status preserves its meaning and full account details in the title`, () => {
     const t = setup();
     const detail = 'Very long server detail: '.repeat(20) + '"<&\' END';
@@ -211,4 +211,63 @@ test('settings and sync status share a bottom container after the scrollable nav
   assert.ok(html.indexOf('data-action="settings"') > bottom);
   assert.ok(html.indexOf('class="side-foot"') > bottom);
   assert.equal((html.match(/data-action="settings"/g) || []).length, 1);
+});
+
+test('syncSummary matrix distinguishes partial offline, all offline, single-account failure, mixed errors, and all-POP3 within 10 chars', () => {
+  const t = setup();
+  // 10 accounts: 9 online + 1 offline (real-world Clash missing-proxy scenario)
+  t.S.accounts = Array.from({ length: 10 }, (_, i) => ({
+    id: `acct-${i + 1}`,
+    kind: i >= 6 ? 'gmail' : 'qq',
+    email: i === 9 ? 'li42584450@gmail.com' : `user${i + 1}@example.test`,
+    name: `User ${i + 1}`,
+    receiveProtocol: 'imap',
+  }));
+  t.S.live = Object.fromEntries(t.S.accounts.map((a, i) => [
+    a.id,
+    i === 9
+      ? { state: 'offline', detail: '直连 imap.gmail.com:993 超时（未启用代理）' }
+      : { state: 'online', detail: '实时推送（约 5 分钟兜底检查）' },
+  ]));
+  assert.deepEqual(plain(t.syncSummary()), { cls: 'partial', text: '1 个邮箱未连接' });
+  assert.ok(t.syncSummary().text.length <= 10);
+  t.renderSidebar();
+  assert.match(t.sidebar.innerHTML, /class="dot partial"/);
+  assert.match(t.sidebar.innerHTML, /data-action="repair-account"/);
+  // Tooltip puts abnormal account first and folds 9 healthy accounts
+  const footTitle = t.sidebar.innerHTML.match(/class="side-foot"[^>]*title="([^"]+)"/)?.[1] || '';
+  assert.ok(footTitle.indexOf('li42584450@gmail.com') < footTitle.indexOf('其余 9 个邮箱连接正常'));
+  assert.doesNotMatch(footTitle, /user1@example\.test/);
+  // Per-account status icon appears ONLY on the offline 10th account; online titles stay clean
+  assert.equal((t.sidebar.innerHTML.match(/acct-status-icon/g) || []).length, 1);
+  assert.match(t.sidebar.innerHTML, /acct-status-icon is-offline" role="img" aria-label="未连接"/);
+  assert.match(t.sidebar.innerHTML, /data-switch="acct-1" title="user1@example\.test"/);
+  assert.match(t.sidebar.innerHTML, /data-switch="acct-10" title="li42584450@gmail\.com[\s\S]*?未连接（正在重试）：直连 imap\.gmail\.com:993 超时（未启用代理）"/);
+
+  // 4/10 offline (local proxy closed)
+  for (let i = 6; i < 10; i++) t.S.live[`acct-${i + 1}`] = { state: 'offline', detail: '无法连接本地代理 127.0.0.1:7897' };
+  assert.deepEqual(plain(t.syncSummary()), { cls: 'partial', text: '4 个邮箱未连接' });
+
+  // 10/10 all offline (true network disconnect)
+  for (let i = 0; i < 10; i++) t.S.live[`acct-${i + 1}`] = { state: 'offline', detail: 'Network unreachable' };
+  assert.deepEqual(plain(t.syncSummary()), { cls: 'offline', text: '网络断开，正在重连…' });
+
+  // Mixed error + offline
+  t.S.live['acct-2'] = { state: 'error', detail: '授权码错误' };
+  for (let i = 0; i < 9; i++) if (i !== 1 && i !== 9) t.S.live[`acct-${i + 1}`] = { state: 'online', detail: 'Ready' };
+  assert.deepEqual(plain(t.syncSummary()), { cls: 'error', text: '2 个邮箱连接异常' });
+  assert.ok(t.syncSummary().text.length <= 10);
+
+  // Multiple errors only
+  t.S.live['acct-10'] = { state: 'error', detail: '授权码失效' };
+  assert.deepEqual(plain(t.syncSummary()), { cls: 'error', text: '2 个邮箱登录失败' });
+
+  // Single-account error & offline copy never truncates verb
+  t.S.accounts = [{ id: 'solo', kind: 'gmail', email: 'very.long.address.li42584450@gmail.com', name: 'Solo', receiveProtocol: 'pop3' }];
+  t.S.live = { solo: { state: 'error', detail: 'Auth failed' } };
+  assert.deepEqual(plain(t.syncSummary()), { cls: 'error', text: '邮箱登录失败' });
+  t.S.live = { solo: { state: 'offline', detail: 'Timeout' } };
+  assert.deepEqual(plain(t.syncSummary()), { cls: 'offline', text: '邮箱连接中断' });
+  t.S.live = { solo: { state: 'online', detail: 'POP3 每 120 秒检查一次' } };
+  assert.deepEqual(plain(t.syncSummary()), { cls: '', text: '已同步 · 定时检查' });
 });
