@@ -355,6 +355,60 @@
       return record;
     },
     notify_network_change: () => null,
+    detect_proxy_suggestion: ({ targetHost = null, kind = null, excludeAccountId = null } = {}) => {
+      const k = String(kind || "").trim().toLowerCase();
+      if (["qq", "exmail", "163", "126"].includes(k)) return null;
+      const host = String(targetHost || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+      if (host) {
+        if (!host.includes(".") || host === "localhost" || host === "127.0.0.1" || host === "::1"
+          || host.endsWith(".cn") || host.endsWith(".local")
+          || ["qq.com", "foxmail.com", "163.com", "126.com", "yeah.net", "sina.com", "aliyun.com"].some(d => host === d || host.endsWith("." + d))) {
+          return null;
+        }
+      }
+      const candidates = accounts.filter(a => a.id !== excludeAccountId && a.proxy?.enabled && a.proxy.host && a.proxy.port
+        && !["offline", "error"].includes(window.__mockLive?.[a.id]?.state));
+      if (candidates.length) {
+        const same = candidates.find(a => !a.proxy.hasPassword && ((k && k !== "custom" && a.kind === k) || (host && (a.imapHost || "").toLowerCase() === host)));
+        const donor = same || candidates.find(a => !a.proxy.hasPassword) || candidates[0];
+        const p = donor.proxy;
+        const pKind = p.kind === "http" ? "http" : "socks5";
+        const matchCount = candidates.filter(a => (a.proxy.kind === "http" ? "http" : "socks5") === pKind && a.proxy.host === p.host && a.proxy.port === p.port).length;
+        return {
+          kind: pKind,
+          host: p.host,
+          port: Number(p.port),
+          username: p.username || "",
+          hasPassword: !!p.hasPassword,
+          source: "account",
+          sourceEmail: donor.email || null,
+          matchCount,
+        };
+      }
+      const sys = window.__mockSystemProxy;
+      if (sys?.host && sys?.port) {
+        return {
+          kind: sys.kind === "http" ? "http" : "socks5",
+          host: String(sys.host),
+          port: Number(sys.port),
+          username: String(sys.username || ""),
+          hasPassword: !!sys.hasPassword,
+          source: "system",
+          sourceEmail: null,
+          matchCount: 0,
+        };
+      }
+      return null;
+    },
+    wake_offline_accounts: ({ accountId = null } = {}) => {
+      const liveMap = window.__mockLive || {};
+      let woken = 0;
+      for (const a of accounts) {
+        if (accountId && a.id !== accountId) continue;
+        if (liveMap[a.id]?.state === "offline") woken++;
+      }
+      return woken;
+    },
     list_mail_reminders: ({accountId}={}) => reminders.filter(r=>!accountId||r.accountId===accountId).sort((a,b)=>a.dueAt-b.dueAt),
     set_mail_snooze: ({source,dueAt,id,expectedVersion}) => {
       const mail=exactSource(source);if(dueAt<=Date.now())throw '请选择未来时间';if(['sent','drafts','junk','trash','outbox'].includes(folders[source.accountId].find(f=>f.path===source.folder)?.role))throw '此文件夹不支持稍后处理';
