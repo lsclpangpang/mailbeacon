@@ -282,18 +282,21 @@ pub async fn connect_tcp(
     let target_label = format_host_port(target_host, target_port);
 
     // 阶段 1：TCP 连接代理服务器本身（失败或超时均归为 ProxyError::Unreachable）。
-    let mut stream = timeout(op_timeout, TcpStream::connect((proxy_host.as_str(), proxy.port)))
-        .await
-        .map_err(|_| {
-            anyhow::Error::from(ProxyError::Unreachable(format!(
-                "无法连接本地代理 {proxy_addr_label}（请确认代理软件已启动）"
-            )))
-        })?
-        .map_err(|e| {
-            anyhow::Error::from(ProxyError::Unreachable(format!(
-                "无法连接本地代理 {proxy_addr_label}（请确认代理软件已启动）：{e}"
-            )))
-        })?;
+    let mut stream = timeout(
+        op_timeout,
+        TcpStream::connect((proxy_host.as_str(), proxy.port)),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::Error::from(ProxyError::Unreachable(format!(
+            "无法连接本地代理 {proxy_addr_label}（请确认代理软件已启动）"
+        )))
+    })?
+    .map_err(|e| {
+        anyhow::Error::from(ProxyError::Unreachable(format!(
+            "无法连接本地代理 {proxy_addr_label}（请确认代理软件已启动）：{e}"
+        )))
+    })?;
     let _ = stream.set_nodelay(true);
 
     // 阶段 2：代理握手与 CONNECT 远端目标主机（超时归为 ProxyError::ConnectFailed，避免把节点故障误报为本地代理未启动）。
@@ -1886,10 +1889,16 @@ mod tests {
             .unwrap_err();
             let msg = format!("{err:#}");
             assert!(
-                matches!(err.downcast_ref::<ProxyError>(), Some(ProxyError::ConnectFailed(_))),
+                matches!(
+                    err.downcast_ref::<ProxyError>(),
+                    Some(ProxyError::ConnectFailed(_))
+                ),
                 "stalled upstream CONNECT must be ConnectFailed, got: {err:?}"
             );
-            assert!(msg.contains("imap.gmail.com:993") && msg.contains("超时"), "{msg}");
+            assert!(
+                msg.contains("imap.gmail.com:993") && msg.contains("超时"),
+                "{msg}"
+            );
         }
     }
 
@@ -1899,7 +1908,10 @@ mod tests {
             let err = connect_tcp(None, None, host, port, Duration::from_secs(1))
                 .await
                 .unwrap_err();
-            assert!(is_non_retryable_auth_or_config(&err), "expected non-retryable for {host}:{port}");
+            assert!(
+                is_non_retryable_auth_or_config(&err),
+                "expected non-retryable for {host}:{port}"
+            );
         }
 
         let pop_auth = crate::pop3::AuthFailed::for_test("-ERR [AUTH] bad password");
@@ -1907,7 +1919,9 @@ mod tests {
 
         let bad_dns = rustls_pki_types::ServerName::try_from("bad..host..invalid/path".to_string())
             .unwrap_err();
-        assert!(is_non_retryable_auth_or_config(&anyhow::Error::new(bad_dns)));
+        assert!(is_non_retryable_auth_or_config(&anyhow::Error::new(
+            bad_dns
+        )));
 
         let tls_err = anyhow::Error::new(tokio_rustls::rustls::Error::General(
             "captive portal self-signed cert".into(),

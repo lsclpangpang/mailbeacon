@@ -325,6 +325,7 @@ pub fn should_bypass_proxy(
 }
 
 /// 解析 macOS `/usr/sbin/scutil --proxy` 输出的字典文本。
+#[cfg(any(target_os = "macos", test))]
 pub fn parse_macos_scutil_proxy(output: &str) -> RawSystemProxy {
     let mut raw = RawSystemProxy::default();
     let mut in_exceptions = false;
@@ -408,6 +409,7 @@ pub fn parse_macos_scutil_proxy(output: &str) -> RawSystemProxy {
     raw
 }
 
+#[cfg(any(windows, test))]
 fn parse_host_port_endpoint(raw: &str) -> Option<(Option<&str>, String, u16)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -441,6 +443,7 @@ fn parse_host_port_endpoint(raw: &str) -> Option<(Option<&str>, String, u16)> {
 }
 
 /// 解析 Windows `Internet Settings` 注册表的 `ProxyEnable`、`ProxyServer` 与 `ProxyOverride`。
+#[cfg(any(windows, test))]
 pub fn parse_windows_proxy_settings(
     proxy_enable: bool,
     proxy_server: &str,
@@ -568,9 +571,7 @@ pub fn candidates_from_env(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
-    let exclude_simple = exceptions
-        .iter()
-        .any(|e| e.eq_ignore_ascii_case("<local>"));
+    let exclude_simple = exceptions.iter().any(|e| e.eq_ignore_ascii_case("<local>"));
     if let Some(host) = target_host.filter(|h| !h.trim().is_empty()) {
         if should_bypass_proxy(host, &exceptions, exclude_simple) {
             return Vec::new();
@@ -784,7 +785,9 @@ pub fn rank_online_account_proxies(
         let h = normalize_proxy_host(&a.proxy.host, false)
             .unwrap_or_else(|_| a.proxy.host.trim().to_string())
             .to_ascii_lowercase();
-        *endpoint_counts.entry((a.proxy.kind, h, a.proxy.port)).or_default() += 1;
+        *endpoint_counts
+            .entry((a.proxy.kind, h, a.proxy.port))
+            .or_default() += 1;
     }
 
     let mut ranked: Vec<(u8, usize, usize, ProxySuggestion)> = Vec::new();
@@ -985,7 +988,10 @@ mod tests {
 
     #[test]
     fn domestic_presets_cn_edu_loopback_and_private_targets_never_recommend_proxy() {
-        assert!(should_skip_proxy_for_target(Some("qq"), Some("imap.qq.com")));
+        assert!(should_skip_proxy_for_target(
+            Some("qq"),
+            Some("imap.qq.com")
+        ));
         assert!(should_skip_proxy_for_target(Some("exmail"), None));
         assert!(should_skip_proxy_for_target(Some("163"), None));
         assert!(should_skip_proxy_for_target(Some("126"), None));
@@ -1097,10 +1103,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
 
         let env_map = HashMap::from([
             ("HTTP_PROXY", "http://127.0.0.1:8080".to_string()),
-            (
-                "ALL_PROXY",
-                "socks5h://u:secret@127.0.0.1:1080".to_string(),
-            ),
+            ("ALL_PROXY", "socks5h://u:secret@127.0.0.1:1080".to_string()),
             ("NO_PROXY", ".internal.net,10.0.0.0/8".to_string()),
         ]);
         assert!(
@@ -1136,10 +1139,34 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         };
 
         let accounts = vec![
-            sample_account("g1", "gmail", "one@gmail.com", "imap.gmail.com", clash_cfg.clone()),
-            sample_account("g2", "gmail", "two@gmail.com", "imap.gmail.com", clash_cfg.clone()),
-            sample_account("g3", "gmail", "three@gmail.com", "imap.gmail.com", clash_cfg),
-            sample_account("g_dead", "gmail", "dead@gmail.com", "imap.gmail.com", dead_cfg.clone()),
+            sample_account(
+                "g1",
+                "gmail",
+                "one@gmail.com",
+                "imap.gmail.com",
+                clash_cfg.clone(),
+            ),
+            sample_account(
+                "g2",
+                "gmail",
+                "two@gmail.com",
+                "imap.gmail.com",
+                clash_cfg.clone(),
+            ),
+            sample_account(
+                "g3",
+                "gmail",
+                "three@gmail.com",
+                "imap.gmail.com",
+                clash_cfg,
+            ),
+            sample_account(
+                "g_dead",
+                "gmail",
+                "dead@gmail.com",
+                "imap.gmail.com",
+                dead_cfg.clone(),
+            ),
             sample_account(
                 "g_broken",
                 "gmail",
@@ -1148,11 +1175,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
                 ProxyConfig::default(),
             ),
         ];
-        let online_ids = HashSet::from([
-            "g1".to_string(),
-            "g2".to_string(),
-            "g3".to_string(),
-        ]);
+        let online_ids = HashSet::from(["g1".to_string(), "g2".to_string(), "g3".to_string()]);
 
         let got = detect_suggestion(
             &accounts,

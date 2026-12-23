@@ -710,10 +710,7 @@ fn spawn_legacy_auto_read(app: &AppHandle, source: MessageRef, read_revision: Op
 
 /// 单账号合并后台标已读刷新器：把连续点击邮件产生的 `mail_pending_flags` 合并为批量 `UID STORE`，
 /// 彻底消除 `flags_revision` 互相取消、断网丢失与每封邮件单独派生后台任务的竞态。
-type FlusherSlot = (
-    Arc<tokio::sync::Notify>,
-    Arc<std::sync::atomic::AtomicBool>,
-);
+type FlusherSlot = (Arc<tokio::sync::Notify>, Arc<std::sync::atomic::AtomicBool>);
 
 #[derive(Clone, Default)]
 pub(crate) struct PendingFlagFlusher(Arc<Mutex<std::collections::HashMap<String, FlusherSlot>>>);

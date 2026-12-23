@@ -318,11 +318,7 @@ impl Outbox {
 
     /// 网络恢复、睡眠唤醒或离线重连唤醒时，清除纯瞬态网络故障（`!sending && attempts == 0`）的退避时间戳，
     /// 使已到计划时间的定时邮件能够立即补发，同时严格保持 `attempts > 0`（服务端拒收/待确认）记录不被误触发。
-    pub fn reset_transient_backoff(
-        &self,
-        account_id: Option<&str>,
-        now_ms: i64,
-    ) -> Result<usize> {
+    pub fn reset_transient_backoff(&self, account_id: Option<&str>, now_ms: i64) -> Result<usize> {
         let candidates: Vec<(String, u32)> = self
             .list(account_id)?
             .into_iter()
@@ -505,7 +501,8 @@ mod tests {
     }
 
     #[test]
-    fn reset_transient_backoff_wakes_network_retried_items_without_touching_rejected_or_future_ones() {
+    fn reset_transient_backoff_wakes_network_retried_items_without_touching_rejected_or_future_ones()
+     {
         let (o, _dir) = outbox();
         let transient_it = o.add(item("a", 1000), b"s1", b"d1").unwrap();
         let rejected_it = o.add(item("a", 1000), b"s2", b"d2").unwrap();
@@ -516,8 +513,10 @@ mod tests {
             i.failed_transient_with_wake_grace("代理未响应", 6000);
         })
         .unwrap();
-        o.modify("a", rejected_it.id, |i| i.failed("550 User unknown", 1000, true))
-            .unwrap();
+        o.modify("a", rejected_it.id, |i| {
+            i.failed("550 User unknown", 1000, true)
+        })
+        .unwrap();
         o.modify("a", future_it.id, |i| {
             i.failed_transient_with_wake_grace("断网", 1000);
         })

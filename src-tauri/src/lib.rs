@@ -2086,7 +2086,10 @@ impl AppState {
         for (id, proto) in offline_targets {
             if enforce_cooldown {
                 let mut cd = self.offline_wake_cooldown.lock().unwrap();
-                if cd.get(&id).is_some_and(|last| now.saturating_duration_since(*last) < COOLDOWN) {
+                if cd
+                    .get(&id)
+                    .is_some_and(|last| now.saturating_duration_since(*last) < COOLDOWN)
+                {
                     continue;
                 }
                 cd.insert(id.clone(), now);
@@ -3104,7 +3107,11 @@ async fn remove_account(state: State<'_, AppState>, account_id: String) -> CmdRe
     }
     state.checks.remove(&account_id);
     state.account_wakes.remove(&account_id);
-    state.offline_wake_cooldown.lock().unwrap().remove(&account_id);
+    state
+        .offline_wake_cooldown
+        .lock()
+        .unwrap()
+        .remove(&account_id);
     state.cache_arrivals.stop(&account_id);
     state.pending_flag_flusher.stop(&account_id);
     state.server_caps.lock().unwrap().remove(&account_id);
@@ -5344,9 +5351,7 @@ fn notify_network_change(state: State<'_, AppState>, app: AppHandle) -> CmdResul
         .map(|a| a.id.clone())
         .collect();
     for id in imap_ids {
-        state
-            .pending_flag_flusher
-            .wake_network_recovered(&app, &id);
+        state.pending_flag_flusher.wake_network_recovered(&app, &id);
     }
     Ok(())
 }

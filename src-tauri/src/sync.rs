@@ -2826,7 +2826,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn account_wakes_targets_single_offline_watcher_without_waking_peers_or_spinning_on_close() {
+    async fn account_wakes_targets_single_offline_watcher_without_waking_peers_or_spinning_on_close()
+     {
         let (global_tx, _) = broadcast::channel(4);
         let wakes = AccountWakes::default();
         let tx_online = wakes.register("online_acct");

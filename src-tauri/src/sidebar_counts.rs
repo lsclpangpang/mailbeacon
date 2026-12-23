@@ -1433,9 +1433,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wake_offline_accounts_only_wakes_offline_targets_enforces_cooldown_and_spares_online() {
+    async fn wake_offline_accounts_only_wakes_offline_targets_enforces_cooldown_and_spares_online()
+    {
         let tmp = tempfile::tempdir().unwrap();
-        let state = test_app_state(tmp.path(), &[("online_a", 1), ("offline_b", 1), ("err_c", 1)]);
+        let state = test_app_state(
+            tmp.path(),
+            &[("online_a", 1), ("offline_b", 1), ("err_c", 1)],
+        );
         let mut global_rx = state.wake.subscribe();
         let mut rx_a = state.account_wakes.register("online_a").subscribe();
         let mut rx_b = state.account_wakes.register("offline_b").subscribe();
@@ -1477,10 +1481,16 @@ mod tests {
             epoch_before,
             "must NOT bump global network_epoch"
         );
-        assert!(rx_b.try_recv().is_ok(), "offline_b receiver must receive wake");
+        assert!(
+            rx_b.try_recv().is_ok(),
+            "offline_b receiver must receive wake"
+        );
         assert!(rx_a.try_recv().is_err(), "online_a must NOT be disturbed");
         assert!(rx_c.try_recv().is_err(), "error account must NOT be woken");
-        assert!(global_rx.try_recv().is_err(), "global state.wake must NOT fire");
+        assert!(
+            global_rx.try_recv().is_err(),
+            "global state.wake must NOT fire"
+        );
 
         // 3s 冷却期内重复自动唤醒返回 0（防切窗刷屏风暴）
         assert_eq!(state.wake_offline_accounts_with_app(None, None, true), 0);

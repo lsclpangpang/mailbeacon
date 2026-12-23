@@ -2698,9 +2698,16 @@ mod tests {
             )
             .unwrap();
         let now_ms = 1_700_000_000_000i64;
-        assert!(index.due_pending_flags("acct1", 1, now_ms).unwrap().is_empty());
+        assert!(
+            index
+                .due_pending_flags("acct1", 1, now_ms)
+                .unwrap()
+                .is_empty()
+        );
 
-        let updated = index.reset_pending_flag_backoff("acct1", 1, now_ms).unwrap();
+        let updated = index
+            .reset_pending_flag_backoff("acct1", 1, now_ms)
+            .unwrap();
         assert_eq!(updated, 1);
         let due = index.due_pending_flags("acct1", 1, now_ms).unwrap();
         assert_eq!(due.len(), 1);

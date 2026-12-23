@@ -1785,7 +1785,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cmd_and_reader_lanes_reap_idle_connections_and_active_epoch_sweep_evicts_immediately() {
+    async fn cmd_and_reader_lanes_reap_idle_connections_and_active_epoch_sweep_evicts_immediately()
+    {
         let lanes: Lanes<DuplexStream> = Lanes::default();
         let srv = server();
         let connect = || {
@@ -1825,11 +1826,15 @@ mod tests {
 
         // 验证 bump_network_epoch 主动清扫（无需等待下一次借用即刻释放空闲槽位与 bg 许可）
         lanes
-            .with_cmd_caps("b", &(), connect, |c, _| Box::pin(c.ensure_selected("INBOX")))
+            .with_cmd_caps("b", &(), connect, |c, _| {
+                Box::pin(c.ensure_selected("INBOX"))
+            })
             .await
             .unwrap();
         lanes
-            .with_bg_caps("b", &(), connect, |c, _| Box::pin(c.ensure_selected("INBOX")))
+            .with_bg_caps("b", &(), connect, |c, _| {
+                Box::pin(c.ensure_selected("INBOX"))
+            })
             .await
             .unwrap();
         assert_eq!(
@@ -1987,7 +1992,9 @@ mod tests {
         };
 
         let v1 = lanes
-            .with_cmd_caps("a", &(), connect, |c, _| Box::pin(c.ensure_selected("INBOX")))
+            .with_cmd_caps("a", &(), connect, |c, _| {
+                Box::pin(c.ensure_selected("INBOX"))
+            })
             .await
             .unwrap();
         assert_eq!(v1, 42);
@@ -2081,7 +2088,9 @@ mod tests {
         };
 
         lanes
-            .with_cmd_caps("a", &(), connect, |c, _| Box::pin(c.ensure_selected("INBOX")))
+            .with_cmd_caps("a", &(), connect, |c, _| {
+                Box::pin(c.ensure_selected("INBOX"))
+            })
             .await
             .unwrap();
         assert_eq!(connects.load(Ordering::SeqCst), 1);
@@ -2097,7 +2106,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(v, 77);
-        assert_eq!(connects.load(Ordering::SeqCst), 1, "健康保活连接排空后应继续复用而非重连");
-        assert_eq!(noops_seen.load(Ordering::SeqCst), 1, "PendingBytes 应精确升级执行一次 NOOP");
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            1,
+            "健康保活连接排空后应继续复用而非重连"
+        );
+        assert_eq!(
+            noops_seen.load(Ordering::SeqCst),
+            1,
+            "PendingBytes 应精确升级执行一次 NOOP"
+        );
     }
 }
