@@ -516,7 +516,7 @@ pub(crate) async fn reconnect_account(
         }
     };
     if let Some(account) = fast_candidate
-        && state.wake_offline_accounts_with_app(Some(&app), Some(&account_id), false) > 0
+        && state.wake_offline_accounts_with_app(&app, Some(&account_id), false) > 0
     {
         return Ok(account);
     }

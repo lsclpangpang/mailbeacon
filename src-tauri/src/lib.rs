@@ -2049,11 +2049,12 @@ impl AppState {
 
     /// 仅唤醒当前处于 `offline` 状态的账号（可选按 `account_id` 指定，支持每账号 3s 最小冷却防抖），
     /// 仅回收这些离线账号的通道槽位，绝不触发全局 `self.wake`、绝不踢断健康在线账号的 IMAP `IDLE` 连接。
-    pub(crate) fn wake_offline_accounts_with_app(
+    /// 纯核心路径不引用 `tauri::AppHandle`，避免测试二进制额外拉入 GUI 句柄类型。
+    pub(crate) fn wake_offline_accounts_core(
         &self,
-        app: Option<&AppHandle>,
         account_id: Option<&str>,
         enforce_cooldown: bool,
+        mut on_imap_woken: impl FnMut(&str),
     ) -> usize {
         const COOLDOWN: Duration = Duration::from_secs(3);
         let filter_id = account_id.map(str::trim).filter(|s| !s.is_empty());
@@ -2107,8 +2108,8 @@ impl AppState {
                         pop3.disconnect().await;
                     });
                 }
-            } else if let Some(app) = app {
-                self.pending_flag_flusher.wake_network_recovered(app, &id);
+            } else {
+                on_imap_woken(&id);
             }
             let _ = self.outbox.reset_transient_backoff(Some(&id), now_epoch_ms);
             if self.account_wakes.wake(&id) {
@@ -2122,6 +2123,17 @@ impl AppState {
             self.send_buffer_wake.notify_one();
         }
         woken
+    }
+
+    pub(crate) fn wake_offline_accounts_with_app(
+        &self,
+        app: &AppHandle,
+        account_id: Option<&str>,
+        enforce_cooldown: bool,
+    ) -> usize {
+        self.wake_offline_accounts_core(account_id, enforce_cooldown, |id| {
+            self.pending_flag_flusher.wake_network_recovered(app, id);
+        })
     }
 
     /// Gmail 实时增量同步 `[Gmail]/All Mail`：把连接初始化、INBOX 新信到达、已读/星标变化或手动收取
@@ -5390,7 +5402,7 @@ async fn wake_offline_accounts(
     state: State<'_, AppState>,
     account_id: Option<String>,
 ) -> CmdResult<usize> {
-    Ok(state.wake_offline_accounts_with_app(Some(&app), account_id.as_deref(), true))
+    Ok(state.wake_offline_accounts_with_app(&app, account_id.as_deref(), true))
 }
 
 /// 打开一封邮件（同时标记为已读）

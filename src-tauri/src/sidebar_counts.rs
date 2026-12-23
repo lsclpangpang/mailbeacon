@@ -1474,8 +1474,12 @@ mod tests {
         }
 
         let epoch_before = state.lanes.network_epoch();
-        let woken = state.wake_offline_accounts_with_app(None, None, true);
+        let mut imap_woken = Vec::new();
+        let woken = state.wake_offline_accounts_core(None, true, |id| {
+            imap_woken.push(id.to_string());
+        });
         assert_eq!(woken, 1, "only offline_b should be woken");
+        assert_eq!(imap_woken, vec!["offline_b".to_string()]);
         assert_eq!(
             state.lanes.network_epoch(),
             epoch_before,
@@ -1493,12 +1497,12 @@ mod tests {
         );
 
         // 3s 冷却期内重复自动唤醒返回 0（防切窗刷屏风暴）
-        assert_eq!(state.wake_offline_accounts_with_app(None, None, true), 0);
+        assert_eq!(state.wake_offline_accounts_core(None, true, |_| {}), 0);
         assert!(rx_b.try_recv().is_err());
 
         // 用户显式点重连（enforce_cooldown = false）可立即绕过冷却
         assert_eq!(
-            state.wake_offline_accounts_with_app(None, Some("offline_b"), false),
+            state.wake_offline_accounts_core(Some("offline_b"), false, |_| {}),
             1
         );
         assert!(rx_b.try_recv().is_ok());
