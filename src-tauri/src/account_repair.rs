@@ -305,6 +305,8 @@ pub async fn test(account: &Account, secrets: &AccountSecrets) -> ConnectionTest
 impl crate::AppState {
     async fn stop_account_connections(&self, id: &str) {
         self.checks.remove(id);
+        self.account_wakes.remove(id);
+        self.offline_wake_cooldown.lock().unwrap().remove(id);
         self.cache_arrivals.stop(id);
         let handles = [
             self.watchers.lock().unwrap().remove(id),
@@ -488,6 +490,36 @@ pub(crate) async fn reconnect_account(
     state: tauri::State<'_, crate::AppState>,
     account_id: String,
 ) -> crate::CmdResult<Account> {
+    // 当配置未变且后台 watcher 仍存活并处于 offline 退避/重连态时，优先走无落盘轻量唤醒，
+    // 避免无谓递增 connection_revision 写盘及打断正在进行的全量归档下载。
+    let fast_candidate = {
+        let acct = state.store.lock().unwrap().get(&account_id).cloned();
+        let is_offline = state
+            .live
+            .lock()
+            .unwrap()
+            .get(&account_id)
+            .is_some_and(|l| l.state == "offline");
+        let has_secrets = state.secrets.lock().unwrap().contains_key(&account_id);
+        let watcher_alive = state.watchers.lock().unwrap().contains_key(&account_id)
+            && state.account_wakes.is_listening(&account_id);
+        let has_pending_recovery = state
+            .credentials()
+            .ok()
+            .and_then(|c| c.pending_account_updates().ok())
+            .is_some_and(|rows| rows.iter().any(|(id, _)| id == &account_id));
+        match acct {
+            Some(a) if is_offline && has_secrets && watcher_alive && !has_pending_recovery => {
+                Some(a)
+            }
+            _ => None,
+        }
+    };
+    if let Some(account) = fast_candidate
+        && state.wake_offline_accounts_with_app(&app, Some(&account_id), false) > 0
+    {
+        return Ok(account);
+    }
     update_account_connection(app, state, account_id, Update::default()).await
 }
 

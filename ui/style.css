@@ -26,6 +26,7 @@
   --danger-soft: rgba(220, 38, 38, 0.10);
   --ok: #299764;
   --warn: #d97706;
+  --warn-text: #b45309;
   --warn-soft: rgba(217, 119, 6, 0.12);
   --btn: #ffffff;
   --btn-hover: #f5f6f8;
@@ -71,6 +72,7 @@
     --danger-soft: rgba(239, 68, 68, 0.16);
     --ok: #34d399;
     --warn: #f59e0b;
+    --warn-text: #fbbf24;
     --warn-soft: rgba(245, 158, 11, 0.16);
     --btn: #28282e;
     --btn-hover: #32323a;
@@ -301,7 +303,12 @@ body.resizing-list .list, body.resizing-list .reader { pointer-events: none; }
 .side-foot .sync-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .side-foot .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
 .side-foot .dot.connecting { background: var(--warn); animation: pulse 1.2s ease-in-out infinite; }
+.side-foot .dot.partial { background: var(--warn); }
 .side-foot .dot.offline, .side-foot .dot.error { background: var(--danger); }
+.acct-status-icon { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; }
+.acct-status-icon .i { width: 14px; height: 14px; }
+.nav-item .acct-status-icon.is-error .i, .menu .acct-status-icon.is-error .i { color: var(--danger); }
+.nav-item .acct-status-icon.is-offline .i, .menu .acct-status-icon.is-offline .i { color: var(--warn); }
 @keyframes pulse { 50% { opacity: 0.35; } }
 .icon-btn.spin svg { animation: spin 0.9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
@@ -430,6 +437,9 @@ mark[data-mailbeacon-search-hit] { background: #fde047 !important; color: #1c191
   background: var(--warn-soft);
   border-color: color-mix(in srgb, var(--warn) 25%, transparent);
   color: var(--text);
+}
+.account-list-status {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px 10px; flex-wrap: wrap;
 }
 .list-empty, .empty { padding: 56px 24px; text-align: center; color: var(--text-3); font-size: 13px; line-height: 1.6; }
 .list-more { display: block; margin: 10px auto 16px; padding: 6px 14px; border-radius: 8px; color: var(--text-2); font-size: 12px; cursor: pointer; }
@@ -1044,6 +1054,7 @@ div.compose-body[contenteditable="false"] { opacity: 0.7; }
 .acct-row .meta .n { font-weight: 500; }
 .acct-row .meta .s { font-size: 12px; color: var(--text-2); }
 .acct-row .meta .s.err { color: var(--danger); }
+.acct-row .meta .s.warn { color: var(--warn-text); }
 .account-drag-handle { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 32px; margin-left: -6px; border-radius: 6px; color: var(--text-3); flex: none; cursor: grab; touch-action: none; transition: color 120ms ease, background-color 120ms ease; }
 .account-drag-handle:hover { color: var(--text-2); background: var(--hover); }
 .account-drag-handle:active { cursor: grabbing; }
@@ -1426,6 +1437,9 @@ div.compose-body[contenteditable="false"] { opacity: 0.7; }
 .connection-actions { grid-column: 1 / -1; display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .connection-status { grid-column: 1 / -1; padding: 9px 12px; background: var(--paper); border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; font-size: 12px; }
 .connection-status.err { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 28%, transparent); background: var(--danger-soft); }
+.connection-status.warn { color: var(--text); border-color: color-mix(in srgb, var(--warn) 32%, transparent); background: var(--warn-soft); }
+.proxy-repair-banner { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; padding: 9px 12px; border-radius: 8px; background: var(--warn-soft); border: 1px solid color-mix(in srgb, var(--warn) 32%, transparent); color: var(--text); font-size: 12px; line-height: 1.5; }
+.proxy-suggest-row { grid-column: 2; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12px; color: var(--text-2); margin-top: -2px; }
 
 .side-foot[role="button"] { cursor: pointer; }
 .side-foot[role="button"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

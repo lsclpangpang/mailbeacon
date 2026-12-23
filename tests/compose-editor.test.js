@@ -99,3 +99,101 @@ test('reopening strips only a single wrapper div around the whole body', () => {
   assert.equal(editor.unwrapOuterDiv('  <div>a</div>\n'), 'a');
   assert.equal(editor.unwrapOuterDiv('<p>a</p>'), '<p>a</p>');
 });
+
+test('stripStyleNoise removes Chrome 159 transparent background-color paste noise while preserving real highlights', () => {
+  const fs = require('node:fs');
+  const vm = require('node:vm');
+  const appRaw = fs.readFileSync(require.resolve('../ui/app.js'), 'utf8');
+  const start = appRaw.indexOf('function stripStyleNoise(editor)');
+  assert.ok(start > 0, 'stripStyleNoise must exist in ui/app.js');
+  let depth = 0, end = start;
+  for (let i = appRaw.indexOf('{', start); i < appRaw.length; i++) {
+    if (appRaw[i] === '{') depth++;
+    else if (appRaw[i] === '}' && --depth === 0) { end = i + 1; break; }
+  }
+  const sandbox = vm.createContext({});
+  vm.runInContext(appRaw.slice(start, end) + '\nglobalThis.stripStyleNoise = stripStyleNoise;', sandbox);
+
+  function makeStyle(initialPairs) {
+    const map = new Map(initialPairs);
+    return {
+      map,
+      getPropertyValue: prop => map.get(prop) ?? '',
+      removeProperty(prop) { map.delete(prop); },
+      [Symbol.iterator]() { return [...map.keys()][Symbol.iterator](); },
+      serialize() { return [...map.entries()].map(([k, v]) => `${k}: ${v};`).join(' '); },
+    };
+  }
+
+  function makeEl(tagName, stylePairs = [], children = [], extraAttrs = []) {
+    const style = stylePairs.length ? makeStyle(stylePairs) : null;
+    const attrs = new Map(extraAttrs);
+    if (style) attrs.set('style', style.serialize());
+    const node = {
+      tagName,
+      parent: null,
+      childNodes: [],
+      style: style || {},
+      get attributes() {
+        if (style) {
+          const s = style.serialize();
+          if (s) attrs.set('style', s);
+        }
+        return [...attrs.entries()].map(([name, value]) => ({ name, value }));
+      },
+      getAttribute(name) {
+        if (name === 'style' && style) return style.serialize();
+        return attrs.get(name) ?? null;
+      },
+      removeAttribute(name) {
+        attrs.delete(name);
+      },
+      replaceWith(...replacements) {
+        if (!this.parent) return;
+        const idx = this.parent.childNodes.indexOf(this);
+        if (idx < 0) return;
+        for (const r of replacements) if (r && typeof r === 'object') r.parent = this.parent;
+        this.parent.childNodes.splice(idx, 1, ...replacements);
+      },
+      toHtml() {
+        const inner = this.childNodes.map(c => typeof c === 'string' ? c : c.toHtml()).join('');
+        const attrStr = this.attributes.map(a => ` ${a.name}="${a.value}"`).join('');
+        const tag = this.tagName.toLowerCase();
+        return `<${tag}${attrStr}>${inner}</${tag}>`;
+      },
+    };
+    for (const c of children) {
+      if (c && typeof c === 'object') c.parent = node;
+      node.childNodes.push(c);
+    }
+    return node;
+  }
+
+  const spanTransparent = makeEl('SPAN', [['background-color', 'transparent']], ['粘贴']);
+  const boldTransparent = makeEl('B', [['background-color', 'transparent']], ['内容']);
+  const spanRgbaZero = makeEl('SPAN', [['background-color', 'rgba(0, 0, 0, 0)'], ['color', 'initial']], ['纯文本']);
+  const spanHighlight = makeEl('SPAN', [['background-color', 'rgb(255, 245, 157)'], ['color', 'rgb(192, 0, 0)']], ['高亮']);
+  const spanClassOnly = makeEl('SPAN', [['background-color', 'transparent']], ['带类名'], [['class', 'mention']]);
+  const root = makeEl('DIV', [], [spanTransparent, boldTransparent, spanRgbaZero, spanHighlight, spanClassOnly]);
+
+  function walk(node, matchFn, out = []) {
+    for (const c of node.childNodes) {
+      if (c && typeof c === 'object') {
+        if (matchFn(c)) out.push(c);
+        walk(c, matchFn, out);
+      }
+    }
+    return out;
+  }
+  root.querySelectorAll = sel => {
+    if (sel === '[style]') return walk(root, el => el.attributes.some(a => a.name === 'style'));
+    if (sel === 'span') return walk(root, el => el.tagName === 'SPAN');
+    return [];
+  };
+
+  sandbox.stripStyleNoise(root);
+  assert.equal(
+    root.childNodes.map(c => typeof c === 'string' ? c : c.toHtml()).join(''),
+    '粘贴<b>内容</b>纯文本<span style="background-color: rgb(255, 245, 157); color: rgb(192, 0, 0);">高亮</span><span class="mention">带类名</span>',
+  );
+});

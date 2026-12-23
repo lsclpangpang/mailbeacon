@@ -56,6 +56,12 @@ type TlsIo = TlsStream<TcpStream>;
 
 #[derive(Debug)]
 pub struct AuthFailed(String);
+#[cfg(test)]
+impl AuthFailed {
+    pub(crate) fn for_test(msg: &str) -> Self {
+        Self(msg.to_string())
+    }
+}
 impl std::fmt::Display for AuthFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -120,7 +126,7 @@ impl Pop3 {
         proxy_password: Option<&str>,
     ) -> Result<Self> {
         let host = if account.pop3_host.trim().is_empty() {
-            bail!("未配置 POP3 服务器")
+            return Err(crate::proxy::ProxyError::Config("未配置 POP3 服务器".into()).into());
         } else {
             account.pop3_host.trim()
         };

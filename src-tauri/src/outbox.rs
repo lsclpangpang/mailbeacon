@@ -316,6 +316,29 @@ impl Outbox {
         }
     }
 
+    /// 网络恢复、睡眠唤醒或离线重连唤醒时，清除纯瞬态网络故障（`!sending && attempts == 0`）的退避时间戳，
+    /// 使已到计划时间的定时邮件能够立即补发，同时严格保持 `attempts > 0`（服务端拒收/待确认）记录不被误触发。
+    pub fn reset_transient_backoff(&self, account_id: Option<&str>, now_ms: i64) -> Result<usize> {
+        let candidates: Vec<(String, u32)> = self
+            .list(account_id)?
+            .into_iter()
+            .filter(|i| !i.sending && i.attempts == 0 && i.next_try > now_ms)
+            .map(|i| (i.account_id, i.id))
+            .collect();
+        let mut reset = 0usize;
+        for (acct, id) in candidates {
+            if let Ok(updated) = self.modify(&acct, id, |i| {
+                if !i.sending && i.attempts == 0 && i.next_try > now_ms {
+                    i.next_try = now_ms;
+                }
+            }) && updated.next_try <= now_ms
+            {
+                reset += 1;
+            }
+        }
+        Ok(reset)
+    }
+
     pub fn remove_account(&self, account_id: &str) {
         let _guard = self.lock.lock().unwrap();
         if let Ok(dir) = self.account_dir(account_id) {
@@ -475,6 +498,40 @@ mod tests {
         assert_eq!(o.list(Some("a")).unwrap().len(), 1, "坏文件跳过");
         o.remove_account("a");
         assert!(o.list(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reset_transient_backoff_wakes_network_retried_items_without_touching_rejected_or_future_ones()
+     {
+        let (o, _dir) = outbox();
+        let transient_it = o.add(item("a", 1000), b"s1", b"d1").unwrap();
+        let rejected_it = o.add(item("a", 1000), b"s2", b"d2").unwrap();
+        let future_it = o.add(item("a", 90_000), b"s3", b"d3").unwrap();
+
+        o.modify("a", transient_it.id, |i| {
+            i.failed_transient_with_wake_grace("代理未响应", 1000);
+            i.failed_transient_with_wake_grace("代理未响应", 6000);
+        })
+        .unwrap();
+        o.modify("a", rejected_it.id, |i| {
+            i.failed("550 User unknown", 1000, true)
+        })
+        .unwrap();
+        o.modify("a", future_it.id, |i| {
+            i.failed_transient_with_wake_grace("断网", 1000);
+        })
+        .unwrap();
+
+        assert!(o.due(7000).unwrap().is_empty(), "退避期内默认未到期");
+        let reset = o.reset_transient_backoff(Some("a"), 7000).unwrap();
+        assert_eq!(reset, 1);
+
+        let due_ids: Vec<u32> = o.due(7000).unwrap().into_iter().map(|i| i.id).collect();
+        assert_eq!(
+            due_ids,
+            vec![transient_it.id],
+            "仅已到计划时间的瞬态失败项立即恢复到期，服务端拒收项与未到点项保持原状"
+        );
     }
 }
 

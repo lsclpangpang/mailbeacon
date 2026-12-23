@@ -1452,16 +1452,16 @@ pub async fn watch(app: AppHandle, id: String) {
                         format!("自动下载已暂停：{error}"),
                     );
                 }
-                Err(error)
-                    if error.is::<imap::AuthFailed>() || crate::proxy::is_auth_failed(&error) =>
-                {
+                Err(error) if crate::proxy::is_non_retryable_auth_or_config(&error) => {
                     session = None;
                     blocked_revision = Some(settings.revision);
                     retry_backoff.reset();
                     let detail = if crate::proxy::is_auth_failed(&error) {
                         format!("代理认证失败，自动下载已暂停：{error:#}")
-                    } else {
+                    } else if error.chain().any(|c| c.is::<imap::AuthFailed>()) {
                         "邮箱认证失败，自动下载已暂停；请检查授权码并重新添加账号".into()
+                    } else {
+                        format!("连接配置无效，自动下载已暂停：{error:#}")
                     };
                     emit_status(&app, &id, settings.revision, "error", detail);
                 }

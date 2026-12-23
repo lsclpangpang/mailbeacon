@@ -67,6 +67,7 @@ const ICON = {
   shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
   userPlus: '<path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><path d="M20 8v6M23 11h-6"/>',
   grip: '<circle cx="9" cy="6" r="1.15" fill="currentColor" stroke="none"/><circle cx="15" cy="6" r="1.15" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="9" cy="18" r="1.15" fill="currentColor" stroke="none"/><circle cx="15" cy="18" r="1.15" fill="currentColor" stroke="none"/>',
+  alert: '<path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/>',
 };
 const icon = (name, cls = "") => `<svg class="i ${cls}" viewBox="0 0 24 24">${ICON[name]}</svg>`;
 
@@ -236,6 +237,10 @@ let backendVisibilityEventSeen = false;
 let wakingFromBackend = false;
 let wakingTimer = null;
 let hiddenIdleTrimTimer = null;
+const OFFLINE_WAKE_DEBOUNCE_MS = 3000;
+const OFFLINE_WAKE_MIN_INTERVAL_MS = 5000;
+let offlineWakeTimer = null;
+let lastOfflineWakeAt = 0;
 let wasWindowSuspended = false;
 let renderRafId = 0;
 const activeImagePollers = new Set();
@@ -593,6 +598,38 @@ function flushDeferredSidebarCounts() {
   sidebarCountsTimer = setTimeout(refreshSidebarCounts, 150);
 }
 
+function hasOfflineAccounts() {
+  return S.accounts.some((a) => S.live[a.id]?.state === "offline");
+}
+
+function cancelOfflineWakeSchedule() {
+  if (offlineWakeTimer != null) {
+    clearTimeout(offlineWakeTimer);
+    offlineWakeTimer = null;
+  }
+}
+
+function scheduleOfflineAccountsWake() {
+  if (isWindowSuspended() || !hasOfflineAccounts()) {
+    cancelOfflineWakeSchedule();
+    return;
+  }
+  cancelOfflineWakeSchedule();
+  if (typeof setTimeout !== "function") return;
+  const now = Date.now();
+  const elapsed = now - lastOfflineWakeAt;
+  const wait = lastOfflineWakeAt > 0 && elapsed < OFFLINE_WAKE_MIN_INTERVAL_MS
+    ? Math.max(OFFLINE_WAKE_DEBOUNCE_MS, OFFLINE_WAKE_MIN_INTERVAL_MS - elapsed)
+    : OFFLINE_WAKE_DEBOUNCE_MS;
+  offlineWakeTimer = setTimeout(() => {
+    offlineWakeTimer = null;
+    if (isWindowSuspended() || !hasOfflineAccounts()) return;
+    lastOfflineWakeAt = Date.now();
+    invoke("wake_offline_accounts", {}).catch(() => {});
+  }, wait);
+  offlineWakeTimer?.unref?.();
+}
+
 function onEnterWindowSuspended() {
   if (renderRafId) {
     cancelScheduledRender();
@@ -621,6 +658,7 @@ function onEnterWindowSuspended() {
     suspendDirty.nativeMenu = true;
   }
   for (const poller of [...activeImagePollers]) poller.pause();
+  cancelOfflineWakeSchedule();
   armHiddenIdleTrimTimer();
 }
 
@@ -672,6 +710,7 @@ function onExitWindowSuspended() {
   }
   if (needPreviews) loadVisiblePreviews();
   if (needImagePolls) resumeActiveImagePollers();
+  scheduleOfflineAccountsWake();
 }
 
 function syncWindowSuspensionState({ forceDataset = false } = {}) {
@@ -3020,21 +3059,36 @@ function onMailEvent(ev) {
   const live = (S.live[a] ||= { state: "connecting", detail: "", unread: null });
   live.receiveEpoch = configured?.receiveEpoch ?? 1;
   switch (ev.type) {
-    case "status":
+    case "status": {
       if (ev.state === "online") scheduleSidebarCounts({ accountId: a, remote: true });
       if (ev.state === "connecting" || (ev.state === "online" && live.state !== "online")) {
         for (const id of S.removed) if (id.startsWith(a + "|")) S.removed.delete(id);
       }
       live.state = ev.state;
       live.detail = ev.detail;
+      if (!hasOfflineAccounts()) cancelOfflineWakeSchedule();
       const repair = [...(document.querySelectorAll?.('.account-repair-form') || [])].find(form => form.dataset.accountRepair === a);
       if (repair?.dataset.awaitConnection === 'true') {
         const status = $('.connection-status', repair);
-        status.textContent = ev.state === 'online' ? '收信连接已恢复；发信状态请用“检测收发信”确认。' : ev.state === 'connecting' ? '设置已保存，正在重新连接…' : `设置已保存，连接仍失败：${ev.detail || ev.state}`;
-        status.hidden = false;
+        if (status) {
+          status.textContent = ev.state === 'online' ? '收信连接已恢复；发信状态请用“检测收发信”确认。' : ev.state === 'connecting' ? '设置已保存，正在重新连接…' : `设置已保存，连接仍失败：${ev.detail || ev.state}`;
+          status.classList?.toggle?.('err', ev.state === 'error');
+          status.classList?.toggle?.('warn', ev.state === 'offline');
+          status.hidden = false;
+        }
+        if (ev.state === 'online') hideRepairProxyBanner(repair);
+      } else if (repair && repair.dataset.dirty !== 'true') {
+        syncRepairInitialStatus(repair, configured, live);
+        if (ev.state === 'offline' && !configured?.proxy?.enabled) {
+          refreshRepairProxySuggestion(a, repair);
+        } else if (ev.state === 'online') {
+          hideRepairProxyBanner(repair);
+        }
       }
+      renderSettingsAccounts(a);
       if (ev.state === "online" && !S.folders[a]) loadFolders(a);
       break;
+    }
     case "inbox": {
       if (Number.isSafeInteger(ev.flagsRevision)) live.unreadRevision = Math.max(live.unreadRevision || 0, ev.flagsRevision);
       // 首屏只有最新 100 封（服务器分页的第一页）：保留已经从本地索引导入的
@@ -3389,14 +3443,79 @@ function render() {
 }
 
 function syncSummary() {
-  const states = S.accounts.map((a) => S.live[a.id]?.state || "connecting");
-  if (states.includes("error")) {
-    const bad = S.accounts.find((a) => S.live[a.id]?.state === "error");
-    return { cls: "error", text: `${bad.email} 登录失败` };
+  const N = S.accounts.length;
+  if (!N) return { cls: "connecting", text: "正在同步…" };
+  let E = 0, O = 0, C = 0;
+  for (const a of S.accounts) {
+    const st = S.live[a.id]?.state || "connecting";
+    if (st === "error") E++;
+    else if (st === "offline") O++;
+    else if (st === "connecting") C++;
   }
-  if (states.includes("offline")) return { cls: "offline", text: "网络断开，正在重连…" };
-  if (states.includes("connecting")) return { cls: "connecting", text: "正在同步…" };
-  return { cls: "", text: "已同步 · 实时推送" };
+  if (E >= 1 && O >= 1) return { cls: "error", text: `${E + O} 个邮箱连接异常` };
+  if (E >= 1) return { cls: "error", text: N === 1 ? "邮箱登录失败" : `${E} 个邮箱登录失败` };
+  if (O === N) {
+    const hostOnline = typeof navigator === "undefined" || navigator.onLine !== false;
+    return { cls: "offline", text: N === 1 && hostOnline ? "邮箱连接中断" : "网络断开，正在重连…" };
+  }
+  if (O >= 1) return { cls: "partial", text: `${O} 个邮箱未连接` };
+  if (C >= 1) return { cls: "connecting", text: "正在同步…" };
+  const allPop3 = S.accounts.every((a) => a.receiveProtocol === "pop3");
+  return { cls: "", text: allPop3 ? "已同步 · 定时检查" : "已同步 · 实时推送" };
+}
+
+function accountLiveStateRank(state) {
+  if (state === "error") return 0;
+  if (state === "offline") return 1;
+  if (state === "connecting") return 2;
+  return 3;
+}
+
+function syncTooltipText(sync) {
+  const formatLine = (x) => {
+    const l = S.live[x.id];
+    const fallback = { error: "登录失败", offline: "未连接，正在重试", connecting: "正在连接…", online: "已连接" }[l?.state] || l?.state || "";
+    return `${x.email}：${l?.detail || fallback}`;
+  };
+  const indexed = S.accounts.map((acct, idx) => ({
+    acct,
+    idx,
+    state: S.live[acct.id]?.state || "connecting",
+  }));
+  indexed.sort((a, b) => accountLiveStateRank(a.state) - accountLiveStateRank(b.state) || a.idx - b.idx);
+  if (S.accounts.length > 3) {
+    const nonOnline = indexed.filter((item) => item.state !== "online");
+    const onlineCount = S.accounts.length - nonOnline.length;
+    if (nonOnline.length > 0 && onlineCount > 0) {
+      return [sync.text, ...nonOnline.map((item) => formatLine(item.acct)), `其余 ${onlineCount} 个邮箱连接正常`].join("\n");
+    }
+  }
+  return [sync.text, ...indexed.map((item) => formatLine(item.acct))].join("\n");
+}
+
+function accountStatusIconHtml(accountId) {
+  if (!accountId) return "";
+  const st = S.live[accountId]?.state;
+  if (st === "error") return `<span class="acct-status-icon is-error" role="img" aria-label="登录失败">${icon("alert")}</span>`;
+  if (st === "offline") return `<span class="acct-status-icon is-offline" role="img" aria-label="未连接">${icon("junk")}</span>`;
+  return "";
+}
+
+function accountNavTitle(acct) {
+  if (!acct) return "";
+  const l = S.live[acct.id];
+  const detail = String(l?.detail || "").trim();
+  if (l?.state === "error") return `${acct.email}\n登录失败${detail ? `：${detail}` : ""}`;
+  if (l?.state === "offline") return `${acct.email}\n未连接（正在重试）${detail ? `：${detail}` : ""}`;
+  return acct.email;
+}
+
+function createFolderTargetAccount() {
+  if (window.MailBeaconNativeMenu?.createFolderAccount) {
+    return window.MailBeaconNativeMenu.createFolderAccount(S);
+  }
+  const candidates = S.acct === "all" ? S.accounts : S.accounts.filter((a) => a.id === S.acct);
+  return candidates.find((a) => a.receiveProtocol !== "pop3" && !["offline", "error", "connecting"].includes(S.live[a.id]?.state)) || null;
 }
 
 function navItem(label, iconName, active, attrs, count) {
@@ -3444,7 +3563,7 @@ function renderSidebar() {
   let more = "";
   if (all) {
     more = `<div class="side-label">邮箱</div>` + S.accounts.map((x) =>
-      `<button class="nav-item account-nav" data-switch="${esc(x.id)}" title="${esc(x.email)}">${accountBadge(x, "sm")}<span class="label">${esc(x.email)}</span>${S.live[x.id]?.unread ? `<span class="count">${S.live[x.id].unread}</span>` : ""}</button>`).join("");
+      `<button class="nav-item account-nav" data-switch="${esc(x.id)}" title="${esc(accountNavTitle(x))}">${accountBadge(x, "sm")}<span class="label">${esc(x.email)}</span>${accountStatusIconHtml(x.id)}${S.live[x.id]?.unread ? `<span class="count">${S.live[x.id].unread}</span>` : ""}</button>`).join("");
   } else {
     const folders = S.folders[S.acct] || [];
     for (const role of ["drafts", "sent", "all", "archive", "junk", "trash"]) {
@@ -3457,7 +3576,8 @@ function renderSidebar() {
     ];
     more = others.map((f) => navItem(f.name, ROLE_ICON[f.role] || "folder", S.folder === f.path, `data-go="${esc(f.path)}"`, countFor(f.path))).join("");
   }
-  const folderHeading = `<div class="side-label folder-label"><span>文件夹</span><button class="icon-btn" data-action="create-folder" title="新建文件夹" aria-label="新建文件夹">${icon("plus")}</button></div>`;
+  const canCreateFolder = !!createFolderTargetAccount();
+  const folderHeading = `<div class="side-label folder-label"><span>文件夹</span><button class="icon-btn" data-action="create-folder" title="新建文件夹" aria-label="新建文件夹"${canCreateFolder ? "" : " disabled"}>${icon("plus")}</button></div>`;
   more = all ? more + folderHeading : folderHeading + more;
 
   const sync = syncSummary();
@@ -3479,7 +3599,7 @@ function renderSidebar() {
     <div class="side-bottom">
       ${navItem("设置", "sliders", false, 'data-action="settings"')}
       <button class="icon-btn side-shortcuts-btn" type="button" data-action="shortcuts" title="键盘快捷键 (?)" aria-label="键盘快捷键 (?)">${icon("help")}</button>
-      <div class="side-foot" ${sync.cls === "error" || sync.cls === "offline" ? 'role="button" tabindex="0" data-action="repair-account" aria-label="修复账户连接"' : ''} title="${esc([sync.text, ...S.accounts.map((x) => `${x.email}：${S.live[x.id]?.detail || S.live[x.id]?.state || ""}`)].join("\n"))}">
+      <div class="side-foot" ${["error", "offline", "partial"].includes(sync.cls) ? 'role="button" tabindex="0" data-action="repair-account" aria-label="修复账户连接"' : ''} title="${esc(syncTooltipText(sync))}">
         <span class="dot ${sync.cls}"></span><span class="sync-text">${esc(sync.text)}</span>
       </div>
     </div>`;
@@ -3487,6 +3607,17 @@ function renderSidebar() {
   if (sidebarEl._lastHtml === sidebarHtml && hasSidebarDom) return;
   sidebarEl._lastHtml = sidebarHtml;
   sidebarEl.innerHTML = sidebarHtml;
+}
+
+function singleAccountListStatusMarkup() {
+  if (!S.acct || S.acct === "all" || !account(S.acct)) return "";
+  const l = S.live[S.acct];
+  if (!l || !["error", "offline"].includes(l.state)) return "";
+  const detail = String(l.detail || "").trim();
+  if (l.state === "error") {
+    return `<div class="list-note err account-list-status" role="status"><span>当前邮箱登录失败${detail ? `：${esc(detail)}` : ""}</span><button class="link" type="button" data-action="repair-account" data-account-id="${esc(S.acct)}">连接设置</button></div>`;
+  }
+  return `<div class="list-note warn account-list-status" role="status"><span>当前邮箱未连接${detail ? `（${esc(detail)}）` : ""}，正在后台重连</span><button class="link" type="button" data-action="repair-account" data-account-id="${esc(S.acct)}">连接设置</button></div>`;
 }
 
 /** 列表顶部的筛选：全部、未读、红旗、附件、@我（只在已加载的邮件里筛选）。 */
@@ -3731,6 +3862,7 @@ function renderList() {
   const titleText = folderTitle();
   const searchControlsHtml = searchControls();
   const searchNoticeHtml = isSearchActive ? searchNotice() : "";
+  const singleAcctStatusHtml = isSearchActive ? "" : singleAccountListStatusMarkup();
   const bulkBarHtml = bulkBar();
 
   // 记住原来的滚动位置和可视高度，长列表按它算出这次要渲染的行
@@ -3819,6 +3951,7 @@ function renderList() {
     accountsSig,
     searchControlsHtml,
     searchNoticeHtml,
+    singleAcctStatusHtml,
     bulkBarHtml,
   ].join("\x1d");
   const windowSig = units ? computeListWindowSig(units, winStart, winEnd, !!grouped, multi) : "";
@@ -3888,7 +4021,7 @@ function renderList() {
   const focusedData = listFocused ? { ...focused.dataset } : null;
   const searchCaret = listFocused && typeof focused.selectionStart === "number" ? [focused.selectionStart,focused.selectionEnd] : null;
   const advancedOpen = $(".search-controls details",list)?.open;
-  const content = `${searchControlsHtml}${filters}${!isSearchActive && incomplete ? '<div class="list-note">已显示本地邮件，历史邮件将在后台补齐</div>' : ""}${searchNoticeHtml}${visibleListPending ? `<button class="list-updates" data-action="merge-list">收到 ${visibleListPending} 封新邮件 · 点击查看</button>` : ""}${bulkBarHtml}<div class="rows${S.batchMode?" selection-mode":""}" tabindex="-1">${body}</div>`;
+  const content = `${searchControlsHtml}${filters}${singleAcctStatusHtml}${!isSearchActive && incomplete ? '<div class="list-note">已显示本地邮件，历史邮件将在后台补齐</div>' : ""}${searchNoticeHtml}${visibleListPending ? `<button class="list-updates" data-action="merge-list">收到 ${visibleListPending} 封新邮件 · 点击查看</button>` : ""}${bulkBarHtml}<div class="rows${S.batchMode?" selection-mode":""}" tabindex="-1">${body}</div>`;
   if (searchHead) {
     // 搜索返回、收信和索引更新都可能在选字时重绘。输入框必须始终留在
     // 文档中；移走再放回或重写 value/选区也会打断原生输入法。
@@ -4439,7 +4572,8 @@ function renderReader() {
   const receiptHtml = v && !v.partial && !v.localOnly ? receiptBar(v, m, role) : "";
   const outboxHtml = v ? outboxBar(m, role) : "";
   const extra = `${receiptHtml}${outboxHtml}`;
-  const sig = `${extra}|${key(key(m.accountId, m.folder), m.uid)}|${v ? (v.partial ? "p" : "v") : ""}|${S.msgError}|${S.showImages.size}|${canShowRemoteImages(m, v) ? 1 : 0}|${m.flagged}|${idx}|${items.length}|${role}|${moving}|${strip}|${v?.localOnly}|${v?.syncing}|${v?.syncError}|${v?.downloadDeferred}|${v?.downloadError}|${pendingFlag?.action}|${pendingFlag?.value}`;
+  const readerAcctAbnormal = ["error", "offline"].includes(S.live[m.accountId]?.state) ? S.live[m.accountId].state : "";
+  const sig = `${extra}|${key(key(m.accountId, m.folder), m.uid)}|${v ? (v.partial ? "p" : "v") : ""}|${S.msgError}|${S.showImages.size}|${canShowRemoteImages(m, v) ? 1 : 0}|${m.flagged}|${idx}|${items.length}|${role}|${moving}|${strip}|${v?.localOnly}|${v?.syncing}|${v?.syncError}|${v?.downloadDeferred}|${v?.downloadError}|${pendingFlag?.action}|${pendingFlag?.value}|${readerAcctAbnormal}`;
   if (r.dataset.sig === sig) {
     // 文件夹可能在正文之后才加载完成；更新按钮状态时保留正文和滚动位置。
     const archiveButton = $('[data-action="archive"]', r);
@@ -4494,7 +4628,7 @@ function renderReader() {
     ].filter(Boolean).join("　");
     const showImg = canShowRemoteImages(m, v);
     const imgBar = remoteImageBarMarkup(v, m, showImg)
-      + (v.localOnly && !v.syncing ? `<div class="img-bar offline-bar" role="status" title="${esc(v.syncError || "连接邮箱后可同步邮件状态")}；删除、移动暂不可用，仍可尝试同步标记、回复并保存草稿"><span>邮件状态未同步</span><button data-action="retry">重新连接</button></div>` : "")
+      + (v.localOnly && !v.syncing ? `<div class="img-bar offline-bar" role="status" title="${esc(v.syncError || "连接邮箱后可同步邮件状态")}；删除、移动暂不可用，仍可尝试同步标记、回复并保存草稿"><span>邮件状态未同步</span><span class="img-bar-actions">${readerAcctAbnormal ? `<button class="link" type="button" data-action="repair-account" data-account-id="${esc(m.accountId)}">连接设置</button>` : ""}<button data-action="retry">重新连接</button></span></div>` : "")
       + receiptHtml + outboxHtml
       + (v.partial ? `<div class="partial-bar" role="status"${v.downloadError ? ` title="${esc(v.downloadError)}"` : ""}>${icon("clock")}${v.downloadError
         ? '<span>图片和附件下载失败，正文仍可阅读</span><button class="secondary" data-action="download-full">重试下载</button>'
@@ -4800,20 +4934,21 @@ function openImageViewer(img, doc, accountId = null, returnFocusEl = null) {
   if (!img) return false;
   const src = String(img.currentSrc || img.src || "").trim();
   if (!src || /^cid:/i.test(src)) return false;
+  const resolvedAccountId = accountId || S.sel?.accountId || (S.acct && S.acct !== "all" ? S.acct : null) || null;
   if (window.MailImageLightbox?.open) {
     const list = collectFrameImages(doc);
     const idx = Math.max(0, list.findIndex((item) => item.el === img || item.src === src));
     window.MailImageLightbox.open({
       images: list.length ? list.map(({ src: s, alt, name }) => ({ src: s, alt, name })) : [{ src, alt: img.alt || "", name: suggestedImageName(src) }],
       index: idx,
-      accountId: accountId || null,
+      accountId: resolvedAccountId,
       invoke,
       toast,
       returnFocusEl,
     });
     return true;
   }
-  invoke("open_inline_image", accountId ? { src, accountId } : { src }).catch(fail);
+  invoke("open_inline_image", resolvedAccountId ? { src, accountId: resolvedAccountId } : { src }).catch(fail);
   return true;
 }
 
@@ -7377,7 +7512,7 @@ function showMenu(anchor, entries, point = null) {
     menu.id = `action-menu-${depth}`;
     menu.innerHTML = items.map((e, i) => {
       if (e === "-") return '<div class="sep" role="separator"></div>';
-      if (e.account !== undefined) return `<button role="menuitemradio" aria-checked="${!!e.check}" class="account-choice ${e.check ? "is-selected" : ""}" tabindex="-1" data-mi="${i}" title="${esc(e.label)}">${accountBadge(e.account, "sm")}<span class="account-choice-label">${esc(e.label)}</span><span class="check" aria-hidden="true">${e.check ? icon("check") : ""}</span></button>`;
+      if (e.account !== undefined) return `<button role="menuitemradio" aria-checked="${!!e.check}" class="account-choice ${e.check ? "is-selected" : ""}" tabindex="-1" data-mi="${i}" title="${esc(e.account ? accountNavTitle(e.account) : e.label)}">${accountBadge(e.account, "sm")}<span class="account-choice-label">${esc(e.label)}</span>${e.account ? accountStatusIconHtml(e.account.id) : ""}<span class="check" aria-hidden="true">${e.check ? icon("check") : ""}</span></button>`;
       const children = !!e.children?.length;
       const image = safeAppIcon(e.image);
       const glyph = e.icon === "app" && !children
@@ -7734,13 +7869,23 @@ function accountMenu(anchor) {
 function openCreateFolder(source = null, preferredAccount = null) {
   hideReaderHint({ immediate: true });
   const moving = source ? { ...MS().source({ ...findMsg(source), ...source }), localOnly: localReadOnly(source) } : null;
-  const selectedAccount = moving?.accountId || preferredAccount || (S.acct !== "all" ? S.acct : S.accounts[0]?.id);
+  const imapAccounts = S.accounts.filter((a) => a.receiveProtocol !== "pop3");
+  if (!imapAccounts.length) {
+    toast("POP3 账户不支持新建服务器文件夹", true);
+    return;
+  }
+  const hasImap = (id) => !!id && imapAccounts.some((a) => a.id === id);
+  const onlineDefault = createFolderTargetAccount()?.id;
+  const selectedAccount = (hasImap(moving?.accountId) && moving.accountId)
+    || (hasImap(preferredAccount) && preferredAccount)
+    || (hasImap(onlineDefault) && onlineDefault)
+    || (S.acct !== "all" && hasImap(S.acct) ? S.acct : imapAccounts[0].id);
   if (!selectedAccount) return;
   $("#overlay").innerHTML = `<div class="scrim" role="dialog" aria-modal="true" aria-labelledby="folder-title"><div class="sheet folder-sheet">
     <div class="sheet-head"><h3 id="folder-title">${moving ? "新建文件夹并移动邮件" : "新建文件夹"}</h3><button class="icon-btn" data-action="overlay-close" aria-label="关闭">${icon("x")}</button></div>
     <form id="folder-form" class="folder-form">
       <label for="folder-account">邮箱</label>
-      <select id="folder-account" ${moving || S.accounts.length === 1 ? "disabled" : ""}>${S.accounts.map((a) => `<option value="${esc(a.id)}" ${a.id === selectedAccount ? "selected" : ""}>${esc(a.email)}</option>`).join("")}</select>
+      <select id="folder-account" ${moving || imapAccounts.length === 1 ? "disabled" : ""}>${imapAccounts.map((a) => `<option value="${esc(a.id)}" ${a.id === selectedAccount ? "selected" : ""}>${esc(a.email)}</option>`).join("")}</select>
       <label for="folder-name">文件夹名称</label><input id="folder-name" placeholder="例如：工作资料" maxlength="255" required autocomplete="off">
       ${moving ? `<p class="hint">将移动「${esc(findMsg(moving)?.subject || "当前邮件")}」</p>` : ""}
       <p class="folder-error" role="alert" hidden></p>
@@ -8850,11 +8995,15 @@ function stripStyleNoise(editor) {
   for (const el of editor.querySelectorAll("[style]")) {
     if (!el.style?.removeProperty) return;
     for (const prop of [...el.style]) {
-      if (/^(initial|inherit|unset)$/.test(el.style.getPropertyValue(prop).trim())) el.style.removeProperty(prop);
+      const val = el.style.getPropertyValue(prop).trim().toLowerCase();
+      if (/^(initial|inherit|unset)$/.test(val)
+        || (prop === "background-color" && (val === "transparent" || /^rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0(?:\.0+)?\s*\)$/.test(val)))) {
+        el.style.removeProperty(prop);
+      }
     }
-    if (!el.getAttribute("style")) el.removeAttribute("style");
+    if (!el.getAttribute("style")?.trim()) el.removeAttribute("style");
   }
-  for (const span of editor.querySelectorAll("span")) {
+  for (const span of [...editor.querySelectorAll("span")].reverse()) {
     if (!span.attributes.length) span.replaceWith(...span.childNodes);
   }
 }
@@ -9065,7 +9214,7 @@ function mountComposeQuote(sheet) {
   sheet._quoteImageAbort?.abort?.();
   sheet._quoteImageAbort = createFrameAbortController();
   const quoteAbort = sheet._quoteImageAbort;
-  const quoteAccountId = sheet._quoteSource?.accountId || $("#c-from", sheet)?.value || sheet.dataset?.from || null;
+  const quoteAccountId = sheet._quoteSource?.accountId || sheet._replySource?.accountId || sheet._originalDraft?.accountId || sheet._initialDraft?.accountId || $("#c-from", sheet)?.value || sheet.dataset?.from || S.sel?.accountId || null;
   const initialDoc = frame.contentDocument;
   let notifyFrameLoaded = null;
   bindFrameLifecycle(frame, initialDoc, {
@@ -9540,11 +9689,161 @@ async function sendCompose({ allowEmptySubject = false, allowMissingAttachment =
 
 let formKind = "qq";
 let formReceiveProtocol = "imap";
+let lastDetectedProxySuggestion = null;
+let acctProxyProbeSeq = 0;
+let acctEmailProbeTimer = null;
+
+const DOMESTIC_ACCOUNT_KINDS = new Set(["qq", "exmail", "163", "126"]);
+const DOMESTIC_MAIL_DOMAINS = new Set([
+  "qq.com", "foxmail.com", "vip.qq.com", "exmail.qq.com",
+  "163.com", "126.com", "yeah.net", "188.com",
+  "sina.com", "sina.cn", "sohu.com", "aliyun.com",
+  "139.com", "189.cn", "wo.cn",
+]);
+const EMAIL_DOMAIN_TO_KIND = {
+  "gmail.com": "gmail",
+  "googlemail.com": "gmail",
+  "qq.com": "qq",
+  "foxmail.com": "qq",
+  "vip.qq.com": "qq",
+  "163.com": "163",
+  "126.com": "126",
+};
+const CUSTOM_OVERSEAS_PRESETS = {
+  "outlook.com": { label: "Outlook", imapHost: "imap-mail.outlook.com", imapPort: 993, pop3Host: "outlook.office365.com", pop3Port: 995, smtpHost: "smtp-mail.outlook.com", smtpPort: 587 },
+  "hotmail.com": { label: "Outlook", imapHost: "imap-mail.outlook.com", imapPort: 993, pop3Host: "outlook.office365.com", pop3Port: 995, smtpHost: "smtp-mail.outlook.com", smtpPort: 587 },
+  "live.com": { label: "Outlook", imapHost: "imap-mail.outlook.com", imapPort: 993, pop3Host: "outlook.office365.com", pop3Port: 995, smtpHost: "smtp-mail.outlook.com", smtpPort: 587 },
+  "msn.com": { label: "Outlook", imapHost: "imap-mail.outlook.com", imapPort: 993, pop3Host: "outlook.office365.com", pop3Port: 995, smtpHost: "smtp-mail.outlook.com", smtpPort: 587 },
+  "office365.com": { label: "Microsoft 365", imapHost: "outlook.office365.com", imapPort: 993, pop3Host: "outlook.office365.com", pop3Port: 995, smtpHost: "smtp.office365.com", smtpPort: 587 },
+  "icloud.com": { label: "iCloud", imapHost: "imap.mail.me.com", imapPort: 993, pop3Host: "", pop3Port: 995, smtpHost: "smtp.mail.me.com", smtpPort: 587 },
+  "me.com": { label: "iCloud", imapHost: "imap.mail.me.com", imapPort: 993, pop3Host: "", pop3Port: 995, smtpHost: "smtp.mail.me.com", smtpPort: 587 },
+  "mac.com": { label: "iCloud", imapHost: "imap.mail.me.com", imapPort: 993, pop3Host: "", pop3Port: 995, smtpHost: "smtp.mail.me.com", smtpPort: 587 },
+  "yahoo.com": { label: "Yahoo", imapHost: "imap.mail.yahoo.com", imapPort: 993, pop3Host: "pop.mail.yahoo.com", pop3Port: 995, smtpHost: "smtp.mail.yahoo.com", smtpPort: 465 },
+  "ymail.com": { label: "Yahoo", imapHost: "imap.mail.yahoo.com", imapPort: 993, pop3Host: "pop.mail.yahoo.com", pop3Port: 995, smtpHost: "smtp.mail.yahoo.com", smtpPort: 465 },
+  "proton.me": { label: "Proton Mail", imapHost: "127.0.0.1", imapPort: 1143, pop3Host: "", pop3Port: 995, smtpHost: "127.0.0.1", smtpPort: 1025, localBridge: true },
+  "protonmail.com": { label: "Proton Mail", imapHost: "127.0.0.1", imapPort: 1143, pop3Host: "", pop3Port: 995, smtpHost: "127.0.0.1", smtpPort: 1025, localBridge: true },
+};
+
+function extractEmailDomain(email) {
+  const raw = String(email || "").trim().toLowerCase();
+  const at = raw.lastIndexOf("@");
+  return at >= 0 ? raw.slice(at + 1).trim() : "";
+}
+
+function isLoopbackOrPrivateHost(rawHost) {
+  const host = String(rawHost || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return false;
+  if (host === "localhost" || host === "::1" || !host.includes(".")) return true;
+  if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host)) return true;
+  const m172 = /^172\.(\d+)\./.exec(host);
+  if (m172) {
+    const second = Number(m172[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
+function isDomesticOrLocalTarget({ kind = "", email = "", host = "" } = {}) {
+  const normKind = String(kind || "").trim().toLowerCase();
+  if (DOMESTIC_ACCOUNT_KINDS.has(normKind)) return true;
+  const domain = extractEmailDomain(email);
+  const checkDomain = (d) => {
+    if (!d) return false;
+    if (d.endsWith(".cn") || d.endsWith(".local") || d.endsWith(".internal") || d.endsWith(".lan")) return true;
+    for (const dom of DOMESTIC_MAIL_DOMAINS) {
+      if (d === dom || d.endsWith("." + dom)) return true;
+    }
+    return false;
+  };
+  if (checkDomain(domain)) return true;
+  if (CUSTOM_OVERSEAS_PRESETS[domain]?.localBridge) return true;
+  const normHost = String(host || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (normHost && (isLoopbackOrPrivateHost(normHost) || checkDomain(normHost))) return true;
+  return false;
+}
+
+function targetHostForAccountProbe(kind, email, form = null) {
+  const normKind = String(kind || "").trim().toLowerCase();
+  if (normKind === "gmail") return "imap.gmail.com";
+  if (DOMESTIC_ACCOUNT_KINDS.has(normKind)) return "";
+  const explicitHost = form
+    ? String(formControl(form, "imapHost")?.value || formControl(form, "pop3Host")?.value || "").trim()
+    : "";
+  if (explicitHost) return explicitHost;
+  const domain = extractEmailDomain(email);
+  const preset = CUSTOM_OVERSEAS_PRESETS[domain];
+  if (preset && !preset.localBridge) return preset.imapHost;
+  return domain && domain.includes(".") ? `imap.${domain}` : "";
+}
+
+function findLocalAccountProxySuggestion({ kind = "", email = "", targetHost = "", excludeAccountId = null, allowAnyTarget = false } = {}) {
+  if (!allowAnyTarget && isDomesticOrLocalTarget({ kind, email, host: targetHost })) return null;
+  const normKind = String(kind || "").trim().toLowerCase();
+  const domain = extractEmailDomain(email);
+  const normTargetHost = String(targetHost || "").trim().toLowerCase();
+  const candidates = S.accounts.filter((a) =>
+    a && a.id !== excludeAccountId
+    && a.proxy?.enabled && a.proxy.host && a.proxy.port
+    && !["offline", "error", "connecting"].includes(S.live[a.id]?.state));
+  if (!candidates.length) return null;
+  const isSameProvider = (a) => {
+    if (normKind && normKind !== "custom" && String(a.kind || "").toLowerCase() === normKind) return true;
+    if (domain && extractEmailDomain(a.email) === domain) return true;
+    const acctHost = String(a.imapHost || a.pop3Host || "").trim().toLowerCase();
+    return !!(normTargetHost && acctHost && acctHost === normTargetHost);
+  };
+  const donor = candidates.find((a) => !a.proxy.hasPassword && isSameProvider(a))
+    || candidates.find((a) => !a.proxy.hasPassword)
+    || candidates.find((a) => isSameProvider(a))
+    || candidates[0];
+  const p = donor.proxy;
+  const pKind = p.kind === "http" ? "http" : "socks5";
+  const sameProxy = (a) => (a.proxy.kind === "http" ? "http" : "socks5") === pKind
+    && a.proxy.host === p.host
+    && Number(a.proxy.port) === Number(p.port);
+  const matched = candidates.filter(sameProxy);
+  const sameProviderMatched = matched.filter(isSameProvider);
+  return {
+    kind: pKind,
+    host: p.host,
+    port: Number(p.port),
+    username: p.username || "",
+    hasPassword: !!p.hasPassword,
+    source: "account",
+    sourceEmail: donor.email || null,
+    matchCount: sameProviderMatched.length || matched.length,
+    sameProvider: sameProviderMatched.length > 0,
+  };
+}
+
+function isConnectionTimeoutOrProxyError(rawError) {
+  const text = String(rawError || "");
+  return /超时|timed?\s*out|代理|proxy|无法连接|connection\s+refused|unreachable|网络|reset|eof/i.test(text)
+    && !/授权码|应用专用密码|authentication|auth\b|invalid\s+credentials|密码错误|用户名或密码/i.test(text);
+}
+
 function formControl(form, name) {
   return form?.elements?.namedItem?.(name) || form?.elements?.[name] || form?.[name] || null;
 }
 
-function proxyFormSection(proxy = null, { idPrefix = "acct", repair = false } = {}) {
+function formatProxySuggestionChip(suggestion) {
+  if (!suggestion?.host || !suggestion?.port) return "";
+  const summary = formatProxySummary({ enabled: true, ...suggestion });
+  return suggestion.source === "system"
+    ? `检测到本机代理 ${summary}`
+    : `可用现有代理 ${summary}`;
+}
+
+function formatRepairProxyBannerText(acct, suggestion) {
+  const summary = formatProxySummary({ enabled: true, ...suggestion });
+  if (suggestion.source === "account" && suggestion.matchCount >= 1) {
+    const providerLabel = String(acct?.kind || "").toLowerCase() === "gmail" && suggestion.sameProvider !== false ? " Gmail " : " ";
+    return `其余 ${suggestion.matchCount} 个${providerLabel}账户通过代理 ${summary} 连接正常`;
+  }
+  return `检测到本机代理 ${summary} 正在运行`;
+}
+
+function proxyFormSection(proxy = null, { idPrefix = "acct", repair = false, autoHint = "", suggestProxy = null } = {}) {
   const p = proxy || {};
   const enabled = !!p.enabled;
   const kind = p.kind === "http" ? "http" : "socks5";
@@ -9553,7 +9852,10 @@ function proxyFormSection(proxy = null, { idPrefix = "acct", repair = false } = 
   const username = p.username || "";
   const hasPassword = repair && !!p.hasPassword;
   const kindId = `${idPrefix}-proxy-kind`;
-  return `<label>网络代理</label><label class="proxy-toggle"><input name="proxyEnabled" type="checkbox"${enabled ? " checked" : ""}>为此邮箱单独使用代理</label>
+  const showSuggest = !!(suggestProxy && !enabled);
+  return `<label>网络代理</label><label class="proxy-toggle"><input name="proxyEnabled" type="checkbox"${enabled ? " checked" : ""}>使用网络代理连接此邮箱</label>
+      <div class="form-hint proxy-auto-hint"${autoHint ? "" : " hidden"}>${esc(autoHint)}</div>
+      <div class="proxy-suggest-row"${showSuggest ? "" : " hidden"} data-proxy-suggest="${suggestProxy ? esc(JSON.stringify(suggestProxy)) : ""}"><span class="proxy-suggest-text">${showSuggest ? esc(formatProxySuggestionChip(suggestProxy)) : ""}</span><button class="link" type="button" data-action="apply-suggested-proxy">填入代理</button></div>
       <div class="proxy-fields"${enabled ? "" : " hidden"}>
         <label for="${esc(kindId)}">代理类型</label><select name="proxyKind" id="${esc(kindId)}"><option value="socks5" data-description="通用代理，由代理端解析域名"${kind !== "http" ? " selected" : ""}>SOCKS5</option><option value="http" data-description="HTTP CONNECT 隧道代理"${kind === "http" ? " selected" : ""}>HTTP</option></select>
         <label>代理地址</label><div class="pair"><input name="proxyHost" value="${esc(host)}" placeholder="127.0.0.1" spellcheck="false" autocomplete="off" aria-label="代理主机"${enabled ? " required" : ""}><input name="proxyPort" type="number" min="1" max="65535" value="${esc(port)}" placeholder="7897" inputmode="numeric" aria-label="代理端口"${enabled ? " required" : ""}></div>
@@ -9572,8 +9874,55 @@ function syncProxyFields(form) {
   const port = formControl(form, "proxyPort");
   if (host) host.required = enabled;
   if (port) port.required = enabled;
+  const suggestRow = $(".proxy-suggest-row", form);
+  if (suggestRow && enabled) suggestRow.hidden = true;
   const kind = formControl(form, "proxyKind");
   if (kind) window.MailBeaconDropdown?.refresh(kind);
+}
+
+function applySuggestionToFormControls(form, suggestion, { auto = false } = {}) {
+  if (!form || !suggestion?.host || !suggestion?.port) return false;
+  const enabledEl = formControl(form, "proxyEnabled");
+  const kindEl = formControl(form, "proxyKind");
+  const hostEl = formControl(form, "proxyHost");
+  const portEl = formControl(form, "proxyPort");
+  const userEl = formControl(form, "proxyUsername");
+  if (enabledEl) enabledEl.checked = true;
+  if (kindEl) kindEl.value = suggestion.kind === "http" ? "http" : "socks5";
+  if (hostEl) hostEl.value = String(suggestion.host);
+  if (portEl) portEl.value = String(suggestion.port);
+  if (userEl && suggestion.username !== undefined) userEl.value = String(suggestion.username || "");
+  if (form.dataset) {
+    if (auto) form.dataset.proxyAuto = "true";
+    else {
+      form.dataset.proxyTouched = "true";
+      delete form.dataset.proxyAuto;
+    }
+  }
+  syncProxyFields(form);
+  return true;
+}
+
+function clearAutoPrefilledProxy(form) {
+  if (!form) return;
+  const enabledEl = formControl(form, "proxyEnabled");
+  const kindEl = formControl(form, "proxyKind");
+  const hostEl = formControl(form, "proxyHost");
+  const portEl = formControl(form, "proxyPort");
+  const userEl = formControl(form, "proxyUsername");
+  const passEl = formControl(form, "proxyPassword");
+  if (enabledEl) enabledEl.checked = false;
+  if (kindEl) kindEl.value = "socks5";
+  if (hostEl) hostEl.value = "";
+  if (portEl) portEl.value = "";
+  if (userEl) userEl.value = "";
+  if (passEl) passEl.value = "";
+  if (form.dataset) delete form.dataset.proxyAuto;
+  const hint = $(".proxy-auto-hint", form);
+  if (hint) { hint.hidden = true; hint.textContent = ""; }
+  const suggestRow = $(".proxy-suggest-row", form);
+  if (suggestRow) { suggestRow.hidden = true; suggestRow.dataset.proxySuggest = ""; }
+  syncProxyFields(form);
 }
 
 function formatProxySummary(proxy) {
@@ -9591,15 +9940,138 @@ function markAccountRepairDirty(repair) {
   if (!status) return;
   status.hidden = false;
   status.classList.remove('err');
+  status.classList?.remove?.('warn');
   status.textContent = '设置尚未保存；修改后请重新检测。';
 }
 
-function accountForm(err = "") {
+function updateAccountDomainAssist(form) {
+  if (!form) return;
+  const assist = $(".acct-domain-assist", form);
+  if (!assist) return;
+  const email = formControl(form, "email")?.value || "";
+  const domain = extractEmailDomain(email);
+  if (!domain) {
+    assist.hidden = true;
+    assist.innerHTML = "";
+    return;
+  }
+  const matchedKind = EMAIL_DOMAIN_TO_KIND[domain];
+  if (matchedKind && matchedKind !== formKind) {
+    const label = KINDS.find((k) => k.id === matchedKind)?.label || matchedKind;
+    assist.innerHTML = `检测到 ${esc(domain)} 邮箱 · <button class="link" type="button" data-action="switch-detected-kind" data-kind="${esc(matchedKind)}">切换到 ${esc(label)} 预设</button>`;
+    assist.hidden = false;
+    return;
+  }
+  const customPreset = CUSTOM_OVERSEAS_PRESETS[domain];
+  if (customPreset && !customPreset.localBridge) {
+    if (formKind !== "custom") {
+      assist.innerHTML = `检测到 ${esc(customPreset.label)} 邮箱 · <button class="link" type="button" data-action="apply-provider-preset" data-domain="${esc(domain)}">切换为「其他」并填入 ${esc(customPreset.label)} 服务器</button>`;
+      assist.hidden = false;
+      return;
+    }
+    const recvField = formReceiveProtocol === "pop3" ? formControl(form, "pop3Host") : formControl(form, "imapHost");
+    const smtpField = formControl(form, "smtpHost");
+    const expectedRecv = formReceiveProtocol === "pop3" ? customPreset.pop3Host : customPreset.imapHost;
+    if ((expectedRecv && recvField && recvField.value.trim() !== expectedRecv) || (smtpField && smtpField.value.trim() !== customPreset.smtpHost)) {
+      assist.innerHTML = `已识别 ${esc(customPreset.label)} 邮箱 · <button class="link" type="button" data-action="apply-provider-preset" data-domain="${esc(domain)}">一键填入 ${esc(customPreset.label)} 服务器地址</button>`;
+      assist.hidden = false;
+      return;
+    }
+  }
+  assist.hidden = true;
+  assist.innerHTML = "";
+}
+
+async function probeAccountFormProxy(form) {
+  if (!form || !form.isConnected) return;
+  if (form.dataset?.proxyTouched === "true" || formControl(form, "proxyEnabled")?.checked) return;
+  const email = formControl(form, "email")?.value || "";
+  const explicitHost = String(formControl(form, "imapHost")?.value || formControl(form, "pop3Host")?.value || "").trim();
+  if (!hasIdentifiableOverseasTarget(formKind, email, explicitHost)) {
+    const suggestRow = $(".proxy-suggest-row", form);
+    if (suggestRow) suggestRow.hidden = true;
+    return;
+  }
+  const targetHost = targetHostForAccountProbe(formKind, email, form);
+  if (!targetHost) return;
+  const seq = ++acctProxyProbeSeq;
+  try {
+    const suggestion = await invoke("detect_proxy_suggestion", {
+      targetHost,
+      kind: formKind,
+      excludeAccountId: null,
+    });
+    if (!suggestion?.host || !suggestion?.port) return;
+    lastDetectedProxySuggestion = suggestion;
+    if (seq !== acctProxyProbeSeq || !form.isConnected) return;
+    if (form.dataset?.proxyTouched === "true" || formControl(form, "proxyEnabled")?.checked) return;
+    const curEmail = formControl(form, "email")?.value || "";
+    if (isDomesticOrLocalTarget({ kind: formKind, email: curEmail })) return;
+    const domain = extractEmailDomain(curEmail);
+    const sameDomainAccount = suggestion.source === "account" && suggestion.sourceEmail && domain && extractEmailDomain(suggestion.sourceEmail) === domain;
+    if (!suggestion.hasPassword && (formKind === "gmail" || sameDomainAccount)) {
+      applySuggestionToFormControls(form, suggestion, { auto: true });
+      const hint = $(".proxy-auto-hint", form);
+      if (hint) {
+        const summary = formatProxySummary({ enabled: true, ...suggestion });
+        hint.textContent = suggestion.source === "system"
+          ? `已填入检测到的本机代理 ${summary}`
+          : formKind === "gmail"
+            ? `已按现有 Gmail 账户自动填入代理 ${summary}`
+            : `已按现有同域名账户自动填入代理 ${summary}`;
+        hint.hidden = false;
+      }
+    } else {
+      const suggestRow = $(".proxy-suggest-row", form);
+      if (suggestRow) {
+        suggestRow.dataset.proxySuggest = JSON.stringify(suggestion);
+        const textEl = $(".proxy-suggest-text", suggestRow);
+        if (textEl) textEl.textContent = formatProxySuggestionChip(suggestion);
+        suggestRow.hidden = false;
+      }
+    }
+  } catch {}
+}
+
+function hasIdentifiableOverseasTarget(kind, email, host = "") {
+  const normKind = String(kind || "").trim().toLowerCase();
+  if (DOMESTIC_ACCOUNT_KINDS.has(normKind)) return false;
+  if (isDomesticOrLocalTarget({ kind: normKind, email, host })) return false;
+  if (normKind && normKind !== "custom") return true;
+  const domain = extractEmailDomain(email);
+  const normHost = String(host || "").trim();
+  return Boolean((domain && domain.includes(".")) || (normHost && normHost.includes(".")));
+}
+
+function accountForm(err = "", { email = "", retryProxy = null } = {}) {
   const custom = formKind === "custom";
   const pop3 = formReceiveProtocol === "pop3";
+  const localSug = (!err && hasIdentifiableOverseasTarget(formKind, email))
+    ? findLocalAccountProxySuggestion({ kind: formKind, email })
+    : null;
+  let initialProxy = null;
+  let autoHint = "";
+  let suggestProxy = null;
+  if (localSug && !localSug.hasPassword && (formKind === "gmail" || localSug.sameProvider)) {
+    initialProxy = {
+      enabled: true,
+      kind: localSug.kind,
+      host: localSug.host,
+      port: localSug.port,
+      username: localSug.username || "",
+    };
+    const summary = formatProxySummary(initialProxy);
+    autoHint = formKind === "gmail"
+      ? `已按现有 Gmail 账户自动填入代理 ${summary}`
+      : `已按现有同域名账户自动填入代理 ${summary}`;
+  } else if (localSug && !isDomesticOrLocalTarget({ kind: formKind, email })) {
+    suggestProxy = localSug;
+  }
+  const retrySummary = retryProxy ? formatProxySummary({ enabled: true, ...retryProxy }) : "";
   return `<div class="kinds">${KINDS.map((x) => `<button class="kind ${x.id === formKind ? "on" : ""}" data-kind="${x.id}">${esc(x.label)}</button>`).join("")}</div>
-    <form class="form-grid" id="acct-form" autocomplete="off">
+    <form class="form-grid" id="acct-form" autocomplete="off"${initialProxy ? ' data-proxy-auto="true"' : ""}>
       <label>邮箱地址</label><input name="email" type="email" placeholder="${formKind === "gmail" ? "you@gmail.com" : formKind === "exmail" ? "you@company.com" : "you@" + (formKind === "custom" ? "example.com" : formKind + ".com")}" required spellcheck="false">
+      <div class="form-hint acct-domain-assist" hidden></div>
       <label>授权码</label><input name="password" type="password" placeholder="不是网页登录密码" required>
       <div class="form-hint">${kindHintHtml(formKind)}</div>
       <label>显示名称</label><input name="name" placeholder="可选，发信时对方看到的名字">
@@ -9608,8 +10080,9 @@ function accountForm(err = "") {
       ${pop3 ? `<label>POP3</label><div class="pair"><input name="pop3Host" placeholder="pop.example.com" spellcheck="false"><input name="pop3Port" value="995" inputmode="numeric"></div><label class="check"><input name="pop3Tls" type="checkbox" checked>使用 SSL/TLS</label>` : ""}
       ${custom ? `
       <label>SMTP</label><div class="pair"><input name="smtpHost" placeholder="smtp.example.com" spellcheck="false"><input name="smtpPort" value="465" inputmode="numeric"></div>` : ""}
-      ${proxyFormSection(null, { idPrefix: "acct", repair: false })}
+      ${proxyFormSection(initialProxy, { idPrefix: "acct", repair: false, autoHint, suggestProxy })}
       ${err ? `<div class="form-err">${esc(err)}</div>` : ""}
+      ${retryProxy ? `<div class="proxy-repair-banner" data-proxy-suggest="${esc(JSON.stringify(retryProxy))}"><span>${esc(retryProxy.source === "system" ? `检测到本机代理 ${retrySummary} 正在运行` : `其他账户正在使用代理 ${retrySummary}`)}</span><button class="secondary" type="button" data-action="apply-acct-proxy-retry">启用代理并重试</button></div>` : ""}
       <div class="form-actions"><button class="primary" type="submit">登录并添加</button></div>
     </form>`;
 }
@@ -9634,7 +10107,8 @@ async function submitAccount(form) {
     input.pop3Port = +f.get("pop3Port") || 995;
     input.pop3Tls = !!f.get("pop3Tls");
   }
-  if (formControl(form, "proxyEnabled")?.checked) {
+  const hadProxyEnabled = !!formControl(form, "proxyEnabled")?.checked;
+  if (hadProxyEnabled) {
     const parsePort = window.MailBeaconAccountRepair?.parseProxyPort
       || ((raw) => { const n = Number(String(raw ?? "").trim()); return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 0; });
     input.proxy = {
@@ -9646,6 +10120,7 @@ async function submitAccount(form) {
       password: String(f.get("proxyPassword") || ""),
     };
   }
+  const wasTouched = form.dataset?.proxyTouched === "true";
   const keep = window.MailBeaconAccountRepair.capture(form);
   const btn = $("button[type=submit]", form);
   btn.disabled = true;
@@ -9663,16 +10138,114 @@ async function submitAccount(form) {
     go("INBOX", a.id);
     toast(`已添加 ${a.email}`);
   } catch (e) {
+    const errText = String(e);
+    const timeoutOrProxy = isConnectionTimeoutOrProxyError(errText);
+    let retryProxy = null;
+    if (timeoutOrProxy && !hadProxyEnabled && !isDomesticOrLocalTarget({ kind: formKind, email: input.email, host: input.imapHost || input.pop3Host })) {
+      retryProxy = findLocalAccountProxySuggestion({ kind: formKind, email: input.email, targetHost: input.imapHost || input.pop3Host });
+      if (!retryProxy) {
+        const targetHost = targetHostForAccountProbe(formKind, input.email, form);
+        if (targetHost) {
+          retryProxy = await invoke("detect_proxy_suggestion", { targetHost, kind: formKind, excludeAccountId: null }).catch(() => null);
+          if (retryProxy?.host && retryProxy?.port) lastDetectedProxySuggestion = retryProxy;
+          else retryProxy = null;
+        }
+      }
+    }
     const box = form.closest(".settings-body, .welcome-card");
     if (!form.isConnected) return;
-    $("#acct-form-wrap", box).innerHTML = accountForm(String(e));
+    $("#acct-form-wrap", box).innerHTML = accountForm(errText, { email: input.email, retryProxy });
     const nf = $("#acct-form", box);
     window.MailBeaconAccountRepair.restore(nf, keep);
+    if (wasTouched && nf.dataset) nf.dataset.proxyTouched = "true";
     syncProxyFields(nf);
-    nf.password.focus();
+    updateAccountDomainAssist(nf);
+    if (timeoutOrProxy) {
+      const retryBtn = $('[data-action="apply-acct-proxy-retry"]', nf);
+      const focusTarget = retryBtn
+        || (hadProxyEnabled ? formControl(nf, "proxyHost") : formControl(nf, "proxyEnabled"))
+        || nf.password;
+      focusTarget?.focus?.();
+    } else {
+      nf.password?.focus?.();
+    }
   } finally {
     S.accountListMutating--;
   }
+}
+
+function formatRepairLiveFaultText(live) {
+  if (!live || !["error", "offline"].includes(live.state)) return "";
+  const detail = String(live.detail || "").trim();
+  if (live.state === "error") return `当前登录失败${detail ? `：${detail}` : ""}`;
+  return `当前连接中断（正在自动重试）${detail ? `：${detail}` : ""}`;
+}
+
+function syncRepairInitialStatus(form, acct, live = S.live[acct?.id]) {
+  const status = $(".connection-status", form);
+  if (!status) return;
+  const fault = formatRepairLiveFaultText(live);
+  if (!fault) {
+    status.hidden = true;
+    status.textContent = "";
+    status.classList?.remove?.("err", "warn");
+    return;
+  }
+  status.hidden = false;
+  status.textContent = fault;
+  status.classList?.toggle?.("err", live?.state === "error");
+  status.classList?.toggle?.("warn", live?.state === "offline");
+}
+
+function renderRepairProxyBannerDom(form, acct, suggestion) {
+  const banner = $(".proxy-repair-banner", form);
+  if (!banner) return;
+  if (!suggestion?.host || !suggestion?.port || formControl(form, "proxyEnabled")?.checked) {
+    banner.hidden = true;
+    banner.dataset.proxySuggest = "";
+    banner.innerHTML = "";
+    return;
+  }
+  banner.dataset.proxySuggest = JSON.stringify(suggestion);
+  banner.innerHTML = `<span>${esc(formatRepairProxyBannerText(acct, suggestion))}</span><button type="button" class="secondary" data-action="apply-repair-proxy">启用该代理并重连</button>`;
+  banner.hidden = false;
+}
+
+function hideRepairProxyBanner(form) {
+  const banner = $(".proxy-repair-banner", form);
+  if (!banner) return;
+  banner.hidden = true;
+  banner.dataset.proxySuggest = "";
+  banner.innerHTML = "";
+}
+
+async function refreshRepairProxySuggestion(accountId, form = null) {
+  const acct = account(accountId);
+  const targetForm = form || [...(document.querySelectorAll?.(".account-repair-form") || [])].find((f) => f.dataset.accountRepair === accountId);
+  if (!acct || !targetForm || !targetForm.isConnected) return null;
+  if (acct.proxy?.enabled || formControl(targetForm, "proxyEnabled")?.checked) {
+    hideRepairProxyBanner(targetForm);
+    return null;
+  }
+  const targetHost = acct.receiveProtocol === "pop3" ? acct.pop3Host : acct.imapHost;
+  if (isDomesticOrLocalTarget({ kind: acct.kind, email: acct.email, host: targetHost })) {
+    hideRepairProxyBanner(targetForm);
+    return null;
+  }
+  try {
+    const detected = await invoke("detect_proxy_suggestion", {
+      targetHost: targetHost || null,
+      kind: acct.kind || null,
+      excludeAccountId: acct.id,
+    });
+    if (!targetForm.isConnected) return null;
+    if (detected?.host && detected?.port) {
+      lastDetectedProxySuggestion = detected;
+      renderRepairProxyBannerDom(targetForm, acct, detected);
+      return detected;
+    }
+  } catch {}
+  return null;
 }
 
 function accountConnectionForm(a) {
@@ -9680,8 +10253,15 @@ function accountConnectionForm(a) {
   const prefix = pop ? 'pop3' : 'imap';
   const currentHost = a[prefix + 'Host'] || '';
   const currentPort = a[prefix + 'Port'] || (pop ? 995 : 993);
+  const live = S.live[a.id];
+  const faultText = formatRepairLiveFaultText(live);
+  const faultCls = live?.state === 'error' ? ' err' : live?.state === 'offline' ? ' warn' : '';
+  const localSug = (!a.proxy?.enabled && live?.state === 'offline')
+    ? findLocalAccountProxySuggestion({ kind: a.kind, email: a.email, targetHost: currentHost, excludeAccountId: a.id })
+    : null;
   return `<details class="account-connection"><summary>连接设置与授权码</summary>
     <form class="form-grid account-repair-form" data-account-repair="${esc(a.id)}" autocomplete="off">
+      <div class="proxy-repair-banner"${localSug ? ` data-proxy-suggest="${esc(JSON.stringify(localSug))}"` : " hidden"}>${localSug ? `<span>${esc(formatRepairProxyBannerText(a, localSug))}</span><button type="button" class="secondary" data-action="apply-repair-proxy">启用该代理并重连</button>` : ""}</div>
       <label>显示名称</label><input name="name" value="${esc(a.name)}">
       <label>新授权码</label><div class="connection-password"><input name="password" type="password" placeholder="留空保持原授权码" autocomplete="new-password"><button class="link" type="button" data-action="repair-password">显示</button></div>
       ${a.kind === 'gmail' ? `<div class="form-hint">${kindHintHtml('gmail')}</div>` : ''}
@@ -9692,7 +10272,7 @@ function accountConnectionForm(a) {
       <p class="form-hint">邮箱地址和接收协议保持不变。检测只验证连接与认证，不发送邮件。更换收信服务器会暂停下载、隔离旧缓存；原导出文件保留。</p>
       ${a.previousArchiveDirs?.length ? `<p class="form-hint">历史导出目录（仅保留文件，不复用到新服务器）：${a.previousArchiveDirs.map(esc).join('、')}</p>` : ''}
       <div class="connection-actions"><button type="button" class="secondary" data-action="repair-test">检测收发信</button><button type="button" class="secondary" data-action="repair-reconnect">重试已保存的连接</button><button type="submit" class="primary">保存并重连</button></div>
-      <p class="connection-status" role="status" aria-live="polite" hidden></p>
+      <p class="connection-status${faultCls}" role="status" aria-live="polite"${faultText ? '' : ' hidden'}>${esc(faultText)}</p>
     </form></details>`;
 }
 
@@ -9735,6 +10315,9 @@ function adoptRepairedAccount(next) {
       cancelReaderScroll();
     }
   }
+  if ((next.connectionRevision || 1) !== (old?.connectionRevision || 1) && ["offline", "error"].includes(S.live[next.id]?.state)) {
+    S.live[next.id] = { ...S.live[next.id], state: "connecting", detail: "" };
+  }
   const events = S.accountRepairEvents.get(next.id) || [];
   S.accountRepairEvents.delete(next.id);
   for (const event of events) onMailEvent(event);
@@ -9765,6 +10348,7 @@ async function runAccountRepair(form, action) {
   for (const c of controls) c.disabled = true;
   status.hidden = false;
   status.classList.remove('err');
+  status.classList?.remove?.('warn');
   status.textContent = action === 'test' ? '正在分别检测收信和发信…' : '正在保存并重建此账户连接…';
   try {
     if (action === 'test') {
@@ -9807,6 +10391,7 @@ async function runAccountRepair(form, action) {
           if (portEl) portEl.value = next.proxy.port ? String(next.proxy.port) : '';
           if (userEl) userEl.value = next.proxy.username || '';
           syncProxyFields(form);
+          if (next.proxy.enabled) hideRepairProxyBanner(form);
         }
         status.textContent = S.live[next.id]?.state === 'online' ? '收信连接已恢复；可检测发信连接。' : '设置已保存，正在重新连接…';
         if (next.receiveEpoch !== a.receiveEpoch) status.textContent += '收信身份已更新，旧导出文件保留；下载需重新选择目录。';
@@ -9824,11 +10409,104 @@ async function runAccountRepair(form, action) {
   }
 }
 
+function formatSettingsAccountStatus(a, live = S.live[a?.id]) {
+  const l = live || {};
+  const detail = String(l.detail || "").trim();
+  let st = "";
+  if (l.state === "online") st = detail ? `已连接 · ${detail}` : "已连接";
+  else if (l.state === "connecting") st = detail ? `正在连接 · ${detail}` : "正在连接…";
+  else if (l.state === "offline") st = detail ? `连接中断，正在重试：${detail}` : "连接中断，正在重试…";
+  else if (l.state === "error") st = detail || "登录或配置失败";
+  const name = String(a?.name || "").trim();
+  const text = name && st ? `${name} · ${st}` : (name || st);
+  const cls = l.state === "error" ? "err" : l.state === "offline" ? "warn" : "";
+  return { text, cls, st };
+}
+
+function focusAccountRepairForm(form, acct) {
+  if (!form) return;
+  const live = S.live[acct?.id];
+  const detail = String(live?.detail || "");
+  const isProxyIssue = /代理|proxy/i.test(detail);
+  if (live?.state === "error" && !isProxyIssue) {
+    form.elements?.password?.focus?.();
+    return;
+  }
+  const applyBannerBtn = $('[data-action="apply-repair-proxy"]', form);
+  if (applyBannerBtn && !applyBannerBtn.closest?.(".proxy-repair-banner")?.hidden) {
+    applyBannerBtn.focus?.();
+    return;
+  }
+  if (isProxyIssue || live?.state === "offline") {
+    const proxyEnabledEl = formControl(form, "proxyEnabled");
+    if (proxyEnabledEl?.checked) {
+      const target = (/密码|认证|auth/i.test(detail) ? formControl(form, "proxyPassword") : formControl(form, "proxyHost"))
+        || $('[data-action="repair-test"]', form);
+      target?.focus?.();
+    } else {
+      (proxyEnabledEl || $('[data-action="repair-test"]', form))?.focus?.();
+    }
+    return;
+  }
+  form.elements?.password?.focus?.();
+}
+
 function openAccountRepair(id) {
-  S.settingsExpanded.set(id, true);
+  if (!id) return;
+  if (!$("#overlay .settings-account")) {
+    for (const a of S.accounts) S.settingsExpanded.set(a.id, a.id === id);
+  } else {
+    S.settingsExpanded.set(id, true);
+  }
   openSettings();
-  const form = [...document.querySelectorAll('.account-repair-form')].find(form => form.dataset.accountRepair === id);
-  if (form) { form.closest('details').open = true; form.scrollIntoView({ block: 'nearest' }); form.elements.password.focus(); }
+  const form = [...(document.querySelectorAll?.('.account-repair-form') || [])].find(f => f.dataset.accountRepair === id);
+  if (form) {
+    const details = form.closest?.('details');
+    if (details) details.open = true;
+    form.scrollIntoView?.({ block: 'nearest' });
+    const acct = account(id);
+    syncRepairInitialStatus(form, acct);
+    focusAccountRepairForm(form, acct);
+    if (acct && !acct.proxy?.enabled && S.live[id]?.state === 'offline') {
+      refreshRepairProxySuggestion(id, form);
+    }
+  }
+}
+
+function openRepairFromTrigger(btn) {
+  const explicitId = btn?.dataset?.accountId;
+  if (explicitId && account(explicitId)) return openAccountRepair(explicitId);
+  if (S.acct && S.acct !== "all" && account(S.acct) && ["error", "offline"].includes(S.live[S.acct]?.state)) {
+    return openAccountRepair(S.acct);
+  }
+  const errorAccounts = S.accounts.filter((a) => S.live[a.id]?.state === "error");
+  const offlineAccounts = S.accounts.filter((a) => S.live[a.id]?.state === "offline");
+  const totalAbnormal = errorAccounts.length + offlineAccounts.length;
+  if (totalAbnormal <= 1) {
+    const target = errorAccounts[0]?.id || offlineAccounts[0]?.id || S.accounts[0]?.id;
+    return openAccountRepair(target);
+  }
+  for (const a of S.accounts) S.settingsExpanded.set(a.id, false);
+  if (errorAccounts.length >= 1) {
+    const primaryId = errorAccounts[0].id;
+    S.settingsExpanded.set(primaryId, true);
+    openSettings();
+    $("#settings-sec-accounts", $("#overlay") || document)?.scrollIntoView?.({ block: "start" });
+    const form = [...(document.querySelectorAll?.('.account-repair-form') || [])].find((f) => f.dataset.accountRepair === primaryId);
+    if (form) {
+      const details = form.closest?.("details");
+      if (details) details.open = true;
+      const acct = account(primaryId);
+      syncRepairInitialStatus(form, acct);
+      focusAccountRepairForm(form, acct);
+    }
+    return;
+  }
+  openSettings();
+  $("#settings-sec-accounts", $("#overlay") || document)?.scrollIntoView?.({ block: "start" });
+  const firstOfflineId = offlineAccounts[0]?.id;
+  const firstSection = firstOfflineId && $(`[data-settings-account="${firstOfflineId}"]`, $("#overlay") || document);
+  $(".settings-account-toggle", firstSection || $("#overlay") || document)?.focus?.();
 }
 
 function openSettings(addOnly = false) {
@@ -9840,8 +10518,7 @@ function openSettings(addOnly = false) {
   }
   const canReorder = S.accounts.length > 1;
   const rows = S.accounts.map((a, index) => {
-    const l = S.live[a.id] || {};
-    const st = { online: "已连接 · " + (l.detail || ""), connecting: "正在连接…", offline: "连接中断，正在重试：" + (l.detail || ""), error: l.detail }[l.state] || "";
+    const statusInfo = formatSettingsAccountStatus(a);
     const expanded = S.settingsExpanded.get(a.id);
     const proxySummary = formatProxySummary(a.proxy);
     const dragAria = accountDragAriaLabel(a.email, index, S.accounts.length);
@@ -9849,7 +10526,7 @@ function openSettings(addOnly = false) {
       ${canReorder ? `<button class="account-drag-handle" type="button" data-account-drag="${esc(a.id)}" aria-label="${esc(dragAria)}" title="拖动调整顺序（聚焦后可用 ↑ ↓ 或 Home/End 移动）">${icon("grip")}</button>` : ""}
       <button class="settings-account-toggle" type="button" data-action="toggle-settings-account" aria-expanded="${expanded}" aria-controls="settings-account-details-${esc(a.id)}">
         ${accountBadge(a)}
-        <span class="meta"><span class="n">${esc(a.email)}</span><span class="s ${l.state === "error" ? "err" : ""}">${esc(a.name)} · ${esc(st)}</span><span class="account-proxy-summary"${proxySummary ? "" : " hidden"}>${proxySummary ? `代理 · ${esc(proxySummary)}` : ""}</span><span class="account-bulk-summary" hidden></span></span>
+        <span class="meta"><span class="n">${esc(a.email)}</span><span class="s${statusInfo.cls ? ` ${statusInfo.cls}` : ""}">${esc(statusInfo.text)}</span><span class="account-proxy-summary"${proxySummary ? "" : " hidden"}>${proxySummary ? `代理 · ${esc(proxySummary)}` : ""}</span><span class="account-bulk-summary" hidden></span></span>
         ${icon("right", "account-disclosure")}
       </button>
       <button class="danger-link" data-remove="${esc(a.id)}">移除</button></div>
@@ -9878,8 +10555,17 @@ function openSettings(addOnly = false) {
   renderAutoDownloadStatus();
   renderBulkDownloadStatus();
   renderSettingsAccounts();
-  if (!addOnly) loadBodyCacheStatus();
-  if (!addOnly) for (const a of S.accounts) if (!Array.isArray(S.folders[a.id])) loadNotifyFolders(a.id);
+  const acctFormEl = $("#overlay #acct-form");
+  if (acctFormEl) probeAccountFormProxy(acctFormEl);
+  if (!addOnly) {
+    for (const a of S.accounts) {
+      if (S.settingsExpanded.get(a.id) && !a.proxy?.enabled && S.live[a.id]?.state === "offline") {
+        refreshRepairProxySuggestion(a.id);
+      }
+    }
+    loadBodyCacheStatus();
+    for (const a of S.accounts) if (!Array.isArray(S.folders[a.id])) loadNotifyFolders(a.id);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -10715,8 +11401,13 @@ function onRulesClick(btn) {
 function toggleSettingsAccount(section) {
   const id = section?.dataset.settingsAccount;
   if (!id) return;
-  S.settingsExpanded.set(id, !S.settingsExpanded.get(id));
+  const nextExpanded = !S.settingsExpanded.get(id);
+  S.settingsExpanded.set(id, nextExpanded);
   renderSettingsAccounts(id);
+  const acct = account(id);
+  if (nextExpanded && acct && !acct.proxy?.enabled && S.live[id]?.state === "offline") {
+    refreshRepairProxySuggestion(id, $(".account-repair-form", section));
+  }
 }
 
 function renderSettingsAccounts(accountId) {
@@ -10725,12 +11416,20 @@ function renderSettingsAccounts(accountId) {
   for (const section of overlay.querySelectorAll(".settings-account")) {
     const id = section.dataset.settingsAccount;
     if (!id || (accountId && accountId !== id)) continue;
+    const acct = account(id);
     const expanded = S.settingsExpanded.get(id) === true;
     $(".settings-account-toggle", section).setAttribute("aria-expanded", String(expanded));
     $(".settings-account-details", section).hidden = !expanded;
+    const statusLine = $(".acct-row .meta .s", section);
+    if (statusLine && acct) {
+      const statusInfo = formatSettingsAccountStatus(acct);
+      statusLine.textContent = statusInfo.text;
+      statusLine.classList?.toggle?.("err", statusInfo.cls === "err");
+      statusLine.classList?.toggle?.("warn", statusInfo.cls === "warn");
+    }
     const proxySummary = $(".account-proxy-summary", section);
     if (proxySummary) {
-      const proxyText = formatProxySummary(account(id)?.proxy);
+      const proxyText = formatProxySummary(acct?.proxy);
       proxySummary.hidden = !proxyText;
       proxySummary.textContent = proxyText ? `代理 · ${proxyText}` : "";
     }
@@ -11472,6 +12171,8 @@ function renderWelcome() {
       <p>新邮件到达服务器后立即推送到这里。先添加一个邮箱吧。</p>
       <div id="acct-form-wrap">${accountForm()}</div>
     </div></div>`;
+  const welcomeForm = $("#reader #acct-form");
+  if (welcomeForm && !isDomesticOrLocalTarget({ kind: formKind })) probeAccountFormProxy(welcomeForm);
 }
 
 function leaveWelcome() {
@@ -11501,6 +12202,43 @@ document.addEventListener("contextmenu", (e) => {
   // 不打开邮件，避免右键操作把未读邮件变成已读。
   showMessageMenu(row, rowSelection(row), { x: e.clientX, y: e.clientY });
 });
+
+function switchAccountFormKind(nextKind, wrap) {
+  if (!wrap) return null;
+  formKind = nextKind;
+  const prev = $("#acct-form", wrap);
+  const proxyManuallySet = prev
+    ? (prev.dataset?.proxyTouched === "true" || (!!formControl(prev, "proxyEnabled")?.checked && prev.dataset?.proxyAuto !== "true"))
+    : false;
+  const keepNames = proxyManuallySet
+    ? ["email", "name", "proxyEnabled", "proxyKind", "proxyHost", "proxyPort", "proxyUsername", "proxyPassword"]
+    : ["email", "name"];
+  const prevEmail = prev ? (formControl(prev, "email")?.value || "") : "";
+  const keep = prev ? keepNames.map((fieldName) => {
+    const field = formControl(prev, fieldName);
+    return field ? { name: fieldName, type: field.type, value: field.value, checked: field.checked } : null;
+  }).filter(Boolean) : [];
+  wrap.innerHTML = accountForm("", { email: prevEmail });
+  const nextForm = $("#acct-form", wrap);
+  for (const saved of keep) {
+    const field = formControl(nextForm, saved.name);
+    if (!field) continue;
+    if (field.type === "checkbox") field.checked = saved.checked;
+    else if (saved.value) field.value = saved.value;
+  }
+  if (proxyManuallySet && nextForm?.dataset) {
+    nextForm.dataset.proxyTouched = "true";
+    delete nextForm.dataset.proxyAuto;
+    const hint = $(".proxy-auto-hint", nextForm);
+    if (hint) hint.hidden = true;
+  }
+  syncProxyFields(nextForm);
+  updateAccountDomainAssist(nextForm);
+  if (nextForm && !proxyManuallySet && !formControl(nextForm, "proxyEnabled")?.checked && !isDomesticOrLocalTarget({ kind: formKind, email: prevEmail })) {
+    probeAccountFormProxy(nextForm);
+  }
+  return nextForm;
+}
 
 // 双击附件直接用默认程序打开（右键才弹菜单）
 document.addEventListener("dblclick", (e) => {
@@ -11539,23 +12277,7 @@ document.addEventListener("click", async (e) => {
 
   const kind = t.closest(".kind[data-kind]");
   if (kind) {
-    formKind = kind.dataset.kind;
-    const wrap = kind.closest("#acct-form-wrap");
-    const prev = $("#acct-form", wrap);
-    const keepNames = ["email", "name", "proxyEnabled", "proxyKind", "proxyHost", "proxyPort", "proxyUsername", "proxyPassword"];
-    const keep = prev ? keepNames.map((fieldName) => {
-      const field = formControl(prev, fieldName);
-      return field ? { name: fieldName, type: field.type, value: field.value, checked: field.checked } : null;
-    }).filter(Boolean) : [];
-    wrap.innerHTML = accountForm();
-    const nextForm = $("#acct-form", wrap);
-    for (const saved of keep) {
-      const field = formControl(nextForm, saved.name);
-      if (!field) continue;
-      if (field.type === "checkbox") field.checked = saved.checked;
-      else if (saved.value) field.value = saved.value;
-    }
-    syncProxyFields(nextForm);
+    switchAccountFormKind(kind.dataset.kind, kind.closest("#acct-form-wrap"));
     return;
   }
   const rm = t.closest("[data-remove]");
@@ -11946,7 +12668,7 @@ document.addEventListener("click", async (e) => {
     case "snooze": return snoozeMessage(m);
     case "save-search": return editSmartView(S.activeSavedView);
     case "merge-list": return openNewMail();
-    case "create-folder": return openCreateFolder();
+    case "create-folder": return openCreateFolder(null, createFolderTargetAccount()?.id || null);
     case "search":
       S.searching = true;
       renderList();
@@ -12031,7 +12753,97 @@ document.addEventListener("click", async (e) => {
       btn.textContent = input.type === 'password' ? '显示' : '隐藏';
       return;
     }
-    case "repair-account": return openAccountRepair(btn.dataset.accountId || S.accounts.find(a => ['error','offline'].includes(S.live[a.id]?.state))?.id || S.accounts[0]?.id);
+    case "switch-detected-kind": {
+      const wrap = btn.closest("#acct-form-wrap");
+      const targetKind = btn.dataset.kind;
+      if (wrap && targetKind) {
+        const nf = switchAccountFormKind(targetKind, wrap);
+        nf?.password?.focus?.();
+      }
+      return;
+    }
+    case "apply-provider-preset": {
+      const domain = btn.dataset.domain;
+      const preset = CUSTOM_OVERSEAS_PRESETS[domain];
+      const wrap = btn.closest("#acct-form-wrap");
+      if (!preset || !wrap) return;
+      let targetForm = $("#acct-form", wrap);
+      if (formKind !== "custom") {
+        targetForm = switchAccountFormKind("custom", wrap);
+      }
+      if (!targetForm) return;
+      if (formReceiveProtocol === "pop3") {
+        if (preset.pop3Host && formControl(targetForm, "pop3Host")) formControl(targetForm, "pop3Host").value = preset.pop3Host;
+        if (preset.pop3Port && formControl(targetForm, "pop3Port")) formControl(targetForm, "pop3Port").value = String(preset.pop3Port);
+      } else {
+        if (preset.imapHost && formControl(targetForm, "imapHost")) formControl(targetForm, "imapHost").value = preset.imapHost;
+        if (preset.imapPort && formControl(targetForm, "imapPort")) formControl(targetForm, "imapPort").value = String(preset.imapPort);
+      }
+      if (preset.smtpHost && formControl(targetForm, "smtpHost")) formControl(targetForm, "smtpHost").value = preset.smtpHost;
+      if (preset.smtpPort && formControl(targetForm, "smtpPort")) formControl(targetForm, "smtpPort").value = String(preset.smtpPort);
+      updateAccountDomainAssist(targetForm);
+      probeAccountFormProxy(targetForm);
+      formControl(targetForm, "password")?.focus?.();
+      return;
+    }
+    case "apply-suggested-proxy": {
+      const row = btn.closest(".proxy-suggest-row");
+      const form = btn.closest("form");
+      if (!row?.dataset?.proxySuggest || !form) return;
+      try {
+        const suggestion = JSON.parse(row.dataset.proxySuggest);
+        applySuggestionToFormControls(form, suggestion, { auto: false });
+        row.hidden = true;
+        if (suggestion.hasPassword) {
+          const hint = $(".proxy-auto-hint", form);
+          if (hint) {
+            hint.textContent = "已填入代理地址与账号，请补充代理密码";
+            hint.hidden = false;
+          }
+          formControl(form, "proxyPassword")?.focus?.();
+        }
+      } catch {}
+      return;
+    }
+    case "apply-acct-proxy-retry": {
+      const banner = btn.closest(".proxy-repair-banner");
+      const form = btn.closest("#acct-form");
+      if (!banner?.dataset?.proxySuggest || !form) return;
+      try {
+        const suggestion = JSON.parse(banner.dataset.proxySuggest);
+        applySuggestionToFormControls(form, suggestion, { auto: false });
+        banner.hidden = true;
+        if (suggestion.hasPassword) {
+          formControl(form, "proxyPassword")?.focus?.();
+          return;
+        }
+        return submitAccount(form);
+      } catch {}
+      return;
+    }
+    case "apply-repair-proxy": {
+      const banner = btn.closest(".proxy-repair-banner");
+      const form = btn.closest(".account-repair-form");
+      if (!banner?.dataset?.proxySuggest || !form) return;
+      try {
+        const suggestion = JSON.parse(banner.dataset.proxySuggest);
+        applySuggestionToFormControls(form, suggestion, { auto: false });
+        hideRepairProxyBanner(form);
+        if (suggestion.hasPassword) {
+          markAccountRepairDirty(form);
+          const status = $(".connection-status", form);
+          if (status) {
+            status.hidden = false;
+            status.textContent = "已填入代理地址，请补充代理密码后点击“保存并重连”。";
+          }
+          formControl(form, "proxyPassword")?.focus?.();
+          return;
+        }
+        return runAccountRepair(form, "save");
+      } catch {}
+      return;
+    }
+    case "repair-account": return openRepairFromTrigger(btn);
     case "check-mail": return checkMail();
     case "toggle-sidebar": return toggleSidebar();
     case "search-more": return requestServerSearch({ more: true });
@@ -12042,7 +12854,12 @@ document.addEventListener("click", async (e) => {
     case "close": ++openSeq; S.sel = null; S.msg = null; return render();
     case "prev": return step(-1);
     case "next": return step(1);
-    case "retry": return openMessage(S.sel, { forceOnline: true });
+    case "retry": {
+      if (S.sel?.accountId && S.live[S.sel.accountId]?.state === "offline") {
+        invoke("wake_offline_accounts", { accountId: S.sel.accountId }).catch(() => {});
+      }
+      return openMessage(S.sel, { forceOnline: true });
+    }
     case "download-full": return openMessage(S.sel, { forceOnline: true, downloadFull: true });
     case "star": return m && setFlag(m, "flagged", !m.flagged);
     case "delete": return moveCurrent("trash");
@@ -12183,8 +13000,30 @@ document.addEventListener("change", (e) => {
   }
   const repairForm = e.target.closest?.('.account-repair-form');
   if (repairForm) {
-    if (e.target.name === 'proxyEnabled') syncProxyFields(repairForm);
-    else if (e.target.name === 'proxyClearPassword' && e.target.checked) {
+    if (e.target.name === 'proxyEnabled') {
+      if (e.target.checked) {
+        const hostEl = formControl(repairForm, 'proxyHost');
+        const portEl = formControl(repairForm, 'proxyPort');
+        if (hostEl && portEl && !hostEl.value.trim() && !portEl.value.trim()) {
+          const acct = account(repairForm.dataset.accountRepair);
+          const candidate = findLocalAccountProxySuggestion({
+            kind: acct?.kind,
+            email: acct?.email,
+            targetHost: acct?.imapHost || acct?.pop3Host,
+            excludeAccountId: acct?.id,
+            allowAnyTarget: true,
+          }) || (!lastDetectedProxySuggestion?.hasPassword ? lastDetectedProxySuggestion : null);
+          if (candidate && !candidate.hasPassword && candidate.host && candidate.port) {
+            const kindEl = formControl(repairForm, 'proxyKind');
+            if (kindEl) kindEl.value = candidate.kind === 'http' ? 'http' : 'socks5';
+            hostEl.value = String(candidate.host);
+            portEl.value = String(candidate.port);
+          }
+        }
+        hideRepairProxyBanner(repairForm);
+      }
+      syncProxyFields(repairForm);
+    } else if (e.target.name === 'proxyClearPassword' && e.target.checked) {
       const proxyPass = formControl(repairForm, 'proxyPassword');
       if (proxyPass) proxyPass.value = '';
     }
@@ -12193,9 +13032,32 @@ document.addEventListener("change", (e) => {
     }
     return;
   }
-  if (e.target.name === "proxyEnabled") {
+  if (e.target.name === "proxyEnabled" || e.target.name === "proxyKind") {
     const acctForm = e.target.form || e.target.closest?.("#acct-form");
-    if (acctForm) syncProxyFields(acctForm);
+    if (acctForm) {
+      if (acctForm.dataset) {
+        acctForm.dataset.proxyTouched = "true";
+        delete acctForm.dataset.proxyAuto;
+      }
+      const hint = $(".proxy-auto-hint", acctForm);
+      if (hint) hint.hidden = true;
+      if (e.target.name === "proxyEnabled" && e.target.checked) {
+        const hostEl = formControl(acctForm, "proxyHost");
+        const portEl = formControl(acctForm, "proxyPort");
+        if (hostEl && portEl && !hostEl.value.trim() && !portEl.value.trim()) {
+          const email = formControl(acctForm, "email")?.value || "";
+          const candidate = findLocalAccountProxySuggestion({ kind: formKind, email, allowAnyTarget: true })
+            || (!lastDetectedProxySuggestion?.hasPassword ? lastDetectedProxySuggestion : null);
+          if (candidate && !candidate.hasPassword && candidate.host && candidate.port) {
+            const kindEl = formControl(acctForm, "proxyKind");
+            if (kindEl) kindEl.value = candidate.kind === "http" ? "http" : "socks5";
+            hostEl.value = String(candidate.host);
+            portEl.value = String(candidate.port);
+          }
+        }
+      }
+      syncProxyFields(acctForm);
+    }
     return;
   }
   if (e.target.id !== "receive-protocol") return;
@@ -12206,7 +13068,10 @@ document.addEventListener("change", (e) => {
   const keep = [...form.elements].filter((field) => field.name).map((field) => ({
     name: field.name, value: field.value, checked: field.checked,
   }));
-  wrap.innerHTML = accountForm();
+  const wasTouched = form?.dataset?.proxyTouched === "true";
+  const wasAuto = form?.dataset?.proxyAuto === "true";
+  const prevEmail = formControl(form, "email")?.value || "";
+  wrap.innerHTML = accountForm("", { email: prevEmail });
   const nextForm = $("#acct-form", wrap);
   for (const saved of keep) {
     const field = nextForm.elements.namedItem(saved.name);
@@ -12214,7 +13079,12 @@ document.addEventListener("change", (e) => {
     if (field.type === "checkbox") field.checked = saved.checked;
     else field.value = saved.value;
   }
+  if (nextForm?.dataset) {
+    if (wasTouched) nextForm.dataset.proxyTouched = "true";
+    if (wasAuto && !wasTouched) nextForm.dataset.proxyAuto = "true";
+  }
   syncProxyFields(nextForm);
+  updateAccountDomainAssist(nextForm);
   $("#receive-protocol", wrap)?.focus();
 });
 
@@ -12349,6 +13219,63 @@ document.addEventListener("input", (e) => {
     clearTimeout(S.contactsUi.timer);
     S.contactsUi.timer = setTimeout(() => refreshContacts({ detail: false }), 150);
     return;
+  }
+  const acctForm = e.target.closest?.("#acct-form");
+  if (acctForm) {
+    if (["proxyHost", "proxyPort", "proxyUsername", "proxyPassword"].includes(e.target.name)) {
+      if (acctForm.dataset) {
+        acctForm.dataset.proxyTouched = "true";
+        delete acctForm.dataset.proxyAuto;
+      }
+      const hint = $(".proxy-auto-hint", acctForm);
+      if (hint) hint.hidden = true;
+      return;
+    }
+    if (["email", "imapHost", "pop3Host", "smtpHost"].includes(e.target.name)) {
+      updateAccountDomainAssist(acctForm);
+      const curEmail = formControl(acctForm, "email")?.value || "";
+      const curHost = String(formControl(acctForm, "imapHost")?.value || formControl(acctForm, "pop3Host")?.value || "").trim();
+      if (!hasIdentifiableOverseasTarget(formKind, curEmail, curHost)) {
+        if (acctForm.dataset?.proxyAuto === "true" && acctForm.dataset?.proxyTouched !== "true") {
+          clearAutoPrefilledProxy(acctForm);
+        } else {
+          const suggestRow = $(".proxy-suggest-row", acctForm);
+          if (suggestRow) suggestRow.hidden = true;
+        }
+        clearTimeout(acctEmailProbeTimer);
+        return;
+      }
+      if (e.target.name === "email" || e.target.name === "imapHost" || e.target.name === "pop3Host") {
+        if (acctForm.dataset?.proxyTouched !== "true" && !formControl(acctForm, "proxyEnabled")?.checked) {
+          const localSug = findLocalAccountProxySuggestion({ kind: formKind, email: curEmail, targetHost: curHost });
+          if (localSug) {
+            if (!localSug.hasPassword && localSug.sameProvider) {
+              applySuggestionToFormControls(acctForm, localSug, { auto: true });
+              const hint = $(".proxy-auto-hint", acctForm);
+              if (hint) {
+                hint.textContent = `已按现有同域名账户自动填入代理 ${formatProxySummary({ enabled: true, ...localSug })}`;
+                hint.hidden = false;
+              }
+            } else {
+              const suggestRow = $(".proxy-suggest-row", acctForm);
+              if (suggestRow) {
+                suggestRow.dataset.proxySuggest = JSON.stringify(localSug);
+                const textEl = $(".proxy-suggest-text", suggestRow);
+                if (textEl) textEl.textContent = formatProxySuggestionChip(localSug);
+                suggestRow.hidden = false;
+              }
+            }
+          }
+        }
+        clearTimeout(acctEmailProbeTimer);
+        acctEmailProbeTimer = setTimeout(() => {
+          acctEmailProbeTimer = null;
+          probeAccountFormProxy(acctForm);
+        }, 180);
+        acctEmailProbeTimer?.unref?.();
+      }
+      return;
+    }
   }
   const compose = e.target.closest?.(".compose-sheet");
   if (compose && !e.target.closest(".contact-picker")) composeChanged(compose);
@@ -13157,6 +14084,9 @@ document.addEventListener('visibilitychange', onDocumentVisibilityChange);
     });
     window.addEventListener("online", () => {
       invoke("notify_network_change").catch(() => {});
+    });
+    window.addEventListener("focus", () => {
+      scheduleOfflineAccountsWake();
     });
   }
   if (typeof MutationObserver === "function" && $("#overlay")) {

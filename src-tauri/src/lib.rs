@@ -61,6 +61,7 @@ mod sending;
 mod sidebar_counts;
 mod smtp;
 mod sync;
+mod system_proxy;
 mod templates;
 #[cfg(test)]
 mod test_imap;
@@ -511,6 +512,10 @@ pub struct AppState {
     gmail_delta_jobs: Mutex<HashMap<String, BackgroundDeltaJob>>,
     freshness_jobs: Mutex<HashMap<String, Instant>>,
     wake: broadcast::Sender<()>,
+    /// 按账号独立触发的轻量唤醒通道（仅针对离线账号重连，绝不惊扰健康在线 IDLE 会话）
+    account_wakes: sync::AccountWakes,
+    /// 单账号轻量唤醒的 3 秒最小冷却防抖记录
+    offline_wake_cooldown: Mutex<HashMap<String, Instant>>,
     /// 界面「收取」按钮的请求，交给各账号的收信连接处理
     checks: sync::CheckMail,
     /// 主窗口当前是否可见（与前端 `document.hidden` 构成双信号挂起机制）。
@@ -2028,14 +2033,107 @@ impl AppState {
         self.cache_arrivals.start(app, &id);
         self.start_downloader(app, id.clone());
         let checks = self.checks.register(&id);
+        let acct_wake = self.account_wakes.register(&id);
         let (app, wake) = (app.clone(), self.wake.clone());
         let handle = tauri::async_runtime::spawn(async move {
-            sync::connection_scope(&acct, sync::watch(app, acct.clone(), secrets, wake, checks))
-                .await;
+            sync::connection_scope(
+                &acct,
+                sync::watch(app, acct.clone(), secrets, wake, acct_wake, checks),
+            )
+            .await;
         });
         if let Some(old) = self.watchers.lock().unwrap().insert(id, handle) {
             old.abort();
         }
+    }
+
+    /// 仅唤醒当前处于 `offline` 状态的账号（可选按 `account_id` 指定，支持每账号 3s 最小冷却防抖），
+    /// 仅回收这些离线账号的通道槽位，绝不触发全局 `self.wake`、绝不踢断健康在线账号的 IMAP `IDLE` 连接。
+    /// 纯核心路径不引用 `tauri::AppHandle`，避免测试二进制额外拉入 GUI 句柄类型。
+    pub(crate) fn wake_offline_accounts_core(
+        &self,
+        account_id: Option<&str>,
+        enforce_cooldown: bool,
+        mut on_imap_woken: impl FnMut(&str),
+    ) -> usize {
+        const COOLDOWN: Duration = Duration::from_secs(3);
+        let filter_id = account_id.map(str::trim).filter(|s| !s.is_empty());
+        let candidate_ids: Vec<(String, config::ReceiveProtocol)> = {
+            let store = self.store.lock().unwrap();
+            store
+                .accounts
+                .iter()
+                .filter(|a| filter_id.is_none_or(|wanted| a.id == wanted))
+                .map(|a| (a.id.clone(), a.receive_protocol))
+                .collect()
+        };
+        if candidate_ids.is_empty() {
+            return 0;
+        }
+        let offline_targets: Vec<(String, config::ReceiveProtocol)> = {
+            let live = self.live.lock().unwrap();
+            candidate_ids
+                .into_iter()
+                .filter(|(id, _)| live.get(id).is_some_and(|l| l.state == "offline"))
+                .collect()
+        };
+        if offline_targets.is_empty() {
+            return 0;
+        }
+
+        let now = Instant::now();
+        let now_epoch_ms = now_ms();
+        let mut woken = 0usize;
+        for (id, proto) in offline_targets {
+            if enforce_cooldown {
+                let mut cd = self.offline_wake_cooldown.lock().unwrap();
+                if cd
+                    .get(&id)
+                    .is_some_and(|last| now.saturating_duration_since(*last) < COOLDOWN)
+                {
+                    continue;
+                }
+                cd.insert(id.clone(), now);
+            } else {
+                self.offline_wake_cooldown
+                    .lock()
+                    .unwrap()
+                    .insert(id.clone(), now);
+            }
+
+            self.lanes.evict_account(&id);
+            if proto == config::ReceiveProtocol::Pop3 {
+                if let Some(pop3) = self.pop3.lock().unwrap().get(&id).cloned() {
+                    tauri::async_runtime::spawn(async move {
+                        pop3.disconnect().await;
+                    });
+                }
+            } else {
+                on_imap_woken(&id);
+            }
+            let _ = self.outbox.reset_transient_backoff(Some(&id), now_epoch_ms);
+            if self.account_wakes.wake(&id) {
+                woken += 1;
+            }
+        }
+        if woken > 0 {
+            system_proxy::invalidate_cache();
+            self.outbox_wake.notify_one();
+            self.send_records_wake.notify_one();
+            self.send_buffer_wake.notify_one();
+        }
+        woken
+    }
+
+    pub(crate) fn wake_offline_accounts_with_app(
+        &self,
+        app: &AppHandle,
+        account_id: Option<&str>,
+        enforce_cooldown: bool,
+    ) -> usize {
+        self.wake_offline_accounts_core(account_id, enforce_cooldown, |id| {
+            self.pending_flag_flusher.wake_network_recovered(app, id);
+        })
     }
 
     /// Gmail 实时增量同步 `[Gmail]/All Mail`：把连接初始化、INBOX 新信到达、已读/星标变化或手动收取
@@ -3020,6 +3118,12 @@ async fn remove_account(state: State<'_, AppState>, account_id: String) -> CmdRe
         control.wait_for_writes().await;
     }
     state.checks.remove(&account_id);
+    state.account_wakes.remove(&account_id);
+    state
+        .offline_wake_cooldown
+        .lock()
+        .unwrap()
+        .remove(&account_id);
     state.cache_arrivals.stop(&account_id);
     state.pending_flag_flusher.stop(&account_id);
     state.server_caps.lock().unwrap().remove(&account_id);
@@ -5232,11 +5336,23 @@ async fn prefetch_message_view(
     Ok(None)
 }
 
-/// 前端监听到浏览器 online/offline 或网络切换事件时通知后端立即失效半开旧连接并唤醒收信。
+/// 前端监听到浏览器 online/offline 或网络切换事件时通知后端立即失效半开旧连接并唤醒收信与待发队列。
 #[tauri::command]
 fn notify_network_change(state: State<'_, AppState>, app: AppHandle) -> CmdResult<()> {
+    system_proxy::invalidate_cache();
     state.lanes.bump_network_epoch();
+    let pop3_handles: Vec<pop3::SharedMailbox> =
+        state.pop3.lock().unwrap().values().cloned().collect();
+    for pop3 in pop3_handles {
+        tauri::async_runtime::spawn(async move {
+            pop3.disconnect().await;
+        });
+    }
     let _ = state.wake.send(());
+    let _ = state.outbox.reset_transient_backoff(None, now_ms());
+    state.outbox_wake.notify_one();
+    state.send_records_wake.notify_one();
+    state.send_buffer_wake.notify_one();
     let imap_ids: Vec<String> = state
         .store
         .lock()
@@ -5247,9 +5363,46 @@ fn notify_network_change(state: State<'_, AppState>, app: AppHandle) -> CmdResul
         .map(|a| a.id.clone())
         .collect();
     for id in imap_ids {
-        state.pending_flag_flusher.wake(&app, &id);
+        state.pending_flag_flusher.wake_network_recovered(&app, &id);
     }
     Ok(())
+}
+
+/// 只读探测当前目标邮箱可用的代理推荐（优先同源在线账号代理，其次本机系统代理 + 150ms 本地端口探活）。
+#[tauri::command]
+async fn detect_proxy_suggestion(
+    state: State<'_, AppState>,
+    target_host: Option<String>,
+    kind: Option<String>,
+    exclude_account_id: Option<String>,
+) -> CmdResult<Option<system_proxy::ProxySuggestion>> {
+    let accounts = state.store.lock().unwrap().accounts.clone();
+    let online_ids: std::collections::HashSet<String> = state
+        .live
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, l)| l.state == "online")
+        .map(|(id, _)| id.clone())
+        .collect();
+    Ok(system_proxy::detect_suggestion(
+        &accounts,
+        &online_ids,
+        target_host.as_deref(),
+        kind.as_deref(),
+        exclude_account_id.as_deref(),
+    )
+    .await)
+}
+
+/// 轻量唤醒当前处于 `offline` 状态的账号（每账号 3s 冷却防抖），绝不惊扰健康在线账号的 IMAP `IDLE` 连接。
+#[tauri::command]
+async fn wake_offline_accounts(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+) -> CmdResult<usize> {
+    Ok(state.wake_offline_accounts_with_app(&app, account_id.as_deref(), true))
 }
 
 /// 打开一封邮件（同时标记为已读）
@@ -5697,13 +5850,17 @@ async fn outbox_worker(app: AppHandle) {
                 tokio::select! {
                     _ = tokio::time::sleep(bounded) => {}
                     _ = state.outbox_wake.notified() => {}
-                    _ = sys_wake.recv() => {}
+                    _ = sys_wake.recv() => {
+                        let _ = state.outbox.reset_transient_backoff(None, now_ms());
+                    }
                 }
             }
             None => {
                 tokio::select! {
                     _ = state.outbox_wake.notified() => {}
-                    _ = sys_wake.recv() => {}
+                    _ = sys_wake.recv() => {
+                        let _ = state.outbox.reset_transient_backoff(None, now_ms());
+                    }
                 }
             }
         }
@@ -8396,8 +8553,33 @@ pub fn run() {
             let (download_wake, _) = broadcast::channel(64);
             let wake_handle = app.handle().clone();
             sync::spawn_wake_detector(wake.clone(), move || {
+                system_proxy::invalidate_cache();
                 if let Some(st) = wake_handle.try_state::<AppState>() {
                     st.lanes.bump_network_epoch();
+                    let pop3_handles: Vec<pop3::SharedMailbox> =
+                        st.pop3.lock().unwrap().values().cloned().collect();
+                    for pop3 in pop3_handles {
+                        tauri::async_runtime::spawn(async move {
+                            pop3.disconnect().await;
+                        });
+                    }
+                    let _ = st.outbox.reset_transient_backoff(None, now_ms());
+                    st.outbox_wake.notify_one();
+                    st.send_records_wake.notify_one();
+                    st.send_buffer_wake.notify_one();
+                    let imap_ids: Vec<String> = st
+                        .store
+                        .lock()
+                        .unwrap()
+                        .accounts
+                        .iter()
+                        .filter(|a| a.receive_protocol != config::ReceiveProtocol::Pop3)
+                        .map(|a| a.id.clone())
+                        .collect();
+                    for id in imap_ids {
+                        st.pending_flag_flusher
+                            .wake_network_recovered(&wake_handle, &id);
+                    }
                 }
             });
 
@@ -8509,6 +8691,8 @@ pub fn run() {
                 gmail_delta_jobs: Mutex::default(),
                 freshness_jobs: Mutex::default(),
                 wake,
+                account_wakes: sync::AccountWakes::default(),
+                offline_wake_cooldown: Mutex::default(),
                 checks: sync::CheckMail::default(),
                 main_window_visible: AtomicBool::new(!stay_hidden),
             });
@@ -8631,6 +8815,8 @@ pub fn run() {
             prefetch_message,
             prefetch_message_view,
             notify_network_change,
+            detect_proxy_suggestion,
+            wake_offline_accounts,
             set_body_cache,
             cache_policy::preview_body_cache_cleanup,
             cache_policy::clear_body_cache,

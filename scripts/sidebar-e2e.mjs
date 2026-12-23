@@ -230,16 +230,28 @@ try {
 
   for (const [state, expectedText, expectedClass] of [
     ['online', '已同步 · 实时推送', ''], ['connecting', '正在同步…', 'connecting'],
-    ['error', 'jarvis@gmail.com 登录失败', 'error'], ['offline', '网络断开，正在重连…', 'offline'],
+    ['error', '1 个邮箱登录失败', 'error'], ['offline', '1 个邮箱未连接', 'partial'],
   ]) {
     const status = await run(`
       S.live.a1 = { state: ${JSON.stringify(state)}, detail: 'Server detail with <angle> and "quotes" END' };
+      S.live.a2 = { state: 'online', detail: 'Ready' };
       renderSidebar();
       const foot = document.querySelector('.side-foot');
-      return { text: foot.textContent.trim(), title: foot.title, dot: foot.querySelector('.dot').className };
+      const a1Icon = document.querySelector('[data-switch="a1"] .acct-status-icon');
+      const a2Icon = document.querySelector('[data-switch="a2"] .acct-status-icon');
+      return { text: foot.textContent.trim(), title: foot.title, dot: foot.querySelector('.dot').className, a1HasIcon: !!a1Icon, a2HasIcon: !!a2Icon };
     `);
-    check(`${state} status keeps its text, indicator and complete details`, status.text === expectedText && status.title.includes(expectedText) && status.title.includes('jarvis@gmail.com：Server detail with <angle> and "quotes" END') && status.title.includes('li@company.com：Ready') && status.dot.trim() === `dot ${expectedClass}`.trim(), status);
+    check(`${state} status keeps its text, indicator and complete details`, status.text === expectedText && status.title.includes(expectedText) && status.title.includes('jarvis@gmail.com：Server detail with <angle> and "quotes" END') && status.title.includes('li@company.com：Ready') && status.dot.trim() === `dot ${expectedClass}`.trim() && status.a1HasIcon === ['error', 'offline'].includes(state) && !status.a2HasIcon, status);
   }
+  const allOffline = await run(`
+    S.live.a1 = { state: 'offline', detail: 'a1 disconnected' };
+    S.live.a2 = { state: 'offline', detail: 'a2 disconnected' };
+    renderSidebar();
+    const foot = document.querySelector('.side-foot');
+    return { text: foot.textContent.trim(), dot: foot.querySelector('.dot').className };
+  `);
+  check("all accounts offline shows global network disconnect indicator", allOffline.text === '网络断开，正在重连…' && allOffline.dot.trim() === 'dot offline', allOffline);
+  await run(`S.live.a2 = { state: 'online', detail: 'Ready' };`);
 
   await run(`
     const bad = S.accounts[0];
@@ -269,10 +281,10 @@ try {
     const sr = document.querySelector('#sidebar').getBoundingClientRect();
     const tr = status.getBoundingClientRect();
     const text = status.querySelector('.sync-text');
-    return { outside: !scroll.contains(settings), shared: !!bottom && bottom.contains(settings) && bottom.contains(status), scroll: scroll.scrollTop, topBefore: before.top, topAfter: after.top, visible: after.top >= 0 && after.bottom <= innerHeight && after.left >= sr.left && after.right <= sr.right, noOverlap: after.right <= tr.left && tr.right <= sr.right, settingsWidth: after.width, truncated: !!text && text.scrollWidth > text.clientWidth, noSidebarOverflow: document.querySelector('#sidebar').scrollWidth <= document.querySelector('#sidebar').clientWidth };
+    return { outside: !scroll.contains(settings), shared: !!bottom && bottom.contains(settings) && bottom.contains(status), scroll: scroll.scrollTop, topBefore: before.top, topAfter: after.top, visible: after.top >= 0 && after.bottom <= innerHeight && after.left >= sr.left && after.right <= sr.right, noOverlap: after.right <= tr.left && tr.right <= sr.right, settingsWidth: after.width, syncText: text?.textContent?.trim() || '', fitsWithoutClipping: !!text && text.scrollWidth <= text.clientWidth + 1, noSidebarOverflow: document.querySelector('#sidebar').scrollWidth <= document.querySelector('#sidebar').clientWidth };
   `);
   check("settings and status share the fixed area outside overflowing folders", fixed.outside && fixed.shared && fixed.scroll > 0 && Math.abs(fixed.topBefore - fixed.topAfter) < 1 && fixed.visible, fixed);
-  check("long failing account cannot squeeze settings away or overflow the narrow sidebar", fixed.settingsWidth >= 60 && fixed.noOverlap && fixed.truncated && fixed.noSidebarOverflow, fixed);
+  check("long failing account keeps compact status readable without squeezing settings or overflowing the narrow sidebar", fixed.settingsWidth >= 60 && fixed.noOverlap && fixed.syncText === '1 个邮箱登录失败' && fixed.fitsWithoutClipping && fixed.noSidebarOverflow, fixed);
   await click('#sidebar [data-action="settings"]');
   await waitFor("document.querySelector('.sheet .settings-body')", "settings opened from fixed bottom button");
   check("fixed settings button still opens settings after navigation scrolls", await run(`return !!document.querySelector('.sheet .settings-body');`));
@@ -282,7 +294,7 @@ try {
   // sender avatars, including the same identity rendered in four locations.
   await run(`
     S.accounts = [...structuredClone(window.__sidebarOriginalAccounts), { id: 'a3', kind: 'qq', name: 'Third account', email: 'third@example.test' }];
-    S.live.a3 = { state: 'online', detail: 'Fixture' };
+    S.live = { a1: { state: 'online', detail: 'IMAP IDLE connected' }, a2: { state: 'online', detail: 'Ready' }, a3: { state: 'online', detail: 'Fixture' } };
     S.folders.a3 = [{ path: 'INBOX', name: '收件箱', role: 'inbox' }];
     const first = S.lists.get('a1|INBOX')[0];
     S.lists.set('a3|INBOX', [{ ...first, accountId: 'a3', uid: 99991, subject: 'Third account fixture' }]);
@@ -307,7 +319,7 @@ try {
     }));
   `);
   await click('[data-action="account-menu"]');
-  const pickerColors = await run(`return S.accounts.map(a => ({ id: a.id, color: getComputedStyle([...document.querySelectorAll('.menu [role="menuitemradio"]')].find(el => el.title === a.email).querySelector('.account-color')).backgroundColor }));`);
+  const pickerColors = await run(`return S.accounts.map(a => ({ id: a.id, color: getComputedStyle([...document.querySelectorAll('.menu [role="menuitemradio"]')].find(el => el.querySelector('.account-choice-label')?.textContent.trim() === a.email).querySelector('.account-color')).backgroundColor }));`);
   await run(`closeOverlay(); openSettings();`);
   const settingsColors = await run(`return S.accounts.map(a => ({ id: a.id, color: getComputedStyle(document.querySelector('[data-settings-account="' + a.id + '"] .account-color')).backgroundColor }));`);
   check('all three account colors agree across sidebar, picker, settings and aggregate rows', surfaces.every(item => item.sidebar && item.sidebar === item.row && item.sidebar === pickerColors.find(a => a.id === item.id)?.color && item.sidebar === settingsColors.find(a => a.id === item.id)?.color), surfaces);
