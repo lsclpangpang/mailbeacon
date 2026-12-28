@@ -234,3 +234,8 @@ test('reader surface spans full fluid width on wide monitors while plain prose k
   assert.doesNotMatch(composeCss, /max-width:\s*820px/);
   assert.match(styleCss, /\.mail-body\s+\.plain\s*\{[^}]*max-width:\s*86ch/);
 });
+
+test('virtualized mail list disables CSS scroll anchoring to prevent wheel runaway loop', () => {
+  const styleCss = readUi('style.css');
+  assert.match(styleCss, /\.rows\s*\{[^}]*overflow-anchor:\s*none;/);
+});
