@@ -983,7 +983,10 @@ fn eval_media_condition(raw: &str, depth: usize) -> MediaExprEval {
 /// preserving `prefers-color-scheme: light`, responsive, print, and other non-dark queries.
 fn filter_dark_media_query_list(raw: &str) -> MediaQueryFilter {
     let stripped = strip_css_comments(raw);
-    if !stripped.to_ascii_lowercase().contains("prefers-color-scheme") {
+    if !stripped
+        .to_ascii_lowercase()
+        .contains("prefers-color-scheme")
+    {
         return MediaQueryFilter::Unchanged;
     }
     let branches = split_top_level_commas(&stripped);
@@ -4061,7 +4064,8 @@ mod tests {
     }
 
     #[test]
-    fn dark_media_stripping_handles_unquoted_css_escapes_malformed_preludes_and_multiline_media_attrs() {
+    fn dark_media_stripping_handles_unquoted_css_escapes_malformed_preludes_and_multiline_media_attrs()
+     {
         // 1. Unquoted Tailwind/React-Email backslash escapes (`\"`, `\{`, `\}`, `\中`) before
         //    and inside dark `@media` blocks must never desynchronize quote or brace tracking.
         let escaped_css = r##"<head><style>
@@ -4167,7 +4171,8 @@ mod tests {
             "multiline body style media must keep non-dark branch cleanly: {clean_ml}"
         );
         assert!(
-            clean_ml.contains(r#"<source media="screen and (max-width: 600px)" srcset="cid:mob@1">"#),
+            clean_ml
+                .contains(r#"<source media="screen and (max-width: 600px)" srcset="cid:mob@1">"#),
             "multiline source media must collapse cleanly: {clean_ml}"
         );
     }
