@@ -507,6 +507,15 @@ pub fn clean_blocking_remote(html: &str) -> String {
 // 阅读器 HTML 安全净化与远程资源检测（IMG-2 & IMG-5）
 // ---------------------------------------------------------------------------
 
+#[inline]
+fn next_after_css_escape(s: &str, backslash_pos: usize) -> usize {
+    let next = backslash_pos + 1;
+    if next >= s.len() {
+        return s.len();
+    }
+    next + s[next..].chars().next().map_or(0, char::len_utf8)
+}
+
 fn strip_css_comments(css: &str) -> String {
     let bytes = css.as_bytes();
     let mut out = String::with_capacity(css.len());
@@ -515,11 +524,11 @@ fn strip_css_comments(css: &str) -> String {
     let mut quote: Option<u8> = None;
     while i < bytes.len() {
         let b = bytes[i];
+        if b == b'\\' {
+            i = next_after_css_escape(css, i);
+            continue;
+        }
         if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
             if b == q {
                 quote = None;
             }
@@ -652,7 +661,517 @@ fn scan_css_urls(css: &str) -> Vec<(Range<usize>, String)> {
     found
 }
 
-fn rewrite_css_urls_and_at_rules(css: &str) -> String {
+#[derive(Debug, PartialEq, Eq)]
+enum MediaQueryFilter {
+    Unchanged,
+    Filtered(String),
+    DropAll,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MediaExprEval {
+    AlwaysFalse,
+    AlwaysTrue,
+    Unchanged,
+    Simplified(String),
+}
+
+enum MediaToken<'a> {
+    Word(&'a str),
+    Paren(&'a str),
+}
+
+fn split_top_level_commas(input: &str) -> Vec<&str> {
+    let bytes = input.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut paren_depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i = next_after_css_escape(input, i);
+            continue;
+        }
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b',' if paren_depth == 0 => {
+                parts.push(&input[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+fn tokenize_media_top_level(input: &str) -> Option<Vec<(MediaToken<'_>, Range<usize>)>> {
+    let bytes = input.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'(' {
+            let open = i;
+            let mut depth = 1usize;
+            let mut quote: Option<u8> = None;
+            i += 1;
+            while i < bytes.len() && depth > 0 {
+                let b = bytes[i];
+                if b == b'\\' {
+                    i = next_after_css_escape(input, i);
+                    continue;
+                }
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                    i += 1;
+                    continue;
+                }
+                match b {
+                    b'"' | b'\'' => quote = Some(b),
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            if depth != 0 {
+                return None;
+            }
+            let close = i - 1;
+            tokens.push((MediaToken::Paren(&input[open + 1..close]), open..i));
+        } else if bytes[i] == b')' {
+            return None;
+        } else {
+            let start = i;
+            let mut quote: Option<u8> = None;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'\\' {
+                    i = next_after_css_escape(input, i);
+                    continue;
+                }
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                    i += 1;
+                    continue;
+                }
+                if b.is_ascii_whitespace() || b == b'(' || b == b')' {
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push((MediaToken::Word(&input[start..i]), start..i));
+        }
+    }
+    Some(tokens)
+}
+
+fn is_single_balanced_parens(s: &str) -> bool {
+    let trimmed = s.trim();
+    if !trimmed.starts_with('(') || !trimmed.ends_with(')') {
+        return false;
+    }
+    matches!(
+        tokenize_media_top_level(trimmed),
+        Some(tokens) if tokens.len() == 1 && matches!(tokens[0].0, MediaToken::Paren(_))
+    )
+}
+
+fn is_dark_color_scheme_feature(inner: &str) -> bool {
+    let trimmed = inner.trim();
+    if trimmed.contains('(') || trimmed.contains(')') {
+        return false;
+    }
+    let Some((name, value)) = trimmed.split_once(':') else {
+        return false;
+    };
+    name.trim().eq_ignore_ascii_case("prefers-color-scheme")
+        && value.trim().eq_ignore_ascii_case("dark")
+}
+
+fn eval_media_paren(inner: &str, depth: usize) -> MediaExprEval {
+    if depth > 16 {
+        return MediaExprEval::Unchanged;
+    }
+    if is_dark_color_scheme_feature(inner) {
+        return MediaExprEval::AlwaysFalse;
+    }
+    if !inner.contains('(') {
+        return MediaExprEval::Unchanged;
+    }
+    match eval_media_condition(inner, depth + 1) {
+        MediaExprEval::AlwaysFalse => MediaExprEval::AlwaysFalse,
+        MediaExprEval::AlwaysTrue => MediaExprEval::AlwaysTrue,
+        MediaExprEval::Unchanged => MediaExprEval::Unchanged,
+        MediaExprEval::Simplified(s) => {
+            if is_single_balanced_parens(&s) {
+                MediaExprEval::Simplified(s)
+            } else {
+                MediaExprEval::Simplified(format!("({s})"))
+            }
+        }
+    }
+}
+
+fn eval_media_condition(raw: &str, depth: usize) -> MediaExprEval {
+    if depth > 16 {
+        return MediaExprEval::Unchanged;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return MediaExprEval::Unchanged;
+    }
+    let Some(tokens) = tokenize_media_top_level(trimmed) else {
+        return MediaExprEval::Unchanged;
+    };
+    if tokens.is_empty() {
+        return MediaExprEval::Unchanged;
+    }
+
+    if let (MediaToken::Word(first), span) = &tokens[0] {
+        if first.eq_ignore_ascii_case("not") {
+            let rest = trimmed[span.end..].trim();
+            if rest.is_empty() {
+                return MediaExprEval::Unchanged;
+            }
+            return match eval_media_condition(rest, depth + 1) {
+                MediaExprEval::AlwaysFalse => MediaExprEval::AlwaysTrue,
+                MediaExprEval::AlwaysTrue => MediaExprEval::AlwaysFalse,
+                MediaExprEval::Unchanged => MediaExprEval::Unchanged,
+                MediaExprEval::Simplified(s) => MediaExprEval::Simplified(format!("not {s}")),
+            };
+        }
+    }
+
+    let mut segments: Vec<&str> = Vec::new();
+    let mut combinator: Option<bool> = None; // Some(true) = and, Some(false) = or
+    let mut seg_start: Option<usize> = None;
+    let mut seg_end = 0usize;
+
+    for (tok, span) in &tokens {
+        if let MediaToken::Word(w) = tok {
+            let is_and = w.eq_ignore_ascii_case("and");
+            let is_or = w.eq_ignore_ascii_case("or");
+            if is_and || is_or {
+                if let Some(prev) = combinator {
+                    if prev != is_and {
+                        return MediaExprEval::Unchanged;
+                    }
+                } else {
+                    combinator = Some(is_and);
+                }
+                if let Some(st) = seg_start.take() {
+                    segments.push(trimmed[st..seg_end].trim());
+                } else {
+                    return MediaExprEval::Unchanged;
+                }
+                continue;
+            }
+        }
+        if seg_start.is_none() {
+            seg_start = Some(span.start);
+        }
+        seg_end = span.end;
+    }
+    if let Some(st) = seg_start {
+        segments.push(trimmed[st..seg_end].trim());
+    } else {
+        return MediaExprEval::Unchanged;
+    }
+
+    if segments.len() == 1 {
+        if tokens.len() == 1 {
+            if let MediaToken::Paren(inner) = tokens[0].0 {
+                return eval_media_paren(inner, depth + 1);
+            }
+        }
+        return MediaExprEval::Unchanged;
+    }
+
+    let is_and = combinator.unwrap_or(true);
+    if is_and {
+        let mut rebuilt: Vec<String> = Vec::with_capacity(segments.len());
+        let mut simplified = false;
+        let mut all_true = true;
+        for seg in segments {
+            match eval_media_condition(seg, depth + 1) {
+                MediaExprEval::AlwaysFalse => return MediaExprEval::AlwaysFalse,
+                MediaExprEval::AlwaysTrue => {
+                    rebuilt.push(seg.to_string());
+                }
+                MediaExprEval::Unchanged => {
+                    all_true = false;
+                    rebuilt.push(seg.to_string());
+                }
+                MediaExprEval::Simplified(s) => {
+                    all_true = false;
+                    simplified = true;
+                    rebuilt.push(s);
+                }
+            }
+        }
+        if simplified {
+            MediaExprEval::Simplified(rebuilt.join(" and "))
+        } else if all_true {
+            MediaExprEval::AlwaysTrue
+        } else {
+            MediaExprEval::Unchanged
+        }
+    } else {
+        let mut kept: Vec<String> = Vec::with_capacity(segments.len());
+        let mut changed = false;
+        let mut any_true = false;
+        for seg in segments {
+            match eval_media_condition(seg, depth + 1) {
+                MediaExprEval::AlwaysFalse => {
+                    changed = true;
+                }
+                MediaExprEval::AlwaysTrue => {
+                    any_true = true;
+                    kept.push(seg.to_string());
+                }
+                MediaExprEval::Unchanged => {
+                    kept.push(seg.to_string());
+                }
+                MediaExprEval::Simplified(s) => {
+                    changed = true;
+                    kept.push(s);
+                }
+            }
+        }
+        if kept.is_empty() {
+            MediaExprEval::AlwaysFalse
+        } else if changed {
+            MediaExprEval::Simplified(kept.join(" or "))
+        } else if any_true {
+            MediaExprEval::AlwaysTrue
+        } else {
+            MediaExprEval::Unchanged
+        }
+    }
+}
+
+/// Filter a CSS media query list (from `@media` or a `media="..."` attribute) to neutralize
+/// `prefers-color-scheme: dark` branches on the reader's forced-light paper canvas while
+/// preserving `prefers-color-scheme: light`, responsive, print, and other non-dark queries.
+fn filter_dark_media_query_list(raw: &str) -> MediaQueryFilter {
+    let stripped = strip_css_comments(raw);
+    if !stripped.to_ascii_lowercase().contains("prefers-color-scheme") {
+        return MediaQueryFilter::Unchanged;
+    }
+    let branches = split_top_level_commas(&stripped);
+    let mut kept: Vec<String> = Vec::with_capacity(branches.len());
+    let mut changed = false;
+    for branch in branches {
+        let trimmed = branch.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match eval_media_condition(trimmed, 0) {
+            MediaExprEval::AlwaysFalse => {
+                changed = true;
+            }
+            MediaExprEval::AlwaysTrue | MediaExprEval::Unchanged => {
+                kept.push(trimmed.to_string());
+            }
+            MediaExprEval::Simplified(s) => {
+                changed = true;
+                kept.push(s);
+            }
+        }
+    }
+    if !changed {
+        MediaQueryFilter::Unchanged
+    } else if kept.is_empty() {
+        MediaQueryFilter::DropAll
+    } else {
+        MediaQueryFilter::Filtered(kept.join(", "))
+    }
+}
+
+fn is_css_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80
+}
+
+fn find_matching_brace_end(css: &str, open_brace: usize) -> usize {
+    let bytes = css.as_bytes();
+    let mut i = open_brace;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i = next_after_css_escape(css, i);
+            continue;
+        }
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn strip_dark_color_scheme_media_blocks(css: &str) -> String {
+    if !css.to_ascii_lowercase().contains("prefers-color-scheme") {
+        return css.to_string();
+    }
+    let bytes = css.as_bytes();
+    let mut out = String::with_capacity(css.len());
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i = next_after_css_escape(css, i);
+            continue;
+        }
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'@'
+            && i + 6 <= bytes.len()
+            && bytes[i..i + 6].eq_ignore_ascii_case(b"@media")
+            && (i + 6 == bytes.len() || !is_css_ident_char(bytes[i + 6]))
+        {
+            let prelude_start = i + 6;
+            let mut j = prelude_start;
+            let mut p_depth = 0usize;
+            let mut p_quote: Option<u8> = None;
+            let mut open_brace = None;
+            while j < bytes.len() {
+                let pb = bytes[j];
+                if pb == b'\\' {
+                    j = next_after_css_escape(css, j);
+                    continue;
+                }
+                if let Some(q) = p_quote {
+                    if pb == q {
+                        p_quote = None;
+                    }
+                    j += 1;
+                    continue;
+                }
+                match pb {
+                    b'"' | b'\'' => p_quote = Some(pb),
+                    b'(' => p_depth += 1,
+                    b')' => p_depth = p_depth.saturating_sub(1),
+                    b'{' if p_depth == 0 => {
+                        open_brace = Some(j);
+                        break;
+                    }
+                    b';' | b'}' if p_depth == 0 => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if let Some(brace_pos) = open_brace {
+                let prelude = &css[prelude_start..brace_pos];
+                match filter_dark_media_query_list(prelude) {
+                    MediaQueryFilter::DropAll => {
+                        out.push_str(&css[copied..i]);
+                        let block_end = find_matching_brace_end(css, brace_pos);
+                        copied = block_end;
+                        i = block_end;
+                        continue;
+                    }
+                    MediaQueryFilter::Filtered(kept) => {
+                        out.push_str(&css[copied..i]);
+                        out.push_str("@media ");
+                        out.push_str(&kept);
+                        out.push_str(" {");
+                        copied = brace_pos + 1;
+                        i = brace_pos + 1;
+                        continue;
+                    }
+                    MediaQueryFilter::Unchanged => {
+                        i = brace_pos + 1;
+                        continue;
+                    }
+                }
+            } else {
+                // Advance past the entire scanned prelude (and terminating `;`/`}` if present)
+                // so malformed/unclosed `@media` sequences remain strictly O(N).
+                i = if j < bytes.len() { j + 1 } else { j };
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    out.push_str(&css[copied..]);
+    out
+}
+
+fn normalize_safe_media_attr(raw: &str) -> Option<String> {
+    if raw
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    {
+        return None;
+    }
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(collapsed)
+    }
+}
+
+fn rewrite_css_urls_and_at_rules(css: &str, strip_dark_media: bool) -> String {
     let no_comments = strip_css_comments(css);
     // Strip @import and @charset statements
     let mut cleaned = String::with_capacity(no_comments.len());
@@ -661,17 +1180,19 @@ fn rewrite_css_urls_and_at_rules(css: &str) -> String {
     let mut quote: Option<u8> = None;
     while i < bytes.len() {
         let b = bytes[i];
+        if b == b'\\' {
+            let end = next_after_css_escape(&no_comments, i);
+            cleaned.push_str(&no_comments[i..end]);
+            i = end;
+            continue;
+        }
         if let Some(q) = quote {
-            cleaned.push(b as char);
-            if b == b'\\' && i + 1 < bytes.len() {
-                cleaned.push(bytes[i + 1] as char);
-                i += 2;
-                continue;
-            }
+            let ch = no_comments[i..].chars().next().unwrap();
+            cleaned.push(ch);
             if b == q {
                 quote = None;
             }
-            i += 1;
+            i += ch.len_utf8();
             continue;
         }
         if b == b'"' || b == b'\'' {
@@ -681,8 +1202,11 @@ fn rewrite_css_urls_and_at_rules(css: &str) -> String {
             continue;
         }
         if b == b'@' {
-            let rest_lower = no_comments[i..].to_ascii_lowercase();
-            if rest_lower.starts_with("@import") || rest_lower.starts_with("@charset") {
+            let is_import =
+                i + 7 <= bytes.len() && bytes[i..i + 7].eq_ignore_ascii_case(b"@import");
+            let is_charset =
+                i + 8 <= bytes.len() && bytes[i..i + 8].eq_ignore_ascii_case(b"@charset");
+            if is_import || is_charset {
                 let mut depth = 0usize;
                 while i < bytes.len() {
                     match bytes[i] {
@@ -710,6 +1234,12 @@ fn rewrite_css_urls_and_at_rules(css: &str) -> String {
         i += ch.len_utf8();
     }
 
+    let cleaned = if strip_dark_media {
+        strip_dark_color_scheme_media_blocks(&cleaned)
+    } else {
+        cleaned
+    };
+
     let urls = scan_css_urls(&cleaned);
     let mut out = String::with_capacity(cleaned.len());
     let mut copied = 0;
@@ -730,7 +1260,7 @@ fn rewrite_css_urls_and_at_rules(css: &str) -> String {
 }
 
 fn sanitize_css_declarations(style: &str) -> String {
-    let rewritten = rewrite_css_urls_and_at_rules(style);
+    let rewritten = rewrite_css_urls_and_at_rules(style, false);
     rewritten
         .split(';')
         .filter_map(|decl| {
@@ -743,6 +1273,8 @@ fn sanitize_css_declarations(style: &str) -> String {
             let prop_lower = prop.to_ascii_lowercase();
             if prop_lower == "behavior"
                 || prop_lower == "-moz-binding"
+                || prop_lower == "color-scheme"
+                || prop_lower == "supported-color-schemes"
                 || has_dangerous_css_token(decl)
             {
                 return None;
@@ -754,7 +1286,7 @@ fn sanitize_css_declarations(style: &str) -> String {
 }
 
 fn sanitize_css_stylesheet(css: &str) -> String {
-    let rewritten = rewrite_css_urls_and_at_rules(css);
+    let rewritten = rewrite_css_urls_and_at_rules(css, true);
     // Filter out individual declarations inside `{ ... }` blocks if they contain expression()/behavior/etc.
     let mut out = String::with_capacity(rewritten.len());
     let mut pos = 0;
@@ -986,6 +1518,17 @@ fn walk_reader<'a>(
             continue;
         }
         if tag == "style" {
+            let normalized_media = match child.attr("media") {
+                Some(raw) => match filter_dark_media_query_list(&raw) {
+                    MediaQueryFilter::DropAll => {
+                        child.remove_from_parent();
+                        continue;
+                    }
+                    MediaQueryFilter::Filtered(kept) => normalize_safe_media_attr(&kept),
+                    MediaQueryFilter::Unchanged => normalize_safe_media_attr(&raw),
+                },
+                None => None,
+            };
             let css = sanitize_css_stylesheet(&child.text());
             if css.is_empty() {
                 child.remove_from_parent();
@@ -1003,8 +1546,30 @@ fn walk_reader<'a>(
                         child.remove_attr(&n);
                     }
                 }
+                if let Some(safe_media) = normalized_media {
+                    child.set_attr("media", &safe_media);
+                } else {
+                    child.remove_attr("media");
+                }
             }
             continue;
+        }
+        if tag == "source" {
+            if let Some(raw_media) = child.attr("media") {
+                let normalized = match filter_dark_media_query_list(&raw_media) {
+                    MediaQueryFilter::DropAll => {
+                        child.remove_from_parent();
+                        continue;
+                    }
+                    MediaQueryFilter::Filtered(kept) => normalize_safe_media_attr(&kept),
+                    MediaQueryFilter::Unchanged => normalize_safe_media_attr(&raw_media),
+                };
+                if let Some(safe_media) = normalized {
+                    child.set_attr("media", &safe_media);
+                } else {
+                    child.remove_attr("media");
+                }
+            }
         }
         if tag == "img" && is_remote_tracking_pixel(&child) {
             pixels_to_remove.push(child);
@@ -1040,12 +1605,27 @@ pub fn sanitize_and_detect_remote_reader_html(html: &str) -> (String, bool) {
             n.node_name()
                 .is_some_and(|name| name.eq_ignore_ascii_case("style"))
         }) {
+            let media_attr = match style_node.attr("media") {
+                Some(raw) => match filter_dark_media_query_list(&raw) {
+                    MediaQueryFilter::DropAll => continue,
+                    MediaQueryFilter::Filtered(kept) => normalize_safe_media_attr(&kept),
+                    MediaQueryFilter::Unchanged => normalize_safe_media_attr(&raw),
+                },
+                None => None,
+            };
             let sanitized = sanitize_css_stylesheet(&style_node.text());
             if !sanitized.is_empty() {
                 if !has_remote && css_contains_remote_url(&sanitized) {
                     has_remote = true;
                 }
-                head_styles.push(format!("<style>{sanitized}</style>"));
+                if let Some(media) = media_attr {
+                    head_styles.push(format!(
+                        "<style media=\"{}\">{sanitized}</style>",
+                        escape_html_attr(&media)
+                    ));
+                } else {
+                    head_styles.push(format!("<style>{sanitized}</style>"));
+                }
             }
         }
     }
@@ -1982,10 +2562,22 @@ pub fn detect_has_remote_resources(html: &str) -> bool {
                 continue;
             }
             if tag == "style" {
+                if node.attr("media").is_some_and(|raw| {
+                    filter_dark_media_query_list(&raw) == MediaQueryFilter::DropAll
+                }) {
+                    continue;
+                }
                 let sanitized = sanitize_css_stylesheet(&node.text());
                 if css_contains_remote_url(&sanitized) {
                     return true;
                 }
+                continue;
+            }
+            if tag == "source"
+                && node.attr("media").is_some_and(|raw| {
+                    filter_dark_media_query_list(&raw) == MediaQueryFilter::DropAll
+                })
+            {
                 continue;
             }
             for attr in node.attrs() {
@@ -3330,5 +3922,253 @@ mod tests {
                 "must preserve {kept}: {clean_kept}"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_reader_html_neutralizes_dark_color_scheme_media_while_keeping_light_and_layout() {
+        let html = r##"<!doctype html><html>
+            <head>
+              <style>
+                :root { color-scheme: light dark; supported-color-schemes: light dark; --ink: #18181b; }
+                body { color: #24292f; background: transparent; }
+                @media (prefers-color-scheme: dark) {
+                  body, p { color: #f0f6fc !important; }
+                  .card { background-image: url("https://cdn.example.com/dark-only-bg.png"); }
+                  .quote::after { content: "}"; color: #ffffff; }
+                }
+                @media(prefers-color-scheme:dark){.minified-dark{color:#fefefe}}
+                @media screen and (PREFERS-COLOR-SCHEME : DARK) and (max-width: 600px) {
+                  .mobile-dark { color: #fafafa; }
+                }
+                @media (prefers-color-scheme: dark), screen and (max-width: 600px) {
+                  .responsive-box { width: 100%; }
+                }
+                @media (prefers-color-scheme: light) {
+                  .light-only { color: #111111; }
+                }
+                @media only screen and (max-width: 640px) {
+                  .container { padding: 8px; }
+                }
+                @supports (display: grid) {
+                  @media (prefers-color-scheme: dark) {
+                    .nested-dark { color: #eeeeee; }
+                  }
+                  .grid-keep { display: grid; }
+                }
+                @media not all and (prefers-color-scheme: dark) {
+                  .not-dark-light { color: #222222; }
+                }
+                @media ((prefers-color-scheme: dark) or (min-width: 480px)) {
+                  .mq4-or-keep { font-size: 16px; }
+                }
+              </style>
+              <style media="(prefers-color-scheme: dark)">
+                .head-media-dark { color: #fdfdfd; background-image: url("https://cdn.example.com/head-dark.png"); }
+              </style>
+              <style media="(prefers-color-scheme: light)">
+                .head-media-light { color: #121212; }
+              </style>
+            </head>
+            <body style="color-scheme: dark; color: #1f2328">
+              <style media="only screen and (prefers-color-scheme: dark)">
+                .body-media-dark { color: #fcfcfc; }
+              </style>
+              <style media="(prefers-color-scheme: dark), (max-width: 520px)">
+                .body-media-mixed { width: 100%; }
+              </style>
+              <picture>
+                <source media="(prefers-color-scheme: dark)" srcset="https://cdn.example.com/dark-logo-white.png">
+                <source media="(max-width: 600px)" srcset="cid:mobile-light@1">
+                <img src="cid:desktop-light@1" alt="Logo">
+              </picture>
+              <p style="color-scheme: dark; color: #24292f;">Hello light paper</p>
+            </body></html>"##;
+
+        let (clean, has_remote) = sanitize_and_detect_remote_reader_html(html);
+        assert!(
+            !has_remote,
+            "remote URLs inside stripped dark-only CSS/<source> must not trigger has_remote: {clean}"
+        );
+        assert_eq!(
+            detect_has_remote_resources(html),
+            has_remote,
+            "single-pass and two-pass remote detection must agree on dark-only resources"
+        );
+        assert_eq!(
+            detect_has_remote_resources(&clean),
+            has_remote,
+            "re-scanning sanitized HTML must agree on remote flag"
+        );
+
+        for stripped in [
+            "#f0f6fc",
+            "dark-only-bg.png",
+            "#ffffff",
+            ".mobile-dark",
+            "#fafafa",
+            ".nested-dark",
+            "#eeeeee",
+            ".head-media-dark",
+            "head-dark.png",
+            ".body-media-dark",
+            ".minified-dark",
+            "#fefefe",
+            "dark-logo-white.png",
+            "color-scheme: light dark",
+            "supported-color-schemes",
+            "style=\"color-scheme",
+        ] {
+            assert!(
+                !clean.contains(stripped),
+                "dark-mode rule/asset `{stripped}` must be neutralized: {clean}"
+            );
+        }
+
+        for kept in [
+            "--ink: #18181b",
+            "color: #24292f",
+            "@media screen and (max-width: 600px)",
+            ".responsive-box",
+            "@media (prefers-color-scheme: light)",
+            ".light-only",
+            "@media only screen and (max-width: 640px)",
+            ".container",
+            ".grid-keep",
+            "not all and (prefers-color-scheme: dark)",
+            ".not-dark-light",
+            "@media (min-width: 480px)",
+            ".mq4-or-keep",
+            ".head-media-light",
+            "media=\"(max-width: 520px)\"",
+            ".body-media-mixed",
+            "cid:mobile-light@1",
+            "cid:desktop-light@1",
+            "style=\"color: #1f2328\"",
+            "<p style=\"color: #24292f\">Hello light paper</p>",
+        ] {
+            assert!(
+                clean.contains(kept),
+                "non-dark rule/content `{kept}` must survive: {clean}"
+            );
+        }
+
+        // Pure dark-only <style> block collapses completely without leaving empty <style></style>.
+        let dark_only = r#"<head><style>@media (prefers-color-scheme: dark) { p { color: #fff; } }</style></head><body><p>Hi</p></body>"#;
+        let (clean_dark_only, remote_dark_only) = sanitize_and_detect_remote_reader_html(dark_only);
+        assert!(!remote_dark_only);
+        assert!(!clean_dark_only.contains("<style"), "{clean_dark_only}");
+        assert!(clean_dark_only.contains("<p>Hi</p>"), "{clean_dark_only}");
+    }
+
+    #[test]
+    fn dark_media_stripping_handles_unquoted_css_escapes_malformed_preludes_and_multiline_media_attrs() {
+        // 1. Unquoted Tailwind/React-Email backslash escapes (`\"`, `\{`, `\}`, `\中`) before
+        //    and inside dark `@media` blocks must never desynchronize quote or brace tracking.
+        let escaped_css = r##"<head><style>
+            .after\:content-\[\"a\"\] { color: #111111; }
+            @media (prefers-color-scheme: dark) {
+              .dark-after-escaped-quote { color: #f0f6fc; }
+              .inside\:content-\[\"b\"\] { color: #fafafa; }
+              .inside-brace-\[\{\] { color: #fbfbfb; }
+              .inside-close-\[\}\] { color: #fcfcfc; }
+              .inside-quoted::after { content: "escaped\\"; color: #fdfdfd; }
+              .inside-utf8-\中 { color: #fefefe; }
+            }
+            .survives-after-dark { color: #222222; }
+        </style></head><body><p>ok</p></body>"##;
+        let (clean_escaped, has_remote_escaped) =
+            sanitize_and_detect_remote_reader_html(escaped_css);
+        assert!(!has_remote_escaped);
+        for stripped in [
+            ".dark-after-escaped-quote",
+            "#f0f6fc",
+            ".inside\\:content-",
+            "#fafafa",
+            ".inside-brace-",
+            "#fbfbfb",
+            ".inside-close-",
+            "#fcfcfc",
+            ".inside-quoted",
+            "#fdfdfd",
+            ".inside-utf8-",
+            "#fefefe",
+        ] {
+            assert!(
+                !clean_escaped.contains(stripped),
+                "escaped dark-mode rule `{stripped}` must be stripped: {clean_escaped}"
+            );
+        }
+        for kept in [
+            r#".after\:content-\[\"a\"\]"#,
+            "#111111",
+            ".survives-after-dark",
+            "#222222",
+        ] {
+            assert!(
+                clean_escaped.contains(kept),
+                "surrounding light rule `{kept}` must survive: {clean_escaped}"
+            );
+        }
+
+        // 2. Malformed/unclosed `@media (` and `@media ;` sequences must stay strictly O(N)
+        //    and still strip subsequent dark blocks after `;`.
+        let unclosed_many = format!(
+            "{}.x {{ content: 'prefers-color-scheme'; }}",
+            "@media (".repeat(15_000)
+        );
+        let t0 = std::time::Instant::now();
+        let unclosed_out = sanitize_css_stylesheet(&unclosed_many);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "unclosed `@media (` scan must be linear time, took {:?}",
+            t0.elapsed()
+        );
+        assert!(unclosed_out.contains("prefers-color-scheme"));
+
+        let semicolon_many = format!(
+            "{}@media (prefers-color-scheme: dark) {{ .dark-after-semi {{ color: #ffffff; }} }} .keep-after-semi {{ color: #333333; }}",
+            "@media ; ".repeat(15_000)
+        );
+        let t1 = std::time::Instant::now();
+        let semi_out = sanitize_css_stylesheet(&semicolon_many);
+        assert!(
+            t1.elapsed() < std::time::Duration::from_secs(2),
+            "`@media ;` scan must be linear time, took {:?}",
+            t1.elapsed()
+        );
+        assert!(!semi_out.contains(".dark-after-semi"));
+        assert!(!semi_out.contains("#ffffff"));
+        assert!(semi_out.contains(".keep-after-semi"));
+        assert!(semi_out.contains("#333333"));
+
+        // 3. Multi-line HTML whitespace (`\n`/`\t`) in `<style media>` & `<source media>` is
+        //    collapsed cleanly while non-whitespace control characters strip the attribute.
+        let multiline = "<head>\
+            <style media=\"screen and\n\t(max-width: 600px)\">.head-ml { width: 100%; }</style>\
+            <style media=\"screen\x07and (max-width: 600px)\">.head-ctrl { color: #444; }</style>\
+            </head><body>\
+            <style media=\"\n\t(prefers-color-scheme: dark),\n\t(max-width: 500px)\t\">.body-ml { padding: 4px; }</style>\
+            <picture>\
+              <source media=\"screen and\n\t(max-width: 600px)\" srcset=\"cid:mob@1\">\
+              <img src=\"cid:desk@1\">\
+            </picture></body>";
+        let (clean_ml, has_remote_ml) = sanitize_and_detect_remote_reader_html(multiline);
+        assert!(!has_remote_ml);
+        assert!(
+            clean_ml.contains(r#"<style media="screen and (max-width: 600px)">.head-ml"#),
+            "multiline head style media must collapse cleanly: {clean_ml}"
+        );
+        assert!(
+            clean_ml.contains("<style>.head-ctrl"),
+            "control char in media attr must drop unsafe media attr: {clean_ml}"
+        );
+        assert!(
+            clean_ml.contains(r#"<style media="(max-width: 500px)">.body-ml"#),
+            "multiline body style media must keep non-dark branch cleanly: {clean_ml}"
+        );
+        assert!(
+            clean_ml.contains(r#"<source media="screen and (max-width: 600px)" srcset="cid:mob@1">"#),
+            "multiline source media must collapse cleanly: {clean_ml}"
+        );
     }
 }

@@ -28,7 +28,9 @@
   function spaceScrollPlan({ outer, inner, frameTop, frameBottom, viewportTop, viewportBottom }) {
     const outerRemaining = scrollRemaining(outer);
     const innerRemaining = scrollRemaining(inner);
-    const height = Number.isFinite(outer?.clientHeight) ? outer.clientHeight : 0;
+    const hasViewport = Number.isFinite(viewportTop) && Number.isFinite(viewportBottom) && viewportBottom > viewportTop;
+    const outerH = Number.isFinite(outer?.clientHeight) ? outer.clientHeight : 0;
+    const height = hasViewport ? Math.min(outerH || Infinity, viewportBottom - viewportTop) : outerH;
     const page = Math.max(1, height * 0.9);
 
     if (innerRemaining > BOTTOM_TOLERANCE) {
@@ -58,6 +60,33 @@
 
     return outerRemaining > BOTTOM_TOLERANCE
       ? { target: "outer", top: Math.min(page, outerRemaining) }
+      : null;
+  }
+
+  function spaceBackwardPlan({ outer, inner, frameTop, frameBottom, viewportTop, viewportBottom }) {
+    const outerTop = Number.isFinite(outer?.scrollTop) ? Math.max(0, outer.scrollTop) : 0;
+    const innerTop = Number.isFinite(inner?.scrollTop) ? Math.max(0, inner.scrollTop) : 0;
+    const hasViewport = Number.isFinite(viewportTop) && Number.isFinite(viewportBottom) && viewportBottom > viewportTop;
+    const outerH = Number.isFinite(outer?.clientHeight) ? outer.clientHeight : 0;
+    const height = hasViewport ? Math.min(outerH || Infinity, viewportBottom - viewportTop) : outerH;
+    const page = Math.max(1, height * 0.9);
+
+    if (innerTop > BOTTOM_TOLERANCE) {
+      const hasGeometry = [frameTop, frameBottom, viewportTop, viewportBottom].every(Number.isFinite);
+      if (hasGeometry && viewportBottom - frameBottom > BOTTOM_TOLERANCE && outerTop > BOTTOM_TOLERANCE) {
+        return { target: "outer", top: -Math.min(page, outerTop, viewportBottom - frameBottom) };
+      }
+      const visibleHeight = hasGeometry
+        ? Math.max(0, Math.min(frameBottom, viewportBottom) - Math.max(frameTop, viewportTop))
+        : height;
+      if (hasGeometry && visibleHeight === 0) {
+        return outerTop > BOTTOM_TOLERANCE ? { target: "outer", top: -Math.min(page, outerTop) } : null;
+      }
+      return { target: "inner", top: -Math.min(Math.max(1, visibleHeight * 0.9), innerTop) };
+    }
+
+    return outerTop > BOTTOM_TOLERANCE
+      ? { target: "outer", top: -Math.min(page, outerTop) }
       : null;
   }
 
@@ -259,7 +288,7 @@
     };
   }
 
-  const api = { nextMailTarget, shouldSpaceScrollFirst, spaceScrollPlan, readerHintLabels, inspectMailLink };
+  const api = { nextMailTarget, shouldSpaceScrollFirst, spaceScrollPlan, spaceBackwardPlan, readerHintLabels, inspectMailLink };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.MailBeaconReaderNav = api;
 })(typeof window !== "undefined" ? window : globalThis);

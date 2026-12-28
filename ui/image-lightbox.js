@@ -318,11 +318,12 @@
 
   function close() {
     if (!state) return false;
-    const { host, returnFocusEl } = state;
+    const { host, returnFocusEl, onStateChange } = state;
     state = null;
     ++sessionSeq;
     root.removeEventListener?.("keydown", onCaptureKeyDown, true);
     host?.remove?.();
+    onStateChange?.(false);
     if (returnFocusEl && returnFocusEl.isConnected !== false && typeof returnFocusEl.focus === "function") {
       try {
         returnFocusEl.focus({ preventScroll: true });
@@ -383,6 +384,7 @@
       accountId: options.accountId ?? null,
       invoke: options.invoke || null,
       toast: options.toast || null,
+      onStateChange: typeof options.onStateChange === "function" ? options.onStateChange : null,
       returnFocusEl: previousFocus,
       mode: "fit",
       scale: 1,
@@ -481,6 +483,7 @@
 
     doc.body.appendChild(host);
     root.addEventListener?.("keydown", onCaptureKeyDown, true);
+    state.onStateChange?.(true);
     renderCurrentImage();
     host.querySelector('[data-lightbox-action="close"]')?.focus?.({ preventScroll: true });
     return true;

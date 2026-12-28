@@ -12,7 +12,7 @@
 .saved-search-name strong { color: var(--text); max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .search-save { margin-left: auto; font-size: 12px; white-space: nowrap; }
 
-.productivity-sheet { width: min(540px, calc(100vw - 40px)); max-height: calc(100vh - 64px); overflow: auto; }
+.productivity-sheet { width: min(540px, calc(100vw - 40px)); max-height: calc(100vh - 88px); overflow: auto; }
 .productivity-fields { display: grid; gap: 14px; padding: 20px 24px; }
 .productivity-fields > label { display: grid; grid-template-columns: 92px minmax(0, 1fr); align-items: center; gap: 12px; font-size: 13px; color: var(--text-2); }
 .productivity-fields input:not([type="checkbox"]), .productivity-fields select { width: 100%; min-width: 0; }
@@ -29,7 +29,7 @@
 .productivity-checks input[type="checkbox"] { accent-color: var(--accent); }
 .productivity-dates { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .productivity-dates label { display: grid; gap: 6px; font-size: 12px; color: var(--text-2); }
-.productivity-error { color: var(--danger); font-size: 12px; overflow-wrap: anywhere; }
+.productivity-error { color: var(--danger-text, var(--danger)); font-size: 12px; overflow-wrap: anywhere; }
 .productivity-sheet .hint { margin: 0; line-height: 1.6; color: var(--text-3); font-size: 12px; }
 .snooze-presets { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
 
@@ -53,7 +53,7 @@
   position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 90;
   display: grid; gap: 6px; width: min(620px, calc(100vw - 40px)); pointer-events: none;
 }
-body:has(.compose-dock:not([hidden])) .send-buffer-stack { bottom: 72px; }
+body:has(.compose-dock:not([hidden])) .send-buffer-stack { bottom: var(--compose-dock-offset, 72px); }
 body:has(#compose-host:not([hidden])) .send-buffer-stack {
   left: 20px; transform: none;
   width: min(440px, calc(100vw - 688px));
@@ -68,7 +68,7 @@ body.rail-collapsed:has(> #compose-host.is-docked:not([hidden])) .send-buffer-st
   width: min(420px, calc(var(--list-w, 400px) - 40px));
 }
 .send-buffer-item {
-  display: flex; align-items: center; gap: 10px; min-height: 42px; padding: 8px 14px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-height: 42px; padding: 8px 14px;
   border-radius: var(--r-md, 8px); color: #fff;
   background: var(--toast-bg, rgba(24, 24, 27, 0.92)); border: 0.5px solid var(--toast-border, rgba(255, 255, 255, 0.12));
   backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
@@ -106,7 +106,7 @@ body.rail-collapsed:has(> #compose-host.is-docked:not([hidden])) .send-buffer-st
   margin: 8px 0; padding: 0 14px; font-size: 11.5px; line-height: 1.55;
   color: var(--muted); font-variant-numeric: tabular-nums;
 }
-.attachment-center-error { color: var(--danger); }
+.attachment-center-error { color: var(--danger-text, var(--danger)); }
 .attachment-items { flex: 1; overflow: auto; padding: 4px 0; }
 .attachment-item {
   display: flex; gap: 6px; align-items: center; margin: 0 8px; padding: 7px 6px;
@@ -153,9 +153,14 @@ body.rail-collapsed:has(> #compose-host.is-docked:not([hidden])) .send-buffer-st
 .selection-mode [data-select-mail], .bulk-bar { animation: productivity-appear var(--productivity-duration) ease-out; }
 @keyframes productivity-appear { from { opacity: 0; } to { opacity: 1; } }
 @media (max-width: 1040px) {
-  body:has(#compose-host:not([hidden])) .send-buffer-stack {
+  body:has(#compose-host:not([hidden])) .send-buffer-stack,
+  body:has(#reader #compose-host:not([hidden])) .send-buffer-stack,
+  body:has(> #compose-host.is-docked:not([hidden])) .send-buffer-stack,
+  body.rail-collapsed:has(#reader #compose-host:not([hidden])) .send-buffer-stack,
+  body.rail-collapsed:has(> #compose-host.is-docked:not([hidden])) .send-buffer-stack {
     left: 50%; transform: translateX(-50%);
-    width: min(560px, calc(100vw - 32px)); bottom: min(50vh, 440px);
+    width: min(560px, calc(100vw - 32px)); max-width: calc(100vw - 32px);
+    bottom: min(50vh, 440px);
   }
 }
 @media (max-width: 700px) {

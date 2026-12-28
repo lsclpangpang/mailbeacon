@@ -97,6 +97,10 @@ function loadAppContext({ innerWidth = 390 } = {}) {
     MailBeaconProductivity: require('../ui/productivity-panels.js'),
     MailBeaconSidebarCounts: require('../ui/sidebar-counts.js'),
     MailBeaconReaderNav: require('../ui/reader-nav.js'),
+    MailBeaconReaderMotion: require('../ui/reader-motion.js'),
+    MailBeaconRecipients: require('../ui/recipients.js'),
+    MailBeaconQuote: require('../ui/compose-quote.js'),
+    MailBeaconNativeMenu: require('../ui/native-menu.js'),
     __TAURI__: { core: { invoke: async () => [] }, event: { listen: async () => {} } },
   };
   const context = vm.createContext({
@@ -112,14 +116,18 @@ function loadAppContext({ innerWidth = 390 } = {}) {
     globalThis.api = {
       S, accountShortLabel, setDrawerOpen, isDrawerOpen, applyLayout,
       renderWelcome, leaveWelcome, renderProductivityList, showMessageMenu,
-      onKey,
+      onKey, clampListWidth, fitMailFrame, syncSettingsNavActive, requestOverlayClose,
+      nativeMenuStates, runNativeMenuAction, renderRecipientFieldFeedback,
       setShowMenu(fn) { showMenu = fn; },
+      setAttachmentCenter(c, scope) { attachmentCenter = c; attachmentCenterScope = scope; },
+      getAttachmentCenter() { return { center: attachmentCenter, scope: attachmentCenterScope }; },
     };
   `, context);
 
   return {
     ...context.api,
     window: windowObj,
+    document,
     app,
     sidebar,
     list,
@@ -238,4 +246,283 @@ test('reader surface spans full fluid width on wide monitors while plain prose k
 test('virtualized mail list disables CSS scroll anchoring to prevent wheel runaway loop', () => {
   const styleCss = readUi('style.css');
   assert.match(styleCss, /\.rows\s*\{[^}]*overflow-anchor:\s*none;/);
+});
+
+test('dark-mode HTML mail and quote iframes isolate color-scheme: light, slim scrollbars, and neutralize dark media queries', () => {
+  const styleCss = readUi('style.css');
+  assert.match(styleCss, /\.mail-body\s+iframe\s*\{[^}]*color-scheme:\s*light;/);
+  assert.match(styleCss, /#compose-quote-frame\s*\{[^}]*color-scheme:\s*light;/);
+
+  const quoteMod = require('../ui/compose-quote.js');
+  const cleanedCss = quoteMod.sanitizeCss('@media (prefers-color-scheme: dark) { p { color: #fff; } } @media (max-width: 600px) { p { font-size: 14px; } }');
+  assert.doesNotMatch(cleanedCss, /prefers-color-scheme\s*:\s*dark/i);
+  assert.match(cleanedCss, /max-width:\s*600px/);
+
+  const preview = quoteMod.previewDocument({ html: '<style>@media (prefers-color-scheme: dark){p{color:#fff}}</style><p>Hello</p>' });
+  assert.match(preview, /<meta name="color-scheme" content="light only">/);
+  assert.match(preview, /:root\{color-scheme:light only\}/);
+  assert.match(preview, /padding:12px 14px/);
+  assert.match(preview, /::-webkit-scrollbar/);
+  assert.doesNotMatch(preview, /\(prefers-color-scheme:\s*dark\)\{p\{color:#fff\}\}/i);
+
+  const appJs = readUi('app.js');
+  assert.match(appJs, /<meta name="color-scheme" content="light only">/);
+  assert.match(appJs, /:root\{color-scheme:light only\}/);
+});
+
+test('toast lifts above lightboxes/previews and avoids compose-dock and send-buffer-stack collisions', () => {
+  const styleCss = readUi('style.css');
+  const prodCss = readUi('productivity.css');
+  assert.match(styleCss, /\.toast\s*\{[^}]*z-index:\s*1400;/);
+  assert.match(styleCss, /body:has\(\.compose-dock:not\(\[hidden\]\)\)\s+\.toast/);
+  assert.match(styleCss, /body:has\(#send-buffer-stack:not\(:empty\)\)\s+\.toast/);
+  assert.match(prodCss, /@media\s*\(max-width:\s*1040px\)[\s\S]*body\.rail-collapsed:has\(>\s*#compose-host\.is-docked:not\(\[hidden\]\)\)\s+\.send-buffer-stack/);
+  assert.match(prodCss, /\.send-buffer-item\s*\{[^}]*flex-wrap:\s*wrap;/);
+});
+
+test('settings-nav uses static flow without negative margins and responsive insets protect macOS/Windows chrome', () => {
+  const styleCss = readUi('style.css');
+  const navBlock = styleCss.match(/\.settings-nav\s*\{([^}]*)\}/);
+  assert.ok(navBlock);
+  assert.match(navBlock[1], /flex:\s*none;/);
+  assert.match(navBlock[1], /position:\s*static;/);
+  assert.match(navBlock[1], /margin:\s*0;/);
+  assert.doesNotMatch(navBlock[1], /-\d+px/);
+
+  assert.match(styleCss, /\.toolbar\s*\{[^}]*overflow-x:\s*auto;\s*scrollbar-width:\s*none;/);
+  assert.match(styleCss, /\.toolbar::-webkit-scrollbar\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(styleCss, /\.tb-btn\s*\{[^}]*flex:\s*none;/);
+  assert.match(styleCss, /@media\s*\(max-width:\s*840px\)[\s\S]*\.list-head,\s*body\.rail-collapsed\s+\.list-head\s*\{\s*padding-left:\s*calc\(var\(--window-controls-inset\)\s*\+\s*var\(--app-menu-inset\)\s*\+\s*12px\);/);
+  assert.match(styleCss, /@media\s*\(max-width:\s*640px\)[\s\S]*\.toolbar\s*\{\s*padding:\s*0\s+12px\s+0\s+calc\(var\(--window-controls-inset\)\s*\+\s*var\(--app-menu-inset\)\s*\+\s*12px\);/);
+  assert.match(styleCss, /\.app\.is-welcome\s+\.list-splitter/);
+  assert.doesNotMatch(styleCss, /\.row:focus-within\s+\.row-actions/);
+  assert.match(styleCss, /--danger-text:\s*#b91c1c;/);
+  assert.match(styleCss, /--danger-text:\s*#f87171;/);
+});
+
+test('docked quick-reply expands height when headers/picker/confirm open and scopes 210px cap away from nested compose-body', () => {
+  const composeCss = readUi('compose-session.css');
+  assert.match(composeCss, /#compose-host\s+\.compose-sheet\s*>\s*\.compose-body,\s*[\r\n]+#compose-host\s+\.compose-sheet\s+\.compose-editor\s*\{[^}]*max-height:\s*210px;/);
+  assert.match(composeCss, /#compose-host\s+\.compose-sheet\s+\.compose-editor\s+\.compose-body\s*\{[^}]*max-height:\s*none;/);
+  assert.match(composeCss, /\.inline-headers-open[\s\S]*max-height:\s*min\(74vh,\s*calc\(100vh\s*-\s*80px\)\)/);
+});
+
+test('clampListWidth reserves sidebar + 460px reader space and caps at 600px', () => {
+  const ctx = loadAppContext({ innerWidth: 1366 });
+  ctx.S.ui = { listWidth: 900, collapsed: false };
+  assert.equal(ctx.clampListWidth(900), 600);
+  ctx.window.innerWidth = 1093;
+  assert.equal(ctx.clampListWidth(900), 381);
+  ctx.window.innerWidth = 960;
+  assert.equal(ctx.clampListWidth(900), 280);
+  ctx.S.ui.collapsed = true;
+  assert.equal(ctx.clampListWidth(900), 500);
+});
+
+test('renderProductivityList yields to S.searching and disposes mounted attachmentCenter for clean remount', () => {
+  const ctx = loadAppContext({ innerWidth: 1280 });
+  let disposed = 0;
+  ctx.S.folder = '__attachments';
+  ctx.S.searching = true;
+  ctx.setAttachmentCenter({ dispose() { disposed++; } }, '["all",[]]');
+  assert.equal(ctx.renderProductivityList(), false);
+  assert.equal(disposed, 1);
+  assert.equal(ctx.getAttachmentCenter().center, null);
+  assert.equal(ctx.getAttachmentCenter().scope, '');
+});
+
+test('fitMailFrame shrinks when body reflows shorter and latches overflowY=auto when scrollH + hbar > 8000', () => {
+  const ctx = loadAppContext({ innerWidth: 1440 });
+  const de = { style: { overflowY: '' }, scrollHeight: 2600, clientHeight: 2600, scrollWidth: 600, clientWidth: 600 };
+  const body = { scrollHeight: 2600, offsetHeight: 2600 };
+  const frame = { style: { height: '200px' }, clientWidth: 600, clientHeight: 2600 };
+  const doc = { documentElement: de, body, defaultView: { innerHeight: 2600 } };
+  ctx.fitMailFrame(frame, doc);
+  assert.equal(frame.style.height, '2600px');
+
+  frame.clientWidth = 1000;
+  body.scrollHeight = 1200;
+  body.offsetHeight = 1200;
+  ctx.fitMailFrame(frame, doc);
+  assert.equal(frame.style.height, '1200px');
+  assert.equal(de.style.overflowY, 'hidden');
+
+  frame.clientWidth = 700;
+  de.scrollWidth = 1200;
+  de.clientWidth = 700;
+  de.clientHeight = 7983;
+  doc.defaultView.innerHeight = 8000;
+  body.scrollHeight = 7992;
+  body.offsetHeight = 7992;
+  de.scrollHeight = 7992;
+  ctx.fitMailFrame(frame, doc);
+  assert.equal(de.style.overflowY, 'auto');
+  assert.equal(frame.style.height, '8000px');
+});
+
+test('spaceScrollPlan clamps page size to docked compose top and spaceBackwardPlan pages up stopping at top', () => {
+  const nav = require('../ui/reader-nav.js');
+  const fwd = nav.spaceScrollPlan({
+    outer: { scrollTop: 0, clientHeight: 800, scrollHeight: 2400 },
+    inner: null,
+    viewportTop: 52,
+    viewportBottom: 452,
+  });
+  assert.deepEqual(fwd, { target: 'outer', top: 360 });
+
+  const backInner = nav.spaceBackwardPlan({
+    outer: { scrollTop: 100, clientHeight: 600, scrollHeight: 8200 },
+    inner: { scrollTop: 500, clientHeight: 8000, scrollHeight: 12000 },
+    frameTop: 52,
+    frameBottom: 652,
+    viewportTop: 52,
+    viewportBottom: 652,
+  });
+  assert.deepEqual(backInner, { target: 'inner', top: -500 });
+
+  const atTop = nav.spaceBackwardPlan({
+    outer: { scrollTop: 0, clientHeight: 600, scrollHeight: 1200 },
+    inner: { scrollTop: 0, clientHeight: 800, scrollHeight: 800 },
+    viewportTop: 52,
+    viewportBottom: 652,
+  });
+  assert.equal(atTop, null);
+});
+
+test('syncSettingsNavActive toggles active + aria-current and requestOverlayClose hides unsaved confirm on 2nd press without discarding', () => {
+  const ctx = loadAppContext({ innerWidth: 1280 });
+  const b1 = makeNode({ dataset: { settingsJump: 'settings-sec-general' }, removeAttribute(k) { this.setAttribute(k, ''); } });
+  const b2 = makeNode({ dataset: { settingsJump: 'settings-sec-notify' }, removeAttribute(k) { this.setAttribute(k, ''); } });
+  const stayBtn = makeNode();
+  const confirmBox = makeNode({ hidden: true, querySelector: (sel) => (sel === '[data-action="settings-stay"]' ? stayBtn : null) });
+  ctx.overlay.innerHTML = '<div class="sheet">settings</div>';
+  ctx.overlay.querySelector = (sel) => {
+    if (sel === '.settings-unsaved-confirm') return confirmBox;
+    if (sel === '[data-dirty="true"]') return makeNode();
+    return null;
+  };
+  ctx.overlay.querySelectorAll = (sel) => {
+    if (sel === '.settings-nav-btn[data-settings-jump]') return [b1, b2];
+    if (sel.includes('.signature-form')) return [makeNode({ dataset: { dirty: 'true' } })];
+    return [];
+  };
+
+  ctx.syncSettingsNavActive(ctx.overlay, 'settings-sec-notify');
+  assert.equal(b1.classList.contains('active'), false);
+  assert.equal(b2.classList.contains('active'), true);
+  assert.equal(b2.getAttribute('aria-current'), 'true');
+
+  ctx.requestOverlayClose();
+  assert.equal(confirmBox.hidden, false);
+  assert.equal(stayBtn.focused, 1);
+  assert.notEqual(ctx.overlay.innerHTML, '');
+
+  ctx.requestOverlayClose();
+  assert.equal(confirmBox.hidden, true);
+  assert.notEqual(ctx.overlay.innerHTML, '', '2nd Escape/scrim must not silently discard unsaved settings');
+});
+
+test('nativeMenuStates disables actions while MailImageLightbox or AttachmentPreview is open', () => {
+  const ctx = loadAppContext({ innerWidth: 1280 });
+  ctx.S.accounts = [{ id: 'a1', email: 'a@example.test', kind: 'gmail' }];
+  ctx.window.MailImageLightbox = { isOpen: () => true };
+  assert.equal(ctx.nativeMenuStates().find((s) => s.id === 'compose')?.enabled, false);
+
+  ctx.window.MailImageLightbox = { isOpen: () => false };
+  ctx.window.MailBeaconAttachments = { previewActive: () => true };
+  assert.equal(ctx.nativeMenuStates().find((s) => s.id === 'compose')?.enabled, false);
+});
+
+test('recipient feedback handles Chinese semicolons and quoted commas without bogus invalid chips while focused', () => {
+  const ctx = loadAppContext({ innerWidth: 1280 });
+  const box = makeNode({ hidden: true });
+  const input = makeNode({ id: 'c-to', value: 'alice@example.com；bob', removeAttribute() {} });
+  const sheet = makeNode({
+    querySelector: (sel) => (sel === '[data-recipient-chips="c-to"]' ? box : null),
+  });
+  ctx.S.accounts = [{ id: 'a1', email: 'me@example.test' }];
+  ctx.document.activeElement = input;
+  ctx.renderRecipientFieldFeedback(sheet, input, { forceComplete: false });
+  assert.match(box.innerHTML, /alice@example\.com/);
+  assert.doesNotMatch(box.innerHTML, /is-invalid/);
+
+  const input2 = makeNode({ id: 'c-to', value: '"Smith, John" <j@x.com>', removeAttribute() {} });
+  ctx.document.activeElement = input2;
+  ctx.renderRecipientFieldFeedback(sheet, input2, { forceComplete: false });
+  assert.equal(box.innerHTML, '', 'focused quoted-comma address must not split into bogus invalid chip');
+});
+
+test('dark-mode media filter preserves not-dark/light/mixed branches, handles <style media>, CSS escapes, and linear-time malformed @media', () => {
+  const quoteMod = require('../ui/compose-quote.js');
+
+  // 1. Preserves negated dark queries (`not all and (prefers-color-scheme: dark)` / `not (prefers-color-scheme: dark)`)
+  const notAll = quoteMod.sanitizeCss('@media not all and (prefers-color-scheme: dark) { p { color: #111; } }');
+  assert.match(notAll, /@media not all and \(prefers-color-scheme: dark\)/i);
+  assert.match(notAll, /color:\s*#111/);
+
+  // 2. Narrows mixed comma list and MQ4 `or` branches instead of dropping non-dark rules
+  const mixedComma = quoteMod.sanitizeCss('@media (prefers-color-scheme: dark), (max-width: 600px) { p { font-size: 14px; } }');
+  assert.doesNotMatch(mixedComma, /prefers-color-scheme/i);
+  assert.match(mixedComma, /@media \(max-width: 600px\)/);
+  assert.match(mixedComma, /font-size:\s*14px/);
+
+  const mixedOr = quoteMod.sanitizeCss('@media ((prefers-color-scheme: dark) or (max-width: 480px)) { p { margin: 0; } }');
+  assert.doesNotMatch(mixedOr, /prefers-color-scheme/i);
+  assert.match(mixedOr, /@media \(max-width: 480px\)/);
+
+  // 3. Handles <style media="..."> attributes in HTML neutralization
+  const html = [
+    '<style media="(prefers-color-scheme: dark)">p{color:#fff}</style>',
+    '<style media="(prefers-color-scheme: dark), (max-width: 600px)">p{line-height:1.4}</style>',
+    '<style media="not all and (prefers-color-scheme: dark)">p{color:#222}</style>',
+    '<style>.x-\\[\\"a\\"\\]{color:red}@media (prefers-color-scheme: dark){.y-\\[\\{\\] p{color:#fff}}.keep{color:#333}</style>',
+  ].join('');
+  const neutralized = quoteMod.neutralizeDarkColorSchemeMedia(html);
+  assert.doesNotMatch(neutralized, /color:#fff/);
+  assert.match(neutralized, /<style media="\(max-width: 600px\)">p\{line-height:1\.4\}<\/style>/);
+  assert.match(neutralized, /<style media="not all and \(prefers-color-scheme: dark\)">p\{color:#222\}<\/style>/);
+  assert.match(neutralized, /\.keep\{color:#333\}/);
+
+  // 4. Linear-time safety on malformed unclosed @media preludes
+  const pathological = '@media ('.repeat(10000) + ' @media (prefers-color-scheme: dark){p{color:#fff}}';
+  const t0 = Date.now();
+  quoteMod.stripDarkColorSchemeMediaCss(pathological);
+  assert.ok(Date.now() - t0 < 500, 'malformed unclosed @media preludes must finish in linear time');
+});
+
+test('all error text rules use --danger-text (zero unmigrated dark-mode low-contrast color: var(--danger)) and lightbox zoom stays nowrap', () => {
+  const styleCss = readUi('style.css');
+  for (const selector of [
+    /\.acct-row\s+\.meta\s+\.s\.err\s*\{\s*color:\s*var\(--danger-text\);/,
+    /\.account-bulk-summary\.err\s*\{\s*color:\s*var\(--danger-text\);/,
+    /\.prefs-status\.err\s*\{\s*color:\s*var\(--danger-text\);/,
+    /\.account-notify\s+\.hint\.err\s*\{\s*color:\s*var\(--danger-text\);/,
+    /\.bulk-actions\s+\[data-action="bulk-trash"\]:hover:not\(:disabled\)\s*\{[^}]*color:\s*var\(--danger-text\);/,
+    /\.image-lightbox-zoom\s*\{[^}]*white-space:\s*nowrap;/,
+  ]) {
+    assert.match(styleCss, selector);
+  }
+});
+
+test('requestOverlayClose 2nd Escape restores focus inside Settings sheet instead of dropping to body', () => {
+  const ctx = loadAppContext({ innerWidth: 1280 });
+  const stayBtn = makeNode();
+  const dirtyInput = makeNode();
+  const dirtyForm = makeNode({
+    dataset: { dirty: 'true' },
+    querySelector: (sel) => (sel.includes('textarea') ? dirtyInput : null),
+  });
+  const confirmBox = makeNode({
+    hidden: true,
+    querySelector: (sel) => (sel === '[data-action="settings-stay"]' ? stayBtn : null),
+  });
+  ctx.overlay.innerHTML = '<div class="sheet">settings</div>';
+  ctx.overlay.querySelector = (sel) => (sel === '.settings-unsaved-confirm' ? confirmBox : null);
+  ctx.overlay.querySelectorAll = (sel) => (sel.includes('.signature-form') ? [dirtyForm] : []);
+
+  ctx.requestOverlayClose();
+  assert.equal(confirmBox.hidden, false);
+  ctx.requestOverlayClose();
+  assert.equal(confirmBox.hidden, true);
+  assert.equal(dirtyInput.focused, 1, '2nd Escape restores focus into the dirty Settings control');
 });

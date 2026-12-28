@@ -550,7 +550,7 @@ try {
   await sleep(180);
   check("the faded hint is removed", (await state()).hintCount === 0);
 
-  await send("Emulation.setDeviceMetricsOverride", { width: 920, height: 800, deviceScaleFactor: 1, mobile: false });
+  await send("Emulation.setDeviceMetricsOverride", { width: 852, height: 800, deviceScaleFactor: 1, mobile: false });
   await installFixture("short");
   await open(100);
   const narrow = await run(`
