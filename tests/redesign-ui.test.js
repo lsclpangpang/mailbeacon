@@ -226,3 +226,11 @@ test('docked compose responsive media query aligns with 840px tablet drawer brea
   assert.match(composeCss, /@media\s*\(max-width:\s*840px\)/);
   assert.match(composeCss, /@media\s*\(max-width:\s*640px\)/);
 });
+
+test('reader surface spans full fluid width on wide monitors while plain prose keeps ergonomic measure', () => {
+  const styleCss = readUi('style.css');
+  const composeCss = readUi('compose-session.css');
+  assert.doesNotMatch(styleCss, /\.mail-card[^{]*\{[^}]*max-width:/);
+  assert.doesNotMatch(composeCss, /max-width:\s*820px/);
+  assert.match(styleCss, /\.mail-body\s+\.plain\s*\{[^}]*max-width:\s*86ch/);
+});
