@@ -188,7 +188,7 @@ const S = {
   mailReminders: [], bufferRecords: [], productivityError: "",
   localSnapshots: new Map(),
   filter: "all",       // 列表筛选：all | unread | flagged | attachment | mentions
-  ui: { listWidth: 400, collapsed: false }, // 列表宽度、侧栏是否收起（本地保存）
+  ui: { listWidth: 400, collapsed: false, collapsedSections: Object.create(null), collapsedFolders: Object.create(null) }, // 列表宽度、侧栏收起与分组/树折叠状态（本地保存）
   prefs: null,         // 通知、托盘、开机启动（get_prefs）；保存成功后才更新
   prefsLoading: null,  // 首次读取单飞，连续修改按同一读取结果的调用顺序入队
   prefsWanted: null,   // 还在保存中的设置：连续改动在它的基础上叠加
@@ -3560,12 +3560,172 @@ function navItem(label, iconName, active, attrs, count, extraClass = "") {
   </button>`;
 }
 
-function renderSidebar() {
-  if (isWindowSuspended()) {
-    suspendDirty.render = true;
-    return;
+const SIDEBAR_SECTION_KEYS = new Set(["mail", "productivity", "saved", "accounts", "folders"]);
+const FORBIDDEN_UI_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const hasOwn = (obj, k) => !!obj && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, k);
+
+function sanitizeCollapsedSections(raw) {
+  const plain = Object.create(null);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return plain;
+  for (const [k, v] of Object.entries(raw)) {
+    if (SIDEBAR_SECTION_KEYS.has(k) && v) plain[k] = true;
   }
-  syncNativeMenu();
+  return plain;
+}
+
+function sanitizeCollapsedFolders(raw) {
+  const plain = Object.create(null);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return plain;
+  for (const [acctId, map] of Object.entries(raw)) {
+    if (!acctId || FORBIDDEN_UI_KEYS.has(acctId)) continue;
+    if (!map || typeof map !== "object" || Array.isArray(map)) continue;
+    const cleaned = Object.create(null);
+    let count = 0;
+    for (const [nodeKey, v] of Object.entries(map)) {
+      if (!nodeKey || FORBIDDEN_UI_KEYS.has(nodeKey)) continue;
+      if (v) {
+        cleaned[nodeKey] = true;
+        count++;
+      }
+    }
+    if (count > 0) plain[acctId] = cleaned;
+  }
+  return plain;
+}
+
+function getAccountCustomFolders(acctId) {
+  const folders = S.folders[acctId] || [];
+  return [
+    ...folders.filter((x) => x.role === "important"),
+    ...folders.filter((x) => x.role === "other"),
+  ];
+}
+
+function buildFolderTree(others) {
+  if (window.MailBeaconSidebarTree?.build) {
+    return window.MailBeaconSidebarTree.build(others);
+  }
+  const ancestorMap = new Map();
+  const roots = others.map((f) => {
+    ancestorMap.set(f.path, []);
+    return {
+      virtual: false,
+      path: f.path,
+      nodeKey: f.path,
+      label: f.name || f.path,
+      fullDisplayPath: f.name || f.path,
+      role: f.role,
+      depth: 0,
+      children: [],
+      folder: f,
+    };
+  });
+  return { hasNesting: false, roots, ancestorMap };
+}
+
+function sideSectionToggleTitle(title, collapsed, activeLabel) {
+  if (collapsed && activeLabel) return `展开「${title}」（当前：${activeLabel}）`;
+  return `${collapsed ? "展开" : "收起"}「${title}」`;
+}
+
+function sideChevSvg() {
+  return `<svg class="i side-chev" viewBox="0 0 24 24" aria-hidden="true">${ICON.right}</svg>`;
+}
+
+function renderSideSection({ key, title, bodyHtml, isFirst = false, activeLabel = "", collapsible = true, headExtraHtml = "", headClass = "" }) {
+  const collapsed = collapsible && hasOwn(S.ui?.collapsedSections, key) && !!S.ui.collapsedSections[key];
+  const hasActive = !!activeLabel;
+  const toggleTitle = sideSectionToggleTitle(title, collapsed, activeLabel);
+  const bodyId = `side-sec-${key}`;
+  const headCls = `side-section-head${headClass ? ` ${headClass}` : ""}`;
+  const headContent = collapsible
+    ? `<button type="button" class="side-section-toggle" data-action="toggle-side-section" data-section="${esc(key)}" data-section-title="${esc(title)}" aria-expanded="${!collapsed}" aria-controls="${bodyId}" title="${esc(toggleTitle)}" aria-label="${esc(toggleTitle)}">${sideChevSvg()}<span class="side-section-title">${esc(title)}</span><span class="side-section-active-badge" aria-hidden="true"><span class="side-section-active-dot"></span><span class="side-section-active-name">${esc(activeLabel)}</span></span></button>${headExtraHtml}`
+    : `<span class="side-section-static"><span class="side-section-title">${esc(title)}</span></span>${headExtraHtml}`;
+  const bodyMarkup = bodyHtml
+    ? `<div class="side-section-body" id="${bodyId}"${collapsed ? ' inert aria-hidden="true"' : ''}><div class="side-section-inner">${bodyHtml}</div></div>`
+    : "";
+  return `<section class="side-section${isFirst ? " is-first" : ""}${collapsed ? " is-collapsed" : ""}${hasActive ? " has-active" : ""}" data-side-section="${esc(key)}"><div class="${headCls}">${headContent}</div>${bodyMarkup}</section>`;
+}
+
+function formatNavCountBadge(count, targetKey) {
+  const badge = count && typeof count === "object" ? window.MailBeaconSidebarCounts?.badge(count, targetKey)
+    : count !== undefined && count !== null && count !== "" ? { text: String(count) } : null;
+  if (!badge) return "";
+  const isZero = badge.text === "0" || badge.text === "—";
+  return `<span class="count${badge.partial ? " partial" : ""}${isZero ? " is-zero" : ""}"${badge.title ? ` title="${esc(badge.title)}" aria-label="${esc(badge.ariaLabel)}"` : ""}>${esc(badge.text)}</span>`;
+}
+
+function renderFolderTreeMarkup(tree, countFor) {
+  let activeLabel = "";
+  const hasSaved = !!S.activeSavedView;
+  if (!tree.hasNesting) {
+    const html = tree.roots.map((node) => {
+      const isActive = !hasSaved && S.folder === node.path;
+      if (isActive) activeLabel = node.label;
+      return navItem(node.label, ROLE_ICON[node.role] || "folder", isActive, `data-go="${esc(node.path)}" title="${esc(node.fullDisplayPath)}"`, countFor(node.path));
+    }).join("");
+    return { html, activeLabel };
+  }
+
+  // Locate active folder label and its ancestor chain before rendering so collapsed parents show indicator + title.
+  const activeAncestors = !hasSaved && tree.ancestorMap.has(S.folder)
+    ? new Set(tree.ancestorMap.get(S.folder) || [])
+    : new Set();
+  function findActiveNodeLabel(nodes) {
+    for (const n of nodes) {
+      if (!n.virtual && n.path === S.folder) return n.label;
+      if (n.children.length) {
+        const found = findActiveNodeLabel(n.children);
+        if (found) return found;
+      }
+    }
+    return "";
+  }
+  if (!hasSaved && tree.ancestorMap.has(S.folder)) {
+    activeLabel = findActiveNodeLabel(tree.roots);
+  }
+
+  const counter = { n: 0 };
+  const collapsedMap = hasOwn(S.ui?.collapsedFolders, S.acct) ? S.ui.collapsedFolders[S.acct] : null;
+
+  function renderNodes(nodes) {
+    return nodes.map((node) => {
+      const hasChildren = node.children.length > 0;
+      const collapsed = hasChildren && hasOwn(collapsedMap, node.nodeKey) && !!collapsedMap[node.nodeKey];
+      const isActive = !node.virtual && !hasSaved && S.folder === node.path;
+      const hasActiveDesc = hasChildren && activeAncestors.has(node.nodeKey);
+      const subId = hasChildren ? `side-fsub-${++counter.n}` : "";
+      const cappedDepth = Math.min(node.depth, 4);
+      const rowTitle = collapsed && hasActiveDesc && activeLabel
+        ? `${node.fullDisplayPath}（当前：${activeLabel}）`
+        : node.fullDisplayPath;
+      const descDot = hasActiveDesc ? '<span class="folder-desc-dot" aria-hidden="true"></span>' : "";
+      let rowHtml = "";
+
+      if (node.virtual) {
+        rowHtml = `<div class="folder-row"><button type="button" class="nav-item folder-virtual-toggle" data-action="toggle-folder-node" data-folder-node="${esc(node.nodeKey)}" data-folder-label="${esc(node.label)}" data-folder-full="${esc(node.fullDisplayPath)}" aria-expanded="${!collapsed}" aria-controls="${subId}" title="${esc(rowTitle)}">${sideChevSvg()}${icon("folder")}<span class="label">${esc(node.label)}</span>${descDot}</button></div>`;
+      } else {
+        const badgeHtml = formatNavCountBadge(countFor(node.path), node.path);
+        const navBtn = `<button type="button" class="nav-item folder-nav-item${isActive ? " active" : ""}" data-go="${esc(node.path)}" data-folder-full="${esc(node.fullDisplayPath)}" title="${esc(rowTitle)}">${icon(ROLE_ICON[node.role] || "folder")}<span class="label">${esc(node.label)}</span>${descDot}${badgeHtml}</button>`;
+        if (hasChildren) {
+          const twistLabel = `${collapsed ? "展开" : "收起"}「${node.label}」子文件夹`;
+          rowHtml = `<div class="folder-row"><button type="button" class="folder-twist" data-action="toggle-folder-node" data-folder-node="${esc(node.nodeKey)}" data-folder-label="${esc(node.label)}" aria-expanded="${!collapsed}" aria-controls="${subId}" aria-label="${esc(twistLabel)}" title="${esc(twistLabel)}">${sideChevSvg()}</button>${navBtn}</div>`;
+        } else {
+          rowHtml = `<div class="folder-row"><span class="folder-twist-spacer" aria-hidden="true"></span>${navBtn}</div>`;
+        }
+      }
+
+      const childrenHtml = hasChildren
+        ? `<div class="folder-children" id="${subId}" role="group"${collapsed ? ' inert aria-hidden="true"' : ''}><div class="folder-children-inner">${renderNodes(node.children)}</div></div>`
+        : "";
+      return `<div class="folder-tree-node${collapsed ? " is-collapsed" : ""}${hasActiveDesc ? " has-active-descendant" : ""}" data-folder-node="${esc(node.nodeKey)}"${hasActiveDesc && activeLabel ? ` data-active-desc-label="${esc(activeLabel)}"` : ""} style="--depth:${cappedDepth}">${rowHtml}${childrenHtml}</div>`;
+    }).join("");
+  }
+
+  return { html: renderNodes(tree.roots), activeLabel };
+}
+
+function buildSidebarHtml() {
   const all = S.acct === "all";
   const a = account(S.acct);
   const card = all
@@ -3577,62 +3737,137 @@ function renderSidebar() {
     : S.live[S.acct]?.unread || 0;
 
   const countFor = (folder, fallback) => window.MailBeaconSidebarCounts?.resolve(S, folder) ?? fallback;
-  let mailNav = navItem("收件箱", "inbox", S.folder === "INBOX", 'data-go="INBOX" title="未读数包含稍后处理的邮件"', countFor('INBOX', unread || ""));
-  // 所有账户下显示全部聚合视图；单个账号的草稿、已发送就是它自己的文件夹
+  const isNavActive = (folder) => !S.activeSavedView && S.folder === folder;
+
+  // 1. 邮件分组（平级对齐，彻底移除 .is-sub 假缩进；单账户次级系统文件夹通过细分隔线区分）
+  let mailActiveLabel = "";
+  const inboxActive = isNavActive("INBOX");
+  if (inboxActive) mailActiveLabel = "收件箱";
+  let mailNav = navItem("收件箱", "inbox", inboxActive, 'data-go="INBOX" title="未读数包含稍后处理的邮件"', countFor("INBOX", unread || ""));
   for (const v of window.MailBeaconViews.VIEWS) {
     if (!all && (v.key === "__drafts" || v.key === "__sent")) continue;
-    // POP3 没有服务器端星标
     if (!all && v.key === "__starred" && a?.receiveProtocol === "pop3") continue;
     const label = !all && v.key === "__unread" ? "未读" : v.label;
-    mailNav += navItem(label, v.icon, S.folder === v.key, `data-go="${v.key}"`, countFor(v.key, v.key === "__unread" ? unread || "" : ""), "is-sub");
+    const active = isNavActive(v.key);
+    if (active) mailActiveLabel = label;
+    mailNav += navItem(label, v.icon, active, `data-go="${v.key}"`, countFor(v.key, v.key === "__unread" ? unread || "" : ""));
   }
   if (!all) {
     const folders = S.folders[S.acct] || [];
-    for (const role of ["drafts", "sent", "all", "archive", "junk", "trash"]) {
+    for (const role of ["drafts", "sent"]) {
       const f = folders.find((x) => x.role === role);
-      if (f) mailNav += navItem(f.name, ROLE_ICON[role], S.folder === f.path, `data-go="${esc(f.path)}"`, countFor(f.path), "is-sub");
+      if (f) {
+        const active = isNavActive(f.path);
+        if (active) mailActiveLabel = f.name;
+        mailNav += navItem(f.name, ROLE_ICON[role], active, `data-go="${esc(f.path)}"`, countFor(f.path));
+      }
+    }
+    let secondaryMailNav = "";
+    for (const role of ["all", "archive", "junk", "trash"]) {
+      const f = folders.find((x) => x.role === role);
+      if (f) {
+        const active = isNavActive(f.path);
+        if (active) mailActiveLabel = f.name;
+        secondaryMailNav += navItem(f.name, ROLE_ICON[role], active, `data-go="${esc(f.path)}"`, countFor(f.path));
+      }
+    }
+    if (secondaryMailNav) {
+      mailNav += '<div class="side-sub-sep" role="separator" aria-hidden="true"></div>' + secondaryMailNav;
+    }
+  }
+  const mailSectionHtml = renderSideSection({
+    key: "mail",
+    title: "邮件",
+    bodyHtml: mailNav,
+    isFirst: true,
+    activeLabel: mailActiveLabel,
+    collapsible: true,
+  });
+
+  // 2. 整理与效率分组
+  let prodActiveLabel = "";
+  let prodNav = "";
+  const scheduled = S.outbox.filter((i) => all || i.accountId === S.acct).length;
+  if (scheduled || S.folder === "__outbox") {
+    const active = isNavActive("__outbox");
+    if (active) prodActiveLabel = "定时发送";
+    prodNav += navItem("定时发送", "clock", active, 'data-go="__outbox"', countFor("__outbox", scheduled));
+  }
+  const snoozedActive = isNavActive("__snoozed");
+  if (snoozedActive) prodActiveLabel = "稍后处理";
+  prodNav += navItem("稍后处理", "clock", snoozedActive, 'data-go="__snoozed"', countFor("__snoozed"));
+  const remindersActive = isNavActive("__reminders");
+  if (remindersActive) prodActiveLabel = "跟进提醒";
+  prodNav += navItem("跟进提醒", "checkAll", remindersActive, 'data-go="__reminders"', countFor("__reminders"));
+  const attachmentsActive = isNavActive("__attachments");
+  if (attachmentsActive) prodActiveLabel = "附件";
+  prodNav += navItem("附件", "clip", attachmentsActive, 'data-go="__attachments"', countFor("__attachments"));
+  prodNav += navItem("发送记录", "sent", false, 'data-action="send-records"', countFor("send-records"));
+  const prodSectionHtml = renderSideSection({
+    key: "productivity",
+    title: "整理与效率",
+    bodyHtml: prodNav,
+    activeLabel: prodActiveLabel,
+    collapsible: true,
+  });
+
+  // 3. 智能文件夹分组
+  const savedSectionHtml = window.MailBeaconProductivity?.savedSidebar(
+    S.savedViews,
+    S.activeSavedView,
+    { collapsed: hasOwn(S.ui?.collapsedSections, "saved") && !!S.ui.collapsedSections.saved }
+  ) || "";
+
+  // 4. 邮箱分组（所有账户模式）与 5. 文件夹分组（单账户支持真实嵌套树）
+  const canCreateFolder = !!createFolderTargetAccount();
+  const createFolderBtn = `<button type="button" class="icon-btn side-section-action" data-action="create-folder" title="新建文件夹" aria-label="新建文件夹"${canCreateFolder ? "" : " disabled"}>${icon("plus")}</button>`;
+  let accountsSectionHtml = "";
+  let foldersBodyHtml = "";
+  let foldersActiveLabel = "";
+  let foldersCollapsible = false;
+
+  if (all) {
+    const accountsBody = S.accounts.map((x) =>
+      `<button class="nav-item account-nav" data-switch="${esc(x.id)}" title="${esc(accountNavTitle(x))}">${accountBadge(x, "sm")}<span class="label">${esc(x.email)}</span>${accountStatusIconHtml(x.id)}${S.live[x.id]?.unread ? `<span class="count">${S.live[x.id].unread}</span>` : ""}</button>`).join("");
+    accountsSectionHtml = renderSideSection({
+      key: "accounts",
+      title: "邮箱",
+      bodyHtml: accountsBody,
+      collapsible: true,
+    });
+  } else {
+    const others = getAccountCustomFolders(S.acct);
+    if (others.length > 0) {
+      foldersCollapsible = true;
+      const tree = buildFolderTree(others);
+      const rendered = renderFolderTreeMarkup(tree, countFor);
+      foldersBodyHtml = rendered.html;
+      foldersActiveLabel = rendered.activeLabel;
     }
   }
 
-  let prodNav = "";
-  // 有定时邮件时才显示「定时发送」
-  const scheduled = S.outbox.filter((i) => all || i.accountId === S.acct).length;
-  if (scheduled || S.folder === "__outbox") prodNav += navItem("定时发送", "clock", S.folder === "__outbox", 'data-go="__outbox"', countFor('__outbox', scheduled));
-  prodNav += navItem("稍后处理", "clock", S.folder === "__snoozed", 'data-go="__snoozed"', countFor('__snoozed'));
-  prodNav += navItem("跟进提醒", "checkAll", S.folder === "__reminders", 'data-go="__reminders"', countFor('__reminders'));
-  prodNav += navItem("附件", "clip", S.folder === "__attachments", 'data-go="__attachments"', countFor('__attachments'));
-  prodNav += navItem("发送记录", "sent", false, 'data-action="send-records"', countFor('send-records'));
-
-  let more = "";
-  if (all) {
-    more = `<div class="side-label">邮箱</div>` + S.accounts.map((x) =>
-      `<button class="nav-item account-nav" data-switch="${esc(x.id)}" title="${esc(accountNavTitle(x))}">${accountBadge(x, "sm")}<span class="label">${esc(x.email)}</span>${accountStatusIconHtml(x.id)}${S.live[x.id]?.unread ? `<span class="count">${S.live[x.id].unread}</span>` : ""}</button>`).join("");
-  } else {
-    const folders = S.folders[S.acct] || [];
-    const others = [
-      ...folders.filter((x) => x.role === "important"),
-      ...folders.filter((x) => x.role === "other"),
-    ];
-    more = others.map((f) => navItem(f.name, ROLE_ICON[f.role] || "folder", S.folder === f.path, `data-go="${esc(f.path)}"`, countFor(f.path))).join("");
-  }
-  const canCreateFolder = !!createFolderTargetAccount();
-  const folderHeading = `<div class="side-label folder-label"><span>文件夹</span><button class="icon-btn" data-action="create-folder" title="新建文件夹" aria-label="新建文件夹"${canCreateFolder ? "" : " disabled"}>${icon("plus")}</button></div>`;
-  more = all ? more + folderHeading : folderHeading + more;
+  const foldersSectionHtml = renderSideSection({
+    key: "folders",
+    title: "文件夹",
+    bodyHtml: foldersBodyHtml,
+    activeLabel: foldersActiveLabel,
+    collapsible: foldersCollapsible,
+    headExtraHtml: createFolderBtn,
+    headClass: "folder-label",
+  });
 
   const sync = syncSummary();
-  const sidebarEl = $("#sidebar");
-  const sidebarHtml = `
+  return `
     <div class="side-top" data-tauri-drag-region><button class="icon-btn" data-action="toggle-sidebar" title="收起侧栏" aria-label="收起侧栏" aria-pressed="false">${icon("sidebar")}</button></div>
     <div class="side-scroll">
       <button class="account-card" data-action="account-menu">${card}${icon("updown", "chev")}</button>
       <button class="compose-btn" data-action="compose">${icon("pen")}<span>写邮件</span><kbd class="compose-kbd" aria-hidden="true">${esc(primaryShortcut("N"))}</kbd></button>
       <button class="nav-item nav-search-trigger" data-action="search">${icon("search")}<span class="label">搜索邮件…</span><kbd class="nav-kbd" aria-hidden="true">${esc(primaryShortcut("F"))}</kbd></button>
-      <div class="side-label first-group">邮件</div>
-      ${mailNav}
-      <div class="side-label">整理与效率</div>
-      ${prodNav}
-      ${window.MailBeaconProductivity?.savedSidebar(S.savedViews, S.activeSavedView) || ""}
-      ${more}
+      ${mailSectionHtml}
+      ${prodSectionHtml}
+      ${savedSectionHtml}
+      ${accountsSectionHtml}
+      ${foldersSectionHtml}
     </div>
     <div class="side-utility">
       ${navItem("通讯录", "users", false, 'data-action="contacts"')}
@@ -3645,11 +3880,249 @@ function renderSidebar() {
         <span class="dot ${sync.cls}"></span><span class="sync-text">${esc(sync.text)}</span>
       </div>
     </div>`;
+}
+
+function directChildByClass(el, cls) {
+  if (!el) return null;
+  if (el.children) {
+    for (const child of el.children) {
+      if (child?.classList?.contains?.(cls)) return child;
+    }
+  }
+  return el.querySelector?.(`.${cls}`) || null;
+}
+
+function syncSidebarCollapseInert(sidebarEl) {
+  if (!sidebarEl?.querySelectorAll) return;
+  for (const sec of sidebarEl.querySelectorAll(".side-section") || []) {
+    const collapsed = !!sec.classList?.contains?.("is-collapsed");
+    const body = directChildByClass(sec, "side-section-body");
+    if (body) {
+      if ("inert" in body) body.inert = collapsed;
+      if (collapsed) body.setAttribute?.("aria-hidden", "true");
+    }
+  }
+  for (const node of sidebarEl.querySelectorAll(".folder-tree-node") || []) {
+    const collapsed = !!node.classList?.contains?.("is-collapsed");
+    const children = directChildByClass(node, "folder-children");
+    if (children) {
+      if ("inert" in children) children.inert = collapsed;
+      if (collapsed) children.setAttribute?.("aria-hidden", "true");
+    }
+  }
+}
+
+function toggleSideSection(sectionKey, triggerEl = null) {
+  if (!SIDEBAR_SECTION_KEYS.has(sectionKey)) return;
+  if (!S.ui || typeof S.ui !== "object") S.ui = { listWidth: LIST_DEFAULT_W, collapsed: false, collapsedSections: Object.create(null), collapsedFolders: Object.create(null) };
+  if (!S.ui.collapsedSections || typeof S.ui.collapsedSections !== "object") S.ui.collapsedSections = Object.create(null);
+  const nextCollapsed = !(hasOwn(S.ui.collapsedSections, sectionKey) && S.ui.collapsedSections[sectionKey]);
+  if (nextCollapsed) S.ui.collapsedSections[sectionKey] = true;
+  else if (hasOwn(S.ui.collapsedSections, sectionKey)) delete S.ui.collapsedSections[sectionKey];
+  saveUiPrefs();
+
+  const sidebarEl = $("#sidebar");
+  const btn = triggerEl || sidebarEl?.querySelector?.(`.side-section-toggle[data-section="${sectionKey}"]`);
+  const secEl = btn?.closest?.(".side-section");
+  const bodyEl = directChildByClass(secEl, "side-section-body");
+  if (!secEl || !bodyEl || !secEl.classList) {
+    renderSidebar();
+    return;
+  }
+
+  secEl.classList.toggle("is-collapsed", nextCollapsed);
+  btn.setAttribute("aria-expanded", String(!nextCollapsed));
+  const title = btn.dataset?.sectionTitle || secEl.querySelector?.(".side-section-title")?.textContent || "";
+  const activeName = secEl.classList.contains("has-active")
+    ? (secEl.querySelector?.(".side-section-active-name")?.textContent || "")
+    : "";
+  const nextTitle = sideSectionToggleTitle(title, nextCollapsed, activeName);
+  btn.title = nextTitle;
+  btn.setAttribute("aria-label", nextTitle);
+  if ("inert" in bodyEl) bodyEl.inert = nextCollapsed;
+  if (nextCollapsed) bodyEl.setAttribute("aria-hidden", "true");
+  else bodyEl.removeAttribute("aria-hidden");
+  if (sidebarEl) sidebarEl._lastHtml = buildSidebarHtml();
+}
+
+function toggleFolderNode(nodeKey, triggerEl = null) {
+  if (!S.acct || S.acct === "all" || FORBIDDEN_UI_KEYS.has(S.acct) || !nodeKey || FORBIDDEN_UI_KEYS.has(nodeKey)) return;
+  if (!S.ui || typeof S.ui !== "object") S.ui = { listWidth: LIST_DEFAULT_W, collapsed: false, collapsedSections: Object.create(null), collapsedFolders: Object.create(null) };
+  if (!S.ui.collapsedFolders || typeof S.ui.collapsedFolders !== "object") S.ui.collapsedFolders = Object.create(null);
+  if (!hasOwn(S.ui.collapsedFolders, S.acct) || !S.ui.collapsedFolders[S.acct] || typeof S.ui.collapsedFolders[S.acct] !== "object") {
+    S.ui.collapsedFolders[S.acct] = Object.create(null);
+  }
+  const acctMap = S.ui.collapsedFolders[S.acct];
+  const nextCollapsed = !(hasOwn(acctMap, nodeKey) && acctMap[nodeKey]);
+  if (nextCollapsed) acctMap[nodeKey] = true;
+  else {
+    if (hasOwn(acctMap, nodeKey)) delete acctMap[nodeKey];
+    if (Object.keys(acctMap).length === 0) delete S.ui.collapsedFolders[S.acct];
+  }
+  saveUiPrefs();
+
+  const sidebarEl = $("#sidebar");
+  const nodeEl = triggerEl?.closest?.(".folder-tree-node")
+    || [...(sidebarEl?.querySelectorAll?.(".folder-tree-node") || [])].find((el) => el.dataset?.folderNode === nodeKey);
+  const childrenEl = directChildByClass(nodeEl, "folder-children");
+  if (!nodeEl || !childrenEl || !nodeEl.classList) {
+    renderSidebar();
+    return;
+  }
+
+  nodeEl.classList.toggle("is-collapsed", nextCollapsed);
+  const rowEl = directChildByClass(nodeEl, "folder-row");
+  const toggleBtn = rowEl?.querySelector?.('[data-action="toggle-folder-node"]') || triggerEl;
+  if (toggleBtn) {
+    toggleBtn.setAttribute("aria-expanded", String(!nextCollapsed));
+    if (toggleBtn.classList?.contains?.("folder-twist")) {
+      const label = toggleBtn.dataset?.folderLabel || "";
+      const tip = `${nextCollapsed ? "展开" : "收起"}「${label}」子文件夹`;
+      toggleBtn.title = tip;
+      toggleBtn.setAttribute("aria-label", tip);
+    }
+  }
+  if (nodeEl.classList.contains("has-active-descendant")) {
+    const labelTarget = rowEl?.querySelector?.(".folder-nav-item, .folder-virtual-toggle");
+    const fullPath = labelTarget?.dataset?.folderFull || "";
+    const activeDesc = nodeEl.dataset?.activeDescLabel || "";
+    if (labelTarget && fullPath) {
+      labelTarget.title = nextCollapsed && activeDesc ? `${fullPath}（当前：${activeDesc}）` : fullPath;
+    }
+  }
+  if ("inert" in childrenEl) childrenEl.inert = nextCollapsed;
+  if (nextCollapsed) childrenEl.setAttribute("aria-hidden", "true");
+  else childrenEl.removeAttribute("aria-hidden");
+  if (sidebarEl) sidebarEl._lastHtml = buildSidebarHtml();
+}
+
+function resolveNavSection({ acct = S.acct, folder = S.folder, savedViewId = S.activeSavedView } = {}) {
+  if (savedViewId) return "saved";
+  if (["__outbox", "__snoozed", "__reminders", "__attachments"].includes(folder)) return "productivity";
+  if (folder === "INBOX" || window.MailBeaconViews?.isVirtual?.(folder)) return "mail";
+  if (acct && acct !== "all") {
+    const info = folderInfo(acct, folder);
+    if (info) {
+      if (["inbox", "drafts", "sent", "all", "archive", "junk", "trash"].includes(info.role)) return "mail";
+      if (["important", "other"].includes(info.role)) return "folders";
+    } else if (folder && !String(folder).startsWith("__")) {
+      return "folders";
+    }
+  }
+  return "mail";
+}
+
+function revealActiveNav({ acct = S.acct, folder = S.folder, savedViewId = S.activeSavedView } = {}) {
+  let changed = false;
+  const sec = resolveNavSection({ acct, folder, savedViewId });
+  if (hasOwn(S.ui?.collapsedSections, sec) && S.ui.collapsedSections[sec]) {
+    delete S.ui.collapsedSections[sec];
+    changed = true;
+  }
+  if (sec === "folders" && acct && acct !== "all" && folder && hasOwn(S.ui?.collapsedFolders, acct) && S.ui.collapsedFolders[acct]) {
+    const acctMap = S.ui.collapsedFolders[acct];
+    const others = getAccountCustomFolders(acct);
+    const tree = buildFolderTree(others);
+    const ancestors = tree.ancestorMap.get(folder) || [];
+    for (const ancKey of ancestors) {
+      if (hasOwn(acctMap, ancKey) && acctMap[ancKey]) {
+        delete acctMap[ancKey];
+        changed = true;
+      }
+    }
+    if (Object.keys(acctMap).length === 0) {
+      delete S.ui.collapsedFolders[acct];
+    }
+  }
+  if (changed) saveUiPrefs();
+  return changed;
+}
+
+function handleSidebarTreeKey(e) {
+  if ((e.key !== "ArrowLeft" && e.key !== "ArrowRight") || e.shiftKey) return false;
+  if (!e.target?.closest?.("#sidebar")) return false;
+
+  const secToggle = e.target.closest(".side-section-toggle");
+  if (secToggle) {
+    const expanded = secToggle.getAttribute("aria-expanded") === "true";
+    if (e.key === "ArrowLeft" && expanded) {
+      e.preventDefault();
+      toggleSideSection(secToggle.dataset.section, secToggle);
+      return true;
+    }
+    if (e.key === "ArrowRight" && !expanded) {
+      e.preventDefault();
+      toggleSideSection(secToggle.dataset.section, secToggle);
+      return true;
+    }
+    return false;
+  }
+
+  const folderTrigger = e.target.closest(".folder-twist, .folder-nav-item, .folder-virtual-toggle");
+  const nodeEl = folderTrigger?.closest?.(".folder-tree-node");
+  if (!nodeEl) return false;
+
+  const rowEl = directChildByClass(nodeEl, "folder-row");
+  const toggleBtn = rowEl?.querySelector?.('[data-action="toggle-folder-node"]');
+  const hasChildren = !!toggleBtn;
+  const isCollapsed = nodeEl.classList.contains("is-collapsed");
+
+  if (e.key === "ArrowRight") {
+    if (hasChildren && isCollapsed) {
+      e.preventDefault();
+      toggleFolderNode(toggleBtn.dataset.folderNode, toggleBtn);
+      return true;
+    }
+    if (hasChildren && !isCollapsed) {
+      const childrenWrap = directChildByClass(nodeEl, "folder-children");
+      const firstChild = childrenWrap?.querySelector?.(".folder-tree-node");
+      const firstRow = directChildByClass(firstChild, "folder-row");
+      const target = firstRow?.querySelector?.(".folder-nav-item, .folder-virtual-toggle") || firstRow?.querySelector?.(".folder-twist");
+      if (target) {
+        e.preventDefault();
+        target.focus();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (e.key === "ArrowLeft") {
+    if (hasChildren && !isCollapsed) {
+      e.preventDefault();
+      toggleFolderNode(toggleBtn.dataset.folderNode, toggleBtn);
+      return true;
+    }
+    const parentNode = nodeEl.parentElement?.closest?.(".folder-tree-node");
+    if (parentNode) {
+      const parentRow = directChildByClass(parentNode, "folder-row");
+      const target = parentRow?.querySelector?.(".folder-nav-item, .folder-virtual-toggle") || parentRow?.querySelector?.(".folder-twist");
+      if (target) {
+        e.preventDefault();
+        target.focus();
+        return true;
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
+function renderSidebar() {
+  if (isWindowSuspended()) {
+    suspendDirty.render = true;
+    return;
+  }
+  syncNativeMenu();
+  const sidebarEl = $("#sidebar");
+  if (!sidebarEl) return;
+  const sidebarHtml = buildSidebarHtml();
   const hasSidebarDom = typeof sidebarEl.childElementCount === "number" ? sidebarEl.childElementCount > 0 : !!sidebarEl.innerHTML;
   if (sidebarEl._lastHtml === sidebarHtml && hasSidebarDom) return;
   const prevSideScroll = sidebarEl.querySelector?.(".side-scroll")?.scrollTop || 0;
   sidebarEl._lastHtml = sidebarHtml;
   sidebarEl.innerHTML = sidebarHtml;
+  syncSidebarCollapseInert(sidebarEl);
   const nextSideScroll = sidebarEl.querySelector?.(".side-scroll");
   if (nextSideScroll && prevSideScroll > 0) nextSideScroll.scrollTop = prevSideScroll;
   syncDrawerA11y();
@@ -3702,15 +4175,22 @@ function loadUiPrefs() {
     return {
       listWidth: Math.round(Math.max(LIST_MIN_W, Math.min(LIST_MAX_W, Number(saved.listWidth) || LIST_DEFAULT_W))),
       collapsed: !!saved.collapsed,
+      collapsedSections: sanitizeCollapsedSections(saved.collapsedSections),
+      collapsedFolders: sanitizeCollapsedFolders(saved.collapsedFolders),
     };
   } catch {
-    return { listWidth: LIST_DEFAULT_W, collapsed: false };
+    return { listWidth: LIST_DEFAULT_W, collapsed: false, collapsedSections: Object.create(null), collapsedFolders: Object.create(null) };
   }
 }
 
 function saveUiPrefs() {
   try {
-    localStorage.setItem(UI_STORE, JSON.stringify({ listWidth: S.ui.listWidth, collapsed: S.ui.collapsed }));
+    localStorage.setItem(UI_STORE, JSON.stringify({
+      listWidth: S.ui.listWidth,
+      collapsed: S.ui.collapsed,
+      collapsedSections: sanitizeCollapsedSections(S.ui?.collapsedSections),
+      collapsedFolders: sanitizeCollapsedFolders(S.ui?.collapsedFolders),
+    }));
   } catch {}
 }
 
@@ -4427,6 +4907,7 @@ function updateReaderAroundBody(reader, markup) {
 
 let readerImageAbort = null;
 let readerImageHideTimer = null;
+let pendingStarPopKey = null;
 
 function addShowImagesMessageKey(msgKey) {
   if (!msgKey) return;
@@ -4670,6 +5151,7 @@ function renderReader() {
   const m = findMsg(S.sel);
   document.querySelector(".app")?.classList?.toggle("has-selection", !!(S.sel && m));
   if (!S.sel || !m) {
+    pendingStarPopKey = null;
     readerImageAbort?.abort();
     readerImageAbort = null;
     clearTimeout(readerImageHideTimer);
@@ -4846,6 +5328,24 @@ function renderReader() {
     if (prevScrollTop > 0 && scrollEl) scrollEl.scrollTop = prevScrollTop;
   } else {
     $(".read-scroll", r)?.addEventListener?.("scroll", updateReaderFloatNav, { passive: true });
+  }
+  if (pendingStarPopKey && pendingStarPopKey !== messageKey(m)) {
+    pendingStarPopKey = null;
+  } else if (pendingStarPopKey && pendingStarPopKey === messageKey(m) && m.flagged && !pendingFlag) {
+    pendingStarPopKey = null;
+    const starBtn = $(".star-btn", r);
+    if (starBtn?.classList) {
+      starBtn.classList.add("is-popping");
+      const clearPop = () => {
+        clearTimeout(starBtn._popTimer);
+        starBtn._popTimer = 0;
+        starBtn.classList.remove("is-popping");
+      };
+      starBtn.addEventListener?.("animationend", clearPop, { once: true });
+      const timer = setTimeout(clearPop, 350);
+      timer?.unref?.();
+      starBtn._popTimer = timer;
+    }
   }
   highlightReaderSearch();
   renderReaderHint();
@@ -7337,7 +7837,15 @@ async function downloadMessage(source = S.sel) {
 
 async function setFlag(m, flag, value) {
   if (!m || m.folder === "__outbox") return;
-  return runMailOperation(flag, [m], { value });
+  const popKey = flag === "flagged" && value && !m.flagged && S.sel && messageKey(S.sel) === messageKey(m)
+    ? messageKey(m)
+    : null;
+  if (flag === "flagged") pendingStarPopKey = popKey;
+  try {
+    return await runMailOperation(flag, [m], { value });
+  } finally {
+    if (popKey && pendingStarPopKey === popKey) pendingStarPopKey = null;
+  }
 }
 async function markAllRead() {
   return runMailOperation("seen",currentList().filter(m=>!m.seen),{value:true});
@@ -7356,6 +7864,7 @@ function goNow(folder, acct = S.acct) {
   S.sel = null;
   S.msg = null;
   S.filter = "all";
+  revealActiveNav({ acct, folder, savedViewId: null });
   if (["__snoozed","__reminders","__attachments"].includes(folder)) { refreshMailReminders(); render(); return; }
   const targets = acct === "all" ? S.accounts.map((a) => a.id) : [acct];
   for (const id of targets) {
@@ -7386,6 +7895,7 @@ async function openFromNotificationNow(sel) {
   if (!currentAccount || (plan.sel.receiveEpoch != null && plan.sel.receiveEpoch !== (currentAccount.receiveEpoch ?? 1))) {
     return toast("这条通知已失效：原邮箱不存在或账户已发生变化，请从当前邮箱打开邮件", true);
   }
+  revealActiveNav({ acct: plan.sel.accountId, folder: plan.sel.folder, savedViewId: null });
   if (plan.switchView || S.activeSavedView || ["__snoozed","__reminders","__attachments"].includes(S.folder)) {
     resetProductivityNavigation();
     S.acct = plan.sel.accountId;
@@ -8116,6 +8626,7 @@ async function submitFolder(form) {
     // 创建已完成，即便后续刷新/移动失败也保留真实存在的文件夹。
     const folders = S.folders[accountId] ||= [];
     if (!folders.some((f) => f.path === folder.path)) folders.push(folder);
+    revealActiveNav({ acct: accountId, folder: folder.path, savedViewId: null });
     renderSidebar();
     try {
       await loadFolders(accountId, { report: true });
@@ -12953,6 +13464,8 @@ document.addEventListener("click", async (e) => {
     case "snooze": return snoozeMessage(m);
     case "save-search": return editSmartView(S.activeSavedView);
     case "merge-list": return openNewMail();
+    case "toggle-side-section": return toggleSideSection(btn.dataset.section, btn);
+    case "toggle-folder-node": return toggleFolderNode(btn.dataset.folderNode, btn);
     case "create-folder": setDrawerOpen(false); return openCreateFolder(null, createFolderTargetAccount()?.id || null);
     case "search":
       setDrawerOpen(false);
@@ -13862,6 +14375,7 @@ function onKey(e) {
     e.preventDefault(); return enterBatchMode(true);
   }
   if (typing || overlay || insideCompose || e.metaKey || e.ctrlKey || e.altKey || e.isComposing || e.keyCode===229 || !S.accounts.length) return;
+  if (handleSidebarTreeKey(e)) return;
   if (e.key === "?") {
     e.preventDefault();
     return openShortcuts();
@@ -14167,6 +14681,7 @@ function openSmartView(id) {
   return guardComposeNavigation(()=>{
     resetProductivityNavigation(); clearBatch(); ++openSeq; S.sel=null; S.msg=null;
     S.activeSavedView=id; S.savedSearchSpec=JSON.parse(JSON.stringify(view.spec)); S.searching=true;
+    revealActiveNav({ acct: S.acct, folder: S.folder, savedViewId: id });
     const spec=view.spec; S.query=spec.query||''; S.searchScope=spec.scope==='all'?'all':'folder'; S.searchIncludeExcluded=spec.includeExcluded;
     S.searchFilters={unreadOnly:spec.unreadOnly,flaggedOnly:spec.flaggedOnly,attachmentOnly:spec.attachmentOnly,sender:spec.sender,relativeDays:spec.relativeDays,after:window.MailBeaconProductivity.dateInput(spec.after),before:window.MailBeaconProductivity.dateInput(spec.before?spec.before-1:null)};
     requestServerSearch(); render();

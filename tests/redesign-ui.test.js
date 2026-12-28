@@ -84,7 +84,15 @@ function loadAppContext({ innerWidth = 390 } = {}) {
 
   const windowObj = {
     innerWidth,
-    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    localStorage: (() => {
+      const store = new Map();
+      return {
+        getItem: (k) => (store.has(k) ? store.get(k) : null),
+        setItem: (k, v) => { store.set(String(k), String(v)); },
+        removeItem: (k) => { store.delete(String(k)); },
+        _store: store,
+      };
+    })(),
     MailBeaconSearch: require('../ui/mail-search.js'),
     MailBeaconSelection: require('../ui/mail-selection.js'),
     MailBeaconOperations: require('../ui/mail-operations.js'),
@@ -96,6 +104,7 @@ function loadAppContext({ innerWidth = 390 } = {}) {
     MailBeaconExtras: require('../ui/compose-extras.js'),
     MailBeaconProductivity: require('../ui/productivity-panels.js'),
     MailBeaconSidebarCounts: require('../ui/sidebar-counts.js'),
+    MailBeaconSidebarTree: require('../ui/sidebar-tree.js'),
     MailBeaconReaderNav: require('../ui/reader-nav.js'),
     MailBeaconReaderMotion: require('../ui/reader-motion.js'),
     MailBeaconRecipients: require('../ui/recipients.js'),
@@ -118,7 +127,13 @@ function loadAppContext({ innerWidth = 390 } = {}) {
       renderWelcome, leaveWelcome, renderProductivityList, showMessageMenu,
       onKey, clampListWidth, fitMailFrame, syncSettingsNavActive, requestOverlayClose,
       nativeMenuStates, runNativeMenuAction, renderRecipientFieldFeedback,
+      renderSidebar, buildSidebarHtml, loadUiPrefs, saveUiPrefs,
+      toggleSideSection, toggleFolderNode, revealActiveNav, goNow, openSmartView,
+      setFlag, renderReader,
       setShowMenu(fn) { showMenu = fn; },
+      stubSidebarNavOnly() { renderList = renderReader = updateBadge = loadPreviews = requestServerSearch = loadList = loadFolders = function () {}; },
+      setRunMailOperation(fn) { runMailOperation = fn; },
+      getPendingStarPopKey() { return pendingStarPopKey; },
       setAttachmentCenter(c, scope) { attachmentCenter = c; attachmentCenterScope = scope; },
       getAttachmentCenter() { return { center: attachmentCenter, scope: attachmentCenterScope }; },
     };
@@ -525,4 +540,265 @@ test('requestOverlayClose 2nd Escape restores focus inside Settings sheet instea
   ctx.requestOverlayClose();
   assert.equal(confirmBox.hidden, true);
   assert.equal(dirtyInput.focused, 1, '2nd Escape restores focus into the dirty Settings control');
+});
+
+
+
+test('sidebar peer hierarchy removes .is-sub completely and renders .side-sub-sep only for single-account secondary mailboxes', () => {
+  const ctx = loadAppContext({ innerWidth: 1280 });
+  ctx.S.accounts = [
+    { id: 'a1', kind: 'gmail', name: 'Work', email: 'work@gmail.com', receiveProtocol: 'imap' },
+  ];
+  ctx.S.folders.a1 = [
+    { path: 'INBOX', name: '收件箱', role: 'inbox' },
+    { path: 'Drafts', name: '草稿', role: 'drafts' },
+    { path: 'Sent', name: '已发送', role: 'sent' },
+    { path: '[Gmail]/All Mail', name: '所有邮件', role: 'all' },
+    { path: 'Trash', name: '已删除', role: 'trash' },
+  ];
+
+  // All-Accounts mode: zero .is-sub, zero .side-sub-sep, folders section is static non-toggle
+  ctx.S.acct = 'all';
+  ctx.S.folder = 'INBOX';
+  ctx.renderSidebar();
+  const allHtml = ctx.sidebar.innerHTML;
+  assert.doesNotMatch(allHtml, /\bis-sub\b/);
+  assert.doesNotMatch(allHtml, /side-sub-sep/);
+  assert.match(allHtml, /data-side-section="accounts"/);
+  assert.match(allHtml, /data-side-section="folders"[\s\S]*side-section-static/);
+
+  // Single-Account mode with secondary system folders: zero .is-sub, one .side-sub-sep between primary & secondary
+  ctx.S.acct = 'a1';
+  ctx.renderSidebar();
+  const singleHtml = ctx.sidebar.innerHTML;
+  assert.doesNotMatch(singleHtml, /\bis-sub\b/);
+  const sepMatches = singleHtml.match(/class="side-sub-sep"/g) || [];
+  assert.equal(sepMatches.length, 1);
+  assert.ok(singleHtml.indexOf('data-go="Sent"') < singleHtml.indexOf('side-sub-sep'));
+  assert.ok(singleHtml.indexOf('side-sub-sep') < singleHtml.indexOf('data-go="[Gmail]/All Mail"'));
+
+  // Single-Account mode WITHOUT secondary system folders: no stray .side-sub-sep
+  ctx.S.folders.a1 = [
+    { path: 'INBOX', name: '收件箱', role: 'inbox' },
+    { path: 'Drafts', name: '草稿', role: 'drafts' },
+    { path: 'Sent', name: '已发送', role: 'sent' },
+  ];
+  ctx.renderSidebar();
+  assert.doesNotMatch(ctx.sidebar.innerHTML, /side-sub-sep/);
+});
+
+
+test('loadUiPrefs & saveUiPrefs sanitize collapsedSections and collapsedFolders and default all expanded', () => {
+  const ctx = loadAppContext({ innerWidth: 1280 });
+  const plain = (v) => JSON.parse(JSON.stringify(v));
+  const fresh = ctx.loadUiPrefs();
+  assert.deepEqual(plain(fresh.collapsedSections), {});
+  assert.deepEqual(plain(fresh.collapsedFolders), {});
+
+  ctx.window.localStorage.setItem('mp.ui', JSON.stringify({
+    listWidth: 420,
+    collapsed: false,
+    collapsedSections: { mail: true, productivity: 1, bogus: true, folders: false },
+    collapsedFolders: {
+      a1: { '工作': true, 'group:归档': 1, constructor: true, empty: false },
+      prototype: { y: true },
+      a2: { onlyFalse: false },
+    },
+  }));
+  const loaded = ctx.loadUiPrefs();
+  assert.equal(loaded.listWidth, 420);
+  assert.deepEqual(plain(loaded.collapsedSections), { mail: true, productivity: true });
+  assert.deepEqual(plain(loaded.collapsedFolders), { a1: { '工作': true, 'group:归档': true } });
+  assert.equal(Object.prototype.hasOwnProperty.call(loaded.collapsedFolders, '__proto__'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(loaded.collapsedFolders, 'prototype'), false);
+
+  ctx.S.ui = {
+    listWidth: 440,
+    collapsed: false,
+    collapsedSections: { saved: true, invalid: true },
+    collapsedFolders: { a1: { 'group:工作': true, constructor: true } },
+  };
+  ctx.saveUiPrefs();
+  const persisted = JSON.parse(ctx.window.localStorage.getItem('mp.ui'));
+  assert.deepEqual(persisted.collapsedSections, { saved: true });
+  assert.deepEqual(persisted.collapsedFolders, { a1: { 'group:工作': true } });
+});
+
+test('collapsed sidebar sections show active badge, saved view takes precedence over folder, and navigation auto-expands section + ancestors', () => {
+  const ctx = loadAppContext({ innerWidth: 1280 });
+  ctx.stubSidebarNavOnly();
+  ctx.S.accounts = [{ id: 'a1', kind: 'gmail', name: 'Work', email: 'work@gmail.com', receiveProtocol: 'imap' }];
+  ctx.S.folders.a1 = [
+    { path: 'INBOX', name: '收件箱', role: 'inbox' },
+    { path: '工作', name: '工作', role: 'other' },
+    { path: '工作/项目A/预算', name: '预算', role: 'other' },
+  ];
+  ctx.S.savedViews = [{ id: 'sv1', name: '重要合同', spec: { query: '合同', scope: 'all' } }];
+  ctx.S.acct = 'a1';
+  ctx.S.folder = 'INBOX';
+  ctx.S.ui = {
+    listWidth: 400,
+    collapsed: false,
+    collapsedSections: { mail: true, saved: true, folders: true },
+    collapsedFolders: { a1: { '工作': true, 'group:工作/项目A': true } },
+  };
+
+  // Collapsed mail section while on INBOX marks .has-active + active label + aria-label
+  ctx.renderSidebar();
+  const mailHtml = ctx.sidebar.innerHTML;
+  assert.match(mailHtml, /class="side-section is-first is-collapsed has-active" data-side-section="mail"/);
+  assert.match(mailHtml, /title="展开「邮件」（当前：收件箱）"/);
+  assert.match(mailHtml, /<span class="side-section-active-name">收件箱<\/span>/);
+
+  // Active saved view takes precedence: saved section gets .has-active, mail section does NOT
+  ctx.S.activeSavedView = 'sv1';
+  ctx.renderSidebar();
+  const savedActiveHtml = ctx.sidebar.innerHTML;
+  assert.match(savedActiveHtml, /class="side-section is-first is-collapsed" data-side-section="mail"/);
+  assert.match(savedActiveHtml, /class="side-section is-collapsed has-active" data-side-section="saved"/);
+  assert.match(savedActiveHtml, /展开「智能文件夹」（当前：重要合同）/);
+
+  // openSmartView auto-expands collapsed saved section
+  ctx.S.activeSavedView = null;
+  ctx.S.ui.collapsedSections.saved = true;
+  ctx.openSmartView('sv1');
+  assert.equal(ctx.S.ui.collapsedSections.saved, undefined);
+
+  // goNow to deeply nested custom folder auto-expands folders section AND all ancestor folder nodes
+  ctx.S.ui.collapsedSections.folders = true;
+  ctx.S.ui.collapsedFolders.a1 = { '工作': true, 'group:工作/项目A': true };
+  ctx.goNow('工作/项目A/预算', 'a1');
+  assert.equal(ctx.S.ui.collapsedSections.folders, undefined);
+  assert.equal(ctx.S.ui.collapsedFolders.a1, undefined);
+});
+
+test('motion CSS contracts define macOS tokens, reduced-motion zeroing, window-hidden pause, preserved .row-actions translateY(-50%), and clean virtual .row geometry', () => {
+  const styleCss = readUi('style.css');
+  assert.doesNotMatch(styleCss, /\.nav-item\.is-sub\b/, '.nav-item.is-sub must be removed');
+  assert.match(styleCss, /:root\[data-platform="macos"\]\s*\{[^}]*--dur-med:\s*210ms[^}]*--press-scale:\s*0\.985/);
+  assert.match(styleCss, /\.side-section-body,\s*\.folder-children\s*\{[^}]*grid-template-rows:\s*1fr/);
+  assert.match(styleCss, /\.side-section\.is-collapsed\s*>\s*\.side-section-body,[\s\S]*?grid-template-rows:\s*0fr/);
+  assert.match(styleCss, /\.row-actions\s*\{[^}]*transform:\s*translateY\(-50%\)\s*translateX\(4px\)/);
+  assert.match(styleCss, /\.mail-row:hover\s+\.row-actions\s*\{[^}]*transform:\s*translateY\(-50%\)\s*translateX\(0\)/);
+  assert.match(styleCss, /@keyframes\s+star-pop/);
+  assert.match(styleCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?--dur-med:\s*0ms;[\s\S]*?--press-scale:\s*1;[\s\S]*?\.side-section-body/);
+  assert.match(styleCss, /html\[data-window-hidden="true"\]\s*\*[\s\S]*?transition-duration:\s*0ms\s*!important/);
+
+  const rowBlock = styleCss.match(/(?:^|\n)\.row\s*\{([^}]*)\}/);
+  assert.ok(rowBlock);
+  assert.match(rowBlock[1], /height:\s*66px/);
+  assert.match(rowBlock[1], /box-sizing:\s*border-box/);
+  assert.doesNotMatch(rowBlock[1], /animation:|transform:/);
+});
+
+
+test('collapsedFolders uses null-prototype maps + hasOwn so folders named toString/constructor/__proto__ never lock collapsed, and missing MailBeaconSidebarTree falls back cleanly', () => {
+  const ctx = loadAppContext({ innerWidth: 1280 });
+  ctx.stubSidebarNavOnly();
+  ctx.S.accounts = [{ id: 'a1', kind: 'gmail', name: 'Work', email: 'work@gmail.com', receiveProtocol: 'imap' }];
+  ctx.S.acct = 'a1';
+  ctx.S.folder = 'INBOX';
+  ctx.S.folders.a1 = [
+    { path: 'INBOX', name: '收件箱', role: 'inbox' },
+    { path: 'Work', name: 'Work', role: 'other' },
+    { path: 'Work/Sub', name: 'Sub', role: 'other' },
+    { path: 'toString', name: 'toString', role: 'other' },
+    { path: 'toString/Child', name: 'Child', role: 'other' },
+    { path: 'constructor', name: 'constructor', role: 'other' },
+    { path: 'constructor/Child', name: 'Child', role: 'other' },
+    { path: '__proto__', name: '__proto__', role: 'other' },
+    { path: '__proto__/Child', name: 'Child', role: 'other' },
+    { path: 'valueOf', name: 'valueOf', role: 'other' },
+    { path: 'valueOf/Child', name: 'Child', role: 'other' },
+  ];
+
+  // Even if a plain {} (inheriting Object.prototype) is injected into S.ui.collapsedFolders:
+  ctx.S.ui = { listWidth: 400, collapsed: false, collapsedSections: {}, collapsedFolders: { a1: { Work: true } } };
+  ctx.renderSidebar();
+  const html = ctx.sidebar.innerHTML;
+  assert.match(html, /class="folder-tree-node is-collapsed" data-folder-node="Work"/);
+  for (const protoName of ['toString', 'constructor', '__proto__', 'valueOf']) {
+    assert.match(html, new RegExp(`class="folder-tree-node" data-folder-node="${protoName}"`), `${protoName} must NOT inherit collapsed state from Object.prototype`);
+  }
+
+  // Real folder named toString can be collapsed, expanded, and auto-expanded via revealActiveNav
+  ctx.toggleFolderNode('toString');
+  assert.equal(ctx.S.ui.collapsedFolders.a1.toString, true);
+  ctx.revealActiveNav({ acct: 'a1', folder: 'toString/Child', savedViewId: null });
+  assert.equal(Object.prototype.hasOwnProperty.call(ctx.S.ui.collapsedFolders.a1, 'toString'), false);
+
+  // Sanitized maps from loadUiPrefs have null prototypes
+  const prefs = ctx.loadUiPrefs();
+  assert.equal(Object.getPrototypeOf(prefs.collapsedSections), null);
+  assert.equal(Object.getPrototypeOf(prefs.collapsedFolders), null);
+
+  // Missing window.MailBeaconSidebarTree falls back cleanly to flat .nav-item list without throwing
+  const savedTreeMod = ctx.window.MailBeaconSidebarTree;
+  try {
+    ctx.window.MailBeaconSidebarTree = undefined;
+    ctx.renderSidebar();
+    assert.match(ctx.sidebar.innerHTML, /data-go="Work"/);
+    assert.doesNotMatch(ctx.sidebar.innerHTML, /folder-tree-node/);
+  } finally {
+    ctx.window.MailBeaconSidebarTree = savedTreeMod;
+  }
+});
+
+test('pendingStarPopKey is strictly one-shot and clears unconditionally on error, un-star, or non-selected message', async () => {
+  const ctx = loadAppContext({ innerWidth: 1280 });
+  ctx.S.accounts = [{ id: 'a1', kind: 'gmail', name: 'Work', email: 'work@gmail.com', receiveProtocol: 'imap' }];
+  const m1 = { accountId: 'a1', folder: 'INBOX', uid: 101, fromName: 'Alice', fromAddr: 'a@x.com', subject: 'Hello', date: 1000, seen: true, flagged: false };
+  const m2 = { accountId: 'a1', folder: 'INBOX', uid: 102, fromName: 'Bob', fromAddr: 'b@x.com', subject: 'World', date: 1001, seen: true, flagged: false };
+  ctx.S.acct = 'a1';
+  ctx.S.folder = 'INBOX';
+  ctx.S.lists.set('a1|INBOX', [m1, m2]);
+  ctx.S.sel = { accountId: 'a1', folder: 'INBOX', uid: 101 };
+  ctx.S.msg = { uid: 101, subject: 'Hello', from: { name: 'Alice', addr: 'a@x.com' }, to: [], cc: [], date: 1000, text: 'body', attachments: [] };
+
+  let starBtn = makeNode();
+  const origQuery = ctx.reader.querySelector;
+  ctx.reader.querySelector = (sel) => (sel === '.star-btn' ? starBtn : origQuery(sel));
+
+  // 1. Starring a non-selected message never arms pendingStarPopKey
+  ctx.setRunMailOperation(async () => {
+    assert.equal(ctx.getPendingStarPopKey(), null);
+    m2.flagged = true;
+    return true;
+  });
+  await ctx.setFlag(m2, 'flagged', true);
+  assert.equal(ctx.getPendingStarPopKey(), null);
+
+  // 2. Starring the selected message arms pendingStarPopKey and renderReader consumes it once
+  ctx.setRunMailOperation(async () => {
+    assert.equal(ctx.getPendingStarPopKey(), 'a1|INBOX|101');
+    m1.flagged = true;
+    ctx.renderReader();
+    return true;
+  });
+  await ctx.setFlag(m1, 'flagged', true);
+  assert.equal(starBtn.classList.contains('is-popping'), true, 'star-pop fires on star ON');
+  assert.equal(ctx.getPendingStarPopKey(), null, 'pendingStarPopKey consumed once');
+
+  // Re-rendering does NOT replay star-pop
+  starBtn = makeNode();
+  ctx.S.msg = { ...ctx.S.msg, text: 'updated' };
+  ctx.renderReader();
+  assert.equal(starBtn.classList.contains('is-popping'), false, 'subsequent renderReader must not replay star-pop');
+
+  // 3. Un-starring never arms pendingStarPopKey
+  ctx.setRunMailOperation(async () => {
+    assert.equal(ctx.getPendingStarPopKey(), null);
+    m1.flagged = false;
+    return true;
+  });
+  await ctx.setFlag(m1, 'flagged', false);
+  assert.equal(ctx.getPendingStarPopKey(), null);
+
+  // 4. Error/throw during runMailOperation or skipped render unconditionally clears pendingStarPopKey in finally
+  ctx.setRunMailOperation(async () => {
+    assert.equal(ctx.getPendingStarPopKey(), 'a1|INBOX|101');
+    throw new Error('network error');
+  });
+  await assert.rejects(() => ctx.setFlag(m1, 'flagged', true), /network error/);
+  assert.equal(ctx.getPendingStarPopKey(), null, 'pendingStarPopKey must not leak after rejection');
 });

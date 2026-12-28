@@ -432,6 +432,238 @@ try {
   check('completed sync keeps the same numeric badge and clears the partial hint',completedCount.text==='1'&&!completedCount.partial&&!completedCount.title.includes('未确认'),completedCount);
   await run(`S.sidebarCounts.set('a2',window.__sidebarSavedCounts);renderSidebar();`);
 
+  // --- New hierarchy, collapsible sections, nested folder tree & macOS GPU motion E2E checks ---
+  const peerAll = await run(`
+    S.acct = 'all'; S.folder = 'INBOX'; S.activeSavedView = null;
+    S.ui.collapsedSections = {}; S.ui.collapsedFolders = {};
+    renderSidebar();
+    const mailKeys = ['INBOX', '__unread', '__starred', '__drafts', '__sent'];
+    const rects = mailKeys.map(k => {
+      const el = document.querySelector('#sidebar [data-side-section="mail"] [data-go="' + k + '"]');
+      return el ? { key: k, left: el.getBoundingClientRect().left, isSub: el.classList.contains('is-sub') } : null;
+    });
+    const anySub = document.querySelectorAll('#sidebar .is-sub').length;
+    const anySubSep = document.querySelectorAll('#sidebar .side-sub-sep').length;
+    const foldersStatic = !!document.querySelector('#sidebar [data-side-section="folders"] .side-section-static');
+    return { rects, anySub, anySubSep, foldersStatic };
+  `);
+  const allLeft0 = peerAll.rects[0]?.left;
+  check('all-accounts mail peers align identically with zero .is-sub and static folders heading',
+    peerAll.rects.every(r => r && !r.isSub && Math.abs(r.left - allLeft0) < 0.5)
+      && peerAll.anySub === 0 && peerAll.anySubSep === 0 && peerAll.foldersStatic, peerAll);
+
+  const peerSingle = await run(`
+    S.acct = 'a2'; S.folder = 'INBOX'; S.activeSavedView = null;
+    renderSidebar();
+    const items = [...document.querySelectorAll('#sidebar [data-side-section="mail"] .nav-item')].map(el => ({
+      go: el.dataset.go, left: el.getBoundingClientRect().left, isSub: el.classList.contains('is-sub')
+    }));
+    const sep = document.querySelector('#sidebar [data-side-section="mail"] .side-sub-sep');
+    return { items, hasSep: !!sep, anySub: document.querySelectorAll('#sidebar .is-sub').length };
+  `);
+  const singleLeft0 = peerSingle.items[0]?.left;
+  check('single-account primary and secondary mail peers share identical left axis separated by .side-sub-sep',
+    peerSingle.items.length >= 6 && peerSingle.items.every(i => !i.isSub && Math.abs(i.left - singleLeft0) < 0.5)
+      && peerSingle.hasSep && peerSingle.anySub === 0, peerSingle);
+
+  // In-place section collapse/expand + active badge + revealActiveNav auto-expand
+  const secToggleSetup = await run(`
+    const sec = document.querySelector('#sidebar [data-side-section="productivity"]');
+    const btn = sec.querySelector('.side-section-toggle');
+    const body = sec.querySelector('.side-section-body');
+    window.__prodSecNode = sec;
+    window.__prodBodyNode = body;
+    btn.focus();
+    const chevMatrix = getComputedStyle(btn.querySelector('.side-chev')).transform;
+    return { expandedBefore: btn.getAttribute('aria-expanded'), heightBefore: body.getBoundingClientRect().height, chevExpanded: chevMatrix };
+  `);
+  await click('#sidebar [data-side-section="productivity"] .side-section-toggle');
+  await sleep(260);
+  const secCollapsed = await run(`
+    const sec = document.querySelector('#sidebar [data-side-section="productivity"]');
+    const btn = sec.querySelector('.side-section-toggle');
+    const body = sec.querySelector('.side-section-body');
+    const stored = JSON.parse(localStorage.getItem('mp.ui') || '{}');
+    return {
+      sameNode: sec === window.__prodSecNode && body === window.__prodBodyNode,
+      collapsed: sec.classList.contains('is-collapsed'),
+      expandedAttr: btn.getAttribute('aria-expanded'),
+      inert: body.inert,
+      ariaHidden: body.getAttribute('aria-hidden'),
+      height: body.getBoundingClientRect().height,
+      focused: document.activeElement === btn,
+      persisted: stored?.collapsedSections?.productivity === true,
+      chevCollapsed: getComputedStyle(btn.querySelector('.side-chev')).transform,
+    };
+  `);
+  check('clicking productivity section header collapses in place, preserves node/focus, sets inert, and persists mp.ui',
+    secToggleSetup.expandedBefore === 'true' && secToggleSetup.heightBefore > 20
+      && secCollapsed.sameNode && secCollapsed.collapsed && secCollapsed.expandedAttr === 'false'
+      && secCollapsed.inert === true && secCollapsed.ariaHidden === 'true' && secCollapsed.height < 0.5
+      && secCollapsed.focused && secCollapsed.persisted
+      && /matrix\(\s*[-0-9.e]+,\s*1,\s*-1,\s*[-0-9.e]+,\s*0,\s*0\s*\)/.test(secToggleSetup.chevExpanded)
+      && (secCollapsed.chevCollapsed === 'none' || /matrix\(\s*1,\s*0,\s*0,\s*1,\s*0,\s*0\s*\)/.test(secCollapsed.chevCollapsed)), { secToggleSetup, secCollapsed });
+
+  // Collapse mail while on INBOX -> shows active badge; go('__unread') auto-expands mail
+  await click('#sidebar [data-side-section="mail"] .side-section-toggle');
+  await sleep(240);
+  const mailCollapsedActive = await run(`
+    const sec = document.querySelector('#sidebar [data-side-section="mail"]');
+    const btn = sec.querySelector('.side-section-toggle');
+    const badge = sec.querySelector('.side-section-active-badge');
+    const name = sec.querySelector('.side-section-active-name')?.textContent;
+    const dot = sec.querySelector('.side-section-active-dot');
+    return {
+      collapsed: sec.classList.contains('is-collapsed'),
+      hasActive: sec.classList.contains('has-active'),
+      badgeOpacity: Number(getComputedStyle(badge).opacity),
+      name,
+      hasDot: !!dot && dot.getBoundingClientRect().width >= 4,
+      title: btn.title,
+    };
+  `);
+  check('collapsing active mail section reveals active indicator dot and label badge',
+    mailCollapsedActive.collapsed && mailCollapsedActive.hasActive && mailCollapsedActive.badgeOpacity > 0.9
+      && mailCollapsedActive.name === '收件箱' && mailCollapsedActive.hasDot && mailCollapsedActive.title.includes('当前：收件箱'), mailCollapsedActive);
+
+  const mailAutoExpanded = await run(`
+    go('__unread');
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const sec = document.querySelector('#sidebar [data-side-section="mail"]');
+    return {
+      folder: S.folder,
+      collapsed: sec.classList.contains('is-collapsed'),
+      expandedAttr: sec.querySelector('.side-section-toggle').getAttribute('aria-expanded'),
+      persistedCollapsed: !!S.ui.collapsedSections?.mail,
+    };
+  `);
+  check('navigating to __unread auto-expands the collapsed mail section',
+    mailAutoExpanded.folder === '__unread' && !mailAutoExpanded.collapsed && mailAutoExpanded.expandedAttr === 'true' && !mailAutoExpanded.persistedCollapsed, mailAutoExpanded);
+
+  // Restore productivity section back to expanded
+  await click('#sidebar [data-side-section="productivity"] .side-section-toggle');
+  await sleep(240);
+
+  // Nested folder tree: inject MUTF-7 & ASCII nested folders, virtual parent, dotted flat name, depth > 4 cap
+  const originalA2Folders = await run(`
+    window.__savedA2Folders = structuredClone(S.folders.a2);
+    S.acct = 'a2'; S.folder = 'INBOX'; S.activeSavedView = null;
+    S.ui.collapsedSections = {}; S.ui.collapsedFolders = {};
+    const sys = S.folders.a2.filter(f => f.role !== 'other' && f.role !== 'important');
+    S.folders.a2 = [
+      ...sys,
+      { path: '工作', name: '工作', role: 'other' },
+      { path: '工作/项目A', name: '项目A', role: 'other' },
+      { path: '工作/项目A/预算', name: '预算', role: 'other' },
+      { path: '&W1hoYw-/&UXZO1mV2-A/&m47g1g-', name: '子项', role: 'other' },
+      { path: '归档资料/2026', name: '2026', role: 'other' },
+      { path: 'v1.2 发布', name: 'v1.2 发布', role: 'other' },
+      { path: '深层/L1/L2/L3/L4/L5', name: 'L5', role: 'other' },
+    ];
+    renderSidebar();
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const sidebar = document.querySelector('#sidebar .side-scroll');
+    const rowLeft = (nodeKey) => {
+      const n = [...document.querySelectorAll('#sidebar .folder-tree-node')].find(el => el.dataset.folderNode === nodeKey);
+      if (!n) return null;
+      const btn = n.querySelector(':scope > .folder-row .folder-nav-item, :scope > .folder-row .folder-virtual-toggle');
+      return { left: btn.getBoundingClientRect().left, depth: n.style.getPropertyValue('--depth'), virtual: !!n.querySelector(':scope > .folder-row .folder-virtual-toggle') };
+    };
+    return {
+      d0: rowLeft('工作'),
+      d1: rowLeft('工作/项目A'),
+      d2: rowLeft('工作/项目A/预算'),
+      vParent: rowLeft('group:归档资料'),
+      vChild: rowLeft('归档资料/2026'),
+      flatDot: rowLeft('v1.2 发布'),
+      mutf7Leaf: rowLeft('&W1hoYw-/&UXZO1mV2-A/&m47g1g-'),
+      deepCap: rowLeft('深层/L1/L2/L3/L4/L5'),
+      noOverflow: sidebar.scrollWidth <= sidebar.clientWidth + 1,
+    };
+  `);
+  check('nested folder tree indents progressively by depth, caps at depth 4, preserves flat dotted names, and has zero horizontal overflow',
+    originalA2Folders.d0 && originalA2Folders.d1 && originalA2Folders.d2
+      && originalA2Folders.d0.left < originalA2Folders.d1.left && originalA2Folders.d1.left < originalA2Folders.d2.left
+      && originalA2Folders.vParent?.virtual === true && originalA2Folders.vChild?.depth === '1'
+      && originalA2Folders.flatDot?.depth === '0' && !originalA2Folders.flatDot?.virtual
+      && originalA2Folders.mutf7Leaf?.depth === '2'
+      && originalA2Folders.deepCap?.depth === '4'
+      && originalA2Folders.noOverflow, originalA2Folders);
+
+  // Clicking .folder-twist collapses in place WITHOUT changing S.folder; clicking .folder-nav-item navigates
+  await run(`
+    const workNode = [...document.querySelectorAll('#sidebar .folder-tree-node')].find(el => el.dataset.folderNode === '工作');
+    window.__workNode = workNode;
+    window.__workChildren = workNode.querySelector(':scope > .folder-children');
+  `);
+  await click('#sidebar .folder-tree-node[data-folder-node="工作"] > .folder-row > .folder-twist');
+  await sleep(260);
+  const twistCollapsed = await run(`
+    const workNode = document.querySelector('#sidebar .folder-tree-node[data-folder-node="工作"]');
+    const children = workNode.querySelector(':scope > .folder-children');
+    return {
+      sameNode: workNode === window.__workNode && children === window.__workChildren,
+      collapsed: workNode.classList.contains('is-collapsed'),
+      inert: children.inert,
+      height: children.getBoundingClientRect().height,
+      folderUnchanged: S.folder === 'INBOX',
+    };
+  `);
+  check('clicking folder twist collapses child subtree in place without navigating away from current folder',
+    twistCollapsed.sameNode && twistCollapsed.collapsed && twistCollapsed.inert && twistCollapsed.height < 0.5 && twistCollapsed.folderUnchanged, twistCollapsed);
+
+  // Keyboard ArrowRight expands, ArrowRight moves focus to first child, ArrowLeft returns to parent, ArrowLeft collapses
+  await run(`document.querySelector('#sidebar .folder-tree-node[data-folder-node="工作"] > .folder-row > .folder-twist').focus();`);
+  await key('ArrowRight', 39);
+  await sleep(60);
+  const afterArrowRightExpand = await run(`return !document.querySelector('#sidebar .folder-tree-node[data-folder-node="工作"]').classList.contains('is-collapsed');`);
+  await key('ArrowRight', 39);
+  const focusOnChild = await run(`return document.activeElement?.dataset?.go === '工作/项目A';`);
+  await key('ArrowLeft', 37); // collapses 项目A (has child 预算)
+  const childCollapsed = await run(`return document.querySelector('#sidebar .folder-tree-node[data-folder-node="工作/项目A"]').classList.contains('is-collapsed');`);
+  await key('ArrowLeft', 37); // already collapsed -> moves focus back to parent 工作
+  const focusBackOnParent = await run(`return document.activeElement?.dataset?.go === '工作';`);
+  check('ArrowRight and ArrowLeft provide tree expand/collapse and parent/child focus ergonomics',
+    afterArrowRightExpand && focusOnChild && childCollapsed && focusBackOnParent,
+    { afterArrowRightExpand, focusOnChild, childCollapsed, focusBackOnParent });
+
+  // Click nested leaf folder after expanding -> navigates cleanly; collapse ancestor -> shows active-descendant dot
+  await run(`
+    go('工作/项目A/预算', 'a2');
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+  `);
+  const navigatedNested = await run(`
+    const parentExpanded = !document.querySelector('#sidebar .folder-tree-node[data-folder-node="工作/项目A"]').classList.contains('is-collapsed');
+    return { folder: S.folder, parentExpanded, active: document.querySelector('#sidebar .folder-nav-item[data-go="工作/项目A/预算"]')?.classList.contains('active') };
+  `);
+  check('navigating to a nested folder auto-expands collapsed ancestors and highlights the leaf',
+    navigatedNested.folder === '工作/项目A/预算' && navigatedNested.parentExpanded && navigatedNested.active, navigatedNested);
+
+  // macOS GPU motion tokens + .row-actions vertical centering preserved
+  const motionCheck = await run(`
+    const prevPlat = document.documentElement.dataset.platform;
+    document.documentElement.dataset.platform = 'macos';
+    const rootStyle = getComputedStyle(document.documentElement);
+    const macDurMed = rootStyle.getPropertyValue('--dur-med').trim();
+    const macPress = rootStyle.getPropertyValue('--press-scale').trim();
+    S.folders.a2 = window.__savedA2Folders;
+    S.ui.collapsedSections = {};
+    S.ui.collapsedFolders = {};
+    saveUiPrefs();
+    S.acct = 'a2'; S.folder = 'INBOX';
+    render();
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const row = document.querySelector('#list .row');
+    const actions = document.querySelector('#list .row-actions');
+    const rowRect = row.getBoundingClientRect();
+    const actRect = actions.getBoundingClientRect();
+    const centered = Math.abs((actRect.top + actRect.height / 2) - (rowRect.top + rowRect.height / 2)) < 2;
+    document.documentElement.dataset.platform = prevPlat;
+    return { macDurMed, macPress, centered, rowHeight: rowRect.height };
+  `);
+  check('macOS platform activates tuned GPU motion tokens and preserves .row-actions vertical centering on 66px rows',
+    motionCheck.macDurMed === '210ms' && motionCheck.macPress === '0.985' && motionCheck.centered && Math.abs(motionCheck.rowHeight - 66) < 0.5, motionCheck);
+
 } catch (error) {
   check('browser test completes without an unexpected exception', false, error.stack || String(error));
 } finally {
