@@ -5,7 +5,7 @@
 .saved-view-nav > .icon-btn { width: 26px; height: 26px; flex: none; opacity: .55; }
 .saved-view-nav:hover > .icon-btn, .saved-view-nav:focus-within > .icon-btn { opacity: 1; }
 .saved-view-icon { display: inline-grid; place-items: center; width: 16px; height: 16px; flex: none; color: var(--text-2); font-size: 15px; }
-.saved-view-icon svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.saved-view-icon svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .saved-view-repair { display: inline-grid; place-items: center; margin-left: auto; color: var(--warn); flex: none; }
 .saved-view-repair svg.i { width: 14px; height: 14px; }
 .saved-search-name { display: flex; align-items: center; gap: 8px; margin: 6px 14px 8px; font-size: 12px; color: var(--muted); }
@@ -69,10 +69,10 @@ body.rail-collapsed:has(> #compose-host.is-docked:not([hidden])) .send-buffer-st
 }
 .send-buffer-item {
   display: flex; align-items: center; gap: 10px; min-height: 42px; padding: 8px 14px;
-  border-radius: 12px; color: #fff;
-  background: var(--hud-bg); border: 0.5px solid var(--hud-border);
+  border-radius: var(--r-md, 8px); color: #fff;
+  background: var(--toast-bg, rgba(24, 24, 27, 0.92)); border: 0.5px solid var(--toast-border, rgba(255, 255, 255, 0.12));
   backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
-  box-shadow: var(--hud-shadow); pointer-events: auto;
+  box-shadow: var(--shadow-pop); pointer-events: auto;
   animation: productivity-appear var(--productivity-duration) ease-out; font-size: 12px;
 }
 .buffer-state { font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -87,7 +87,7 @@ body.rail-collapsed:has(> #compose-host.is-docked:not([hidden])) .send-buffer-st
 
 .list-updates {
   display: block; width: 100%; border: 0; border-bottom: 1px solid var(--line);
-  padding: 8px 12px; color: var(--accent); background: var(--accent-light);
+  padding: 8px 12px; color: var(--accent-fg, var(--accent)); background: var(--accent-light);
   cursor: pointer; font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums;
 }
 .list-updates:hover { filter: brightness(0.97); }
