@@ -634,8 +634,14 @@
       if (c !== "}" || !depth || --depth) continue;
       const selector = css.slice(start, open).trim(), body = css.slice(open + 1, i);
       if (/^@(media|supports)\b/i.test(selector) && !/[<>\\]/.test(selector)) {
+        let outSelector = selector;
+        if (/^@media\b/i.test(selector)) {
+          const filtered = filterDarkMediaQueryList(selector.slice(6));
+          if (filtered.kind === "drop") { start = i + 1; continue; }
+          if (filtered.kind === "filtered") outSelector = "@media " + filtered.value;
+        }
         const nested = sanitizeCss(body, false, nesting + 1);
-        if (nested) out += selector + " { " + nested + " }";
+        if (nested) out += outSelector + " { " + nested + " }";
       } else if (!selector.startsWith("@")) {
         const selectors = splitTopLevel(selector, ",").map(scopedSelector).filter(Boolean);
         const declarations = sanitizeDeclarations(body);
@@ -797,7 +803,7 @@
    */
   function composeBody(reply, quote, replyHtml) {
     const body = normalize(reply);
-    const font = "font:14px/1.6 -apple-system,'PingFang SC',Arial,sans-serif";
+    const font = "font:14px/1.6 -apple-system,'PingFang SC','Segoe UI','Microsoft YaHei',Arial,sans-serif";
     const doc = (inner) => `<!doctype html><html><head><meta charset="utf-8"></head><body>${inner}</body></html>`;
     const typed = replyHtml != null ? replyHtml : textHtml(body);
     if (!quote) {
@@ -815,11 +821,342 @@
     return result;
   }
 
+  const MAX_MEDIA_EVAL_DEPTH = 16;
+
+  function stripCssComments(source) {
+    const s = String(source || "");
+    let out = "", i = 0, quote = "";
+    while (i < s.length) {
+      const c = s[i];
+      if (c === "\\" && i + 1 < s.length) { out += s.slice(i, i + 2); i += 2; continue; }
+      if (quote) {
+        out += c;
+        if (c === quote) quote = "";
+        i++;
+        continue;
+      }
+      if (c === '"' || c === "'") { quote = c; out += c; i++; continue; }
+      if (c === "/" && s[i + 1] === "*") {
+        const end = s.indexOf("*/", i + 2);
+        if (end < 0) break;
+        out += " ";
+        i = end + 2;
+        continue;
+      }
+      out += c;
+      i++;
+    }
+    return out;
+  }
+
+  function splitMediaCommas(source) {
+    const s = String(source || "");
+    const parts = [];
+    let start = 0, depth = 0, quote = "";
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (c === "\\" && i + 1 < s.length) { i++; continue; }
+      if (quote) { if (c === quote) quote = ""; continue; }
+      if (c === '"' || c === "'") { quote = c; continue; }
+      if (c === "(") depth++;
+      else if (c === ")") depth = Math.max(0, depth - 1);
+      else if (c === "," && depth === 0) {
+        parts.push(s.slice(start, i));
+        start = i + 1;
+      }
+    }
+    parts.push(s.slice(start));
+    return parts;
+  }
+
+  function tokenizeMediaTopLevel(input) {
+    const s = String(input || "");
+    const tokens = [];
+    let i = 0;
+    while (i < s.length) {
+      while (i < s.length && /\s/.test(s[i])) i++;
+      if (i >= s.length) break;
+      if (s[i] === "(") {
+        const open = i++;
+        let depth = 1, quote = "";
+        while (i < s.length && depth > 0) {
+          const c = s[i];
+          if (c === "\\" && i + 1 < s.length) { i += 2; continue; }
+          if (quote) { if (c === quote) quote = ""; i++; continue; }
+          if (c === '"' || c === "'") { quote = c; i++; continue; }
+          if (c === "(") depth++;
+          else if (c === ")") depth--;
+          i++;
+        }
+        if (depth !== 0) return null;
+        tokens.push({ type: "paren", inner: s.slice(open + 1, i - 1), start: open, end: i });
+      } else if (s[i] === ")") {
+        return null;
+      } else {
+        const start = i;
+        let quote = "";
+        while (i < s.length) {
+          const c = s[i];
+          if (c === "\\" && i + 1 < s.length) { i += 2; continue; }
+          if (quote) { if (c === quote) quote = ""; i++; continue; }
+          if (c === '"' || c === "'") { quote = c; i++; continue; }
+          if (/\s/.test(c) || c === "(" || c === ")") break;
+          i++;
+        }
+        tokens.push({ type: "word", value: s.slice(start, i), start, end: i });
+      }
+    }
+    return tokens;
+  }
+
+  function isSingleBalancedParens(s) {
+    const t = String(s || "").trim();
+    if (!t.startsWith("(") || !t.endsWith(")")) return false;
+    const toks = tokenizeMediaTopLevel(t);
+    return !!toks && toks.length === 1 && toks[0].type === "paren";
+  }
+
+  function isDarkColorSchemeFeature(inner) {
+    const t = String(inner || "").trim();
+    if (t.includes("(") || t.includes(")")) return false;
+    const colon = t.indexOf(":");
+    if (colon < 0) return false;
+    return t.slice(0, colon).trim().toLowerCase() === "prefers-color-scheme"
+      && t.slice(colon + 1).trim().toLowerCase() === "dark";
+  }
+
+  function evalMediaParen(inner, depth) {
+    if (depth > MAX_MEDIA_EVAL_DEPTH) return { kind: "unchanged" };
+    if (isDarkColorSchemeFeature(inner)) return { kind: "false" };
+    if (!inner.includes("(")) return { kind: "unchanged" };
+    const sub = evalMediaCondition(inner, depth + 1);
+    if (sub.kind === "simplified") {
+      return { kind: "simplified", value: isSingleBalancedParens(sub.value) ? sub.value : `(${sub.value})` };
+    }
+    return sub;
+  }
+
+  function evalMediaCondition(raw, depth = 0) {
+    if (depth > MAX_MEDIA_EVAL_DEPTH) return { kind: "unchanged" };
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return { kind: "unchanged" };
+    const tokens = tokenizeMediaTopLevel(trimmed);
+    if (!tokens || !tokens.length) return { kind: "unchanged" };
+
+    if (tokens[0].type === "word" && tokens[0].value.toLowerCase() === "not") {
+      const rest = trimmed.slice(tokens[0].end).trim();
+      if (!rest) return { kind: "unchanged" };
+      const sub = evalMediaCondition(rest, depth + 1);
+      if (sub.kind === "false") return { kind: "true" };
+      if (sub.kind === "true") return { kind: "false" };
+      if (sub.kind === "simplified") return { kind: "simplified", value: `not ${sub.value}` };
+      return { kind: "unchanged" };
+    }
+
+    const segments = [];
+    let combinator = null; // true = and, false = or
+    let segStart = -1, segEnd = 0;
+    for (const tok of tokens) {
+      if (tok.type === "word") {
+        const lower = tok.value.toLowerCase();
+        const isAnd = lower === "and";
+        const isOr = lower === "or";
+        if (isAnd || isOr) {
+          if (combinator !== null && combinator !== isAnd) return { kind: "unchanged" };
+          combinator = isAnd;
+          if (segStart < 0) return { kind: "unchanged" };
+          segments.push(trimmed.slice(segStart, segEnd).trim());
+          segStart = -1;
+          continue;
+        }
+      }
+      if (segStart < 0) segStart = tok.start;
+      segEnd = tok.end;
+    }
+    if (segStart < 0) return { kind: "unchanged" };
+    segments.push(trimmed.slice(segStart, segEnd).trim());
+
+    if (segments.length === 1) {
+      if (tokens.length === 1 && tokens[0].type === "paren") return evalMediaParen(tokens[0].inner, depth + 1);
+      return { kind: "unchanged" };
+    }
+
+    const isAnd = combinator !== false;
+    if (isAnd) {
+      const rebuilt = [];
+      let simplified = false, allTrue = true;
+      for (const seg of segments) {
+        const res = evalMediaCondition(seg, depth + 1);
+        if (res.kind === "false") return { kind: "false" };
+        if (res.kind === "true") rebuilt.push(seg);
+        else if (res.kind === "simplified") { allTrue = false; simplified = true; rebuilt.push(res.value); }
+        else { allTrue = false; rebuilt.push(seg); }
+      }
+      if (simplified) return { kind: "simplified", value: rebuilt.join(" and ") };
+      return allTrue ? { kind: "true" } : { kind: "unchanged" };
+    }
+
+    const kept = [];
+    let changed = false, anyTrue = false;
+    for (const seg of segments) {
+      const res = evalMediaCondition(seg, depth + 1);
+      if (res.kind === "false") { changed = true; continue; }
+      if (res.kind === "true") { anyTrue = true; kept.push(seg); }
+      else if (res.kind === "simplified") { changed = true; kept.push(res.value); }
+      else kept.push(seg);
+    }
+    if (!kept.length) return { kind: "false" };
+    if (changed) return { kind: "simplified", value: kept.join(" or ") };
+    return anyTrue ? { kind: "true" } : { kind: "unchanged" };
+  }
+
+  function filterDarkMediaQueryList(raw) {
+    const stripped = stripCssComments(raw);
+    if (!/prefers-color-scheme/i.test(stripped)) return { kind: "unchanged" };
+    const branches = splitMediaCommas(stripped);
+    const kept = [];
+    let changed = false;
+    for (const branch of branches) {
+      const trimmed = branch.trim();
+      if (!trimmed) continue;
+      const res = evalMediaCondition(trimmed, 0);
+      if (res.kind === "false") { changed = true; continue; }
+      if (res.kind === "simplified") { changed = true; kept.push(res.value); }
+      else kept.push(trimmed);
+    }
+    if (!changed) return { kind: "unchanged" };
+    if (!kept.length) return { kind: "drop" };
+    return { kind: "filtered", value: kept.join(", ") };
+  }
+
+  function isCssIdentChar(c) {
+    return /[A-Za-z0-9_-]/.test(c) || c.charCodeAt(0) >= 0x80;
+  }
+
+  function findMatchingBraceEnd(css, openBrace) {
+    let i = openBrace, depth = 0, quote = "";
+    while (i < css.length) {
+      const c = css[i];
+      if (c === "\\" && i + 1 < css.length) { i += 2; continue; }
+      if (quote) { if (c === quote) quote = ""; i++; continue; }
+      if (c === '"' || c === "'") { quote = c; i++; continue; }
+      if (c === "/" && css[i + 1] === "*") {
+        const end = css.indexOf("*/", i + 2);
+        if (end < 0) return css.length;
+        i = end + 2;
+        continue;
+      }
+      if (c === "{") depth++;
+      else if (c === "}") {
+        depth = Math.max(0, depth - 1);
+        if (depth === 0) return i + 1;
+      }
+      i++;
+    }
+    return css.length;
+  }
+
+  function stripDarkColorSchemeMediaCss(source) {
+    const css = String(source || "");
+    if (!/prefers-color-scheme/i.test(css)) return css;
+    let out = "", copied = 0, i = 0, quote = "";
+    while (i < css.length) {
+      const c = css[i];
+      if (c === "\\" && i + 1 < css.length) { i += 2; continue; }
+      if (quote) { if (c === quote) quote = ""; i++; continue; }
+      if (c === '"' || c === "'") { quote = c; i++; continue; }
+      if (c === "/" && css[i + 1] === "*") {
+        const end = css.indexOf("*/", i + 2);
+        if (end < 0) break;
+        i = end + 2;
+        continue;
+      }
+      if (c === "@" && css.slice(i, i + 6).toLowerCase() === "@media"
+        && (i + 6 === css.length || !isCssIdentChar(css[i + 6]))) {
+        const preludeStart = i + 6;
+        let j = preludeStart, pDepth = 0, pQuote = "", openBrace = -1;
+        while (j < css.length) {
+          const pc = css[j];
+          if (pc === "\\" && j + 1 < css.length) { j += 2; continue; }
+          if (pQuote) { if (pc === pQuote) pQuote = ""; j++; continue; }
+          if (pc === '"' || pc === "'") { pQuote = pc; j++; continue; }
+          if (pc === "/" && css[j + 1] === "*") {
+            const end = css.indexOf("*/", j + 2);
+            if (end < 0) { j = css.length; break; }
+            j = end + 2;
+            continue;
+          }
+          if (pc === "(") pDepth++;
+          else if (pc === ")") pDepth = Math.max(0, pDepth - 1);
+          else if (pc === "{" && pDepth === 0) { openBrace = j; break; }
+          else if ((pc === ";" || pc === "}") && pDepth === 0) break;
+          j++;
+        }
+        if (openBrace >= 0) {
+          const filtered = filterDarkMediaQueryList(css.slice(preludeStart, openBrace));
+          if (filtered.kind === "drop") {
+            out += css.slice(copied, i);
+            const blockEnd = findMatchingBraceEnd(css, openBrace);
+            copied = blockEnd;
+            i = blockEnd;
+            continue;
+          }
+          if (filtered.kind === "filtered") {
+            out += css.slice(copied, i) + "@media " + filtered.value + " {";
+            copied = openBrace + 1;
+            i = openBrace + 1;
+            continue;
+          }
+          i = openBrace + 1;
+          continue;
+        }
+        // Malformed/unclosed @media prelude: advance past j in O(N) linear time.
+        i = j < css.length ? j + 1 : j;
+        continue;
+      }
+      i++;
+    }
+    out += css.slice(copied);
+    return out;
+  }
+
+  function decodeBasicHtmlAttr(s) {
+    return String(s || "").replace(/&(amp|lt|gt|quot|#34|#39|apos);/gi, (m, k) => ({
+      amp: "&", lt: "<", gt: ">", quot: '"', "#34": '"', "#39": "'", apos: "'",
+    })[k.toLowerCase()] || m);
+  }
+
+  function escapeHtmlAttr(s) {
+    return String(s || "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  }
+
+  function neutralizeDarkColorSchemeMedia(html) {
+    const input = String(html || "");
+    if (!/prefers-color-scheme/i.test(input)) return input;
+    return input.replace(/(<style\b([^>]*)>)([\s\S]*?)(<\/style>)/gi, (_m, openTag, attrs, css, closeTag) => {
+      let nextOpen = openTag;
+      if (attrs && /\bmedia\b/i.test(attrs)) {
+        let dropStyle = false;
+        const nextAttrs = attrs.replace(/(\bmedia\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i, (full, prefix, dq, sq, uq) => {
+          const rawMedia = decodeBasicHtmlAttr(dq ?? sq ?? uq ?? "");
+          const filtered = filterDarkMediaQueryList(rawMedia);
+          if (filtered.kind === "drop") { dropStyle = true; return ""; }
+          if (filtered.kind === "filtered") return `${prefix}"${escapeHtmlAttr(filtered.value)}"`;
+          return full;
+        });
+        if (dropStyle) return "";
+        nextOpen = `<style${nextAttrs}>`;
+      }
+      return nextOpen + stripDarkColorSchemeMediaCss(css) + closeTag;
+    });
+  }
+
   function previewDocument(quote, { allowRemoteImages = false } = {}) {
     const remote = allowRemoteImages ? " https: http:" : "";
     const csp = `default-src 'none'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; font-src data:; img-src data: cid:${remote}`;
+    const safeHtml = neutralizeDarkColorSchemeMedia(quote.html);
     // Keep table columns wide enough for whole words, just as in the reader.
-    return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><style>html,body{margin:0;padding:0;background:#fafafc;color:#1d1d1f}body{font:14px/1.6 -apple-system,"PingFang SC","Hiragino Sans GB","Segoe UI","Microsoft YaHei",Arial,sans-serif;overflow-wrap:break-word}img{max-width:100%}img:where([data-mailbeacon-loaded]){height:auto}pre{white-space:pre-wrap}</style></head><body>${quote.html}</body></html>`;
+    return `<!doctype html><html><head><meta charset="utf-8"><meta name="color-scheme" content="light only"><meta http-equiv="Content-Security-Policy" content="${csp}"><style>:root{color-scheme:light only}html,body{margin:0;background:#fafafc;color:#1d1d1f}@media (prefers-color-scheme: dark){html,body{background:#fafaf9}}body{box-sizing:border-box;padding:12px 14px;font:14px/1.6 -apple-system,"PingFang SC","Hiragino Sans GB","Segoe UI","Microsoft YaHei",Arial,sans-serif;overflow-wrap:break-word}img{max-width:100%}img:where([data-mailbeacon-loaded]){height:auto}pre{white-space:pre-wrap}::-webkit-scrollbar{width:8px;height:8px}::-webkit-scrollbar-thumb{background:rgba(128,128,128,.28);border-radius:8px;border:2px solid transparent;background-clip:content-box}::-webkit-scrollbar-thumb:hover{background:rgba(128,128,128,.48)}::-webkit-scrollbar-track{background:transparent}</style></head><body>${safeHtml}</body></html>`;
   }
 
   const api = {
@@ -837,6 +1174,9 @@
     isRemoteTrackingPixelByAttrs,
     isRemoteTrackingPixelImg,
     stripRemoteTrackingPixelsHtml,
+    filterDarkMediaQueryList,
+    stripDarkColorSchemeMediaCss,
+    neutralizeDarkColorSchemeMedia,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else {

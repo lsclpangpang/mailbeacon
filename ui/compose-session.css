@@ -12,7 +12,9 @@
   background: var(--elevated); border: 1px solid var(--line-strong);
   border-radius: 12px; box-shadow: var(--shadow-lg); animation: none;
 }
-#compose-host .compose-sheet .compose-body { min-height: 100px; max-height: 210px; }
+#compose-host .compose-sheet > .compose-body,
+#compose-host .compose-sheet .compose-editor { min-height: 100px; max-height: 210px; }
+#compose-host .compose-sheet .compose-editor .compose-body { min-height: 100px; max-height: none; }
 
 /* 停靠式快速回复（UX-10）：兼容挂载于 #reader 内部或 body > #compose-host.is-docked */
 #reader #compose-host {
@@ -38,6 +40,23 @@ body.rail-collapsed > #compose-host.is-docked {
 body > #compose-host.is-docked .compose-sheet {
   max-height: min(44vh, 380px);
   box-shadow: var(--shadow-pop);
+}
+#reader #compose-host .compose-sheet:is(.inline-headers-open, :has(.contact-picker:not([hidden])), :has(.compose-confirm:not([hidden]))),
+body > #compose-host.is-docked .compose-sheet:is(.inline-headers-open, :has(.contact-picker:not([hidden])), :has(.compose-confirm:not([hidden]))) {
+  max-height: min(74vh, calc(100vh - 80px));
+}
+#compose-host .compose-sheet .contact-picker {
+  flex-shrink: 1;
+  min-height: 0;
+  max-height: 180px;
+}
+#compose-host .compose-sheet .recipient-chips-box {
+  max-height: 68px;
+  overflow-y: auto;
+}
+#compose-host .compose-sheet:is(.inline-headers-open, :has(.contact-picker:not([hidden])), :has(.compose-confirm:not([hidden]))) .compose-editor,
+#compose-host .compose-sheet:is(.inline-headers-open, :has(.contact-picker:not([hidden])), :has(.compose-confirm:not([hidden]))) > .compose-body {
+  min-height: 72px;
 }
 #app.has-docked-reply .read-scroll,
 body:has(> #compose-host.is-docked:not([hidden])) #reader .read-scroll {
@@ -86,7 +105,7 @@ body:has(> #compose-host.is-docked:not([hidden])) #reader .read-scroll {
 }
 .compose-dock button:hover { background: var(--chip-hover); }
 .compose-dock .hint { padding: 6px 8px; font-size: 12px; }
-.compose-recovery-error { color: var(--danger); }
+.compose-recovery-error { color: var(--danger-text, var(--danger)); }
 @media (prefers-reduced-motion: no-preference) { .compose-dock { animation: fade 140ms ease-out; } }
 @media (max-width: 840px) {
   #reader #compose-host { padding: 0 24px 16px; }

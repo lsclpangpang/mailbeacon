@@ -311,6 +311,7 @@ try {
     const contrast = values.map(item => ({ id: item.id, ratio: contrastRatio(item.color, item.background) }));
     check(`${theme} account dots have at least 3:1 contrast against their badge`, contrast.length === 3 && contrast.every(item => item.ratio >= 3), contrast);
   }
+  await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] });
   const surfaces = await run(`
     const color = el => el ? getComputedStyle(el).backgroundColor : null;
     return S.accounts.map(a => ({ id: a.id,

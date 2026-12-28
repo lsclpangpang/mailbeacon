@@ -49,6 +49,7 @@
       layer.innerHTML=`<section class="attachment-preview-sheet" role="dialog" aria-modal="true" aria-labelledby="attachment-preview-title"><header><strong id="attachment-preview-title"></strong><button type="button" data-preview-action="close" class="icon-btn" aria-label="关闭预览">${ICON_CLOSE}</button></header><div class="attachment-preview-content" role="status"></div><footer><button type="button" class="secondary" data-preview-action="previous">上一份</button><button type="button" class="secondary" data-preview-action="next">下一份</button><span class="spacer"></span><button type="button" class="secondary" data-preview-action="source">返回原邮件</button><button type="button" class="secondary" data-preview-action="save">下载</button><button type="button" class="secondary" data-preview-action="open">默认应用打开</button></footer></section>`;
       document.body.append(layer);
       layer.addEventListener('click',async event=>{
+        if(event.target===layer){event.preventDefault();event.stopPropagation();return closePreview();}
         const action=event.target.closest('[data-preview-action]')?.dataset.previewAction;if(!action)return;
         event.preventDefault();event.stopPropagation();
         const item=previewItems[previewIndex],opts=previewOptions;
@@ -59,11 +60,14 @@
         try {await opts.onFileAction(action,item);}catch(error){opts.onError?.(error);}
       });
       layer.querySelector('[data-preview-action="close"]').focus();
+      options.onPreviewChange?.(true);
     }
     if(!preview)preview=createPreview({invoke:options.invoke,onChange:state=>{
       if(state.status==='closed'){
+        const onPreviewChange=previewOptions?.onPreviewChange;
         layer?.remove();layer=null;
         previewItems=[];previewOptions=null;previewIndex=0;
+        onPreviewChange?.(false);
         const target=resolveRestoreFocus?resolveRestoreFocus():restoreFocus;
         resolveRestoreFocus=null;restoreFocus=null;
         if(target?.isConnected)target.focus({preventScroll:true});
@@ -109,7 +113,7 @@
     const popOnly=(options.accounts||[]).length>0 && accounts.length===0;
     const scopeNote='范围为当前 IMAP 账户，不含草稿、垃圾邮件和已删除。';
     const identity=attachmentIdentity;
-    container.innerHTML=`<div class="list-head"><button type="button" class="icon-btn mobile-menu-btn" data-action="toggle-drawer" title="导航菜单" aria-label="打开导航菜单" aria-controls="sidebar" aria-expanded="false">${ICON_SIDEBAR}</button><h1>附件</h1><button type="button" class="icon-btn" data-center-action="refresh" aria-label="刷新附件">${ICON_REFRESH}</button><button type="button" class="link" data-center-action="collect">补充本地附件</button></div><div class="attachment-filters"><input type="search" data-center-filter="query" aria-label="附件名称" placeholder="搜索附件名称"><select data-center-filter="kind" aria-label="附件类型"><option value="all">所有类型</option><option value="pdf">PDF</option><option value="image">图片</option><option value="spreadsheet">表格</option><option value="other">其他</option></select><select data-center-filter="account" aria-label="附件账户"><option value="">全部当前账户</option>${accounts.map(a=>`<option value="${esc(a.id)}">${esc(a.email)}</option>`).join('')}</select><details><summary>更多条件</summary><input data-center-filter="sender" placeholder="发件人" aria-label="附件发件人"><label>从 <input type="date" data-center-filter="after"></label><label>至 <input type="date" data-center-filter="before"></label></details></div><p class="attachment-coverage" role="status">正在读取已发现的附件…</p><p class="attachment-center-error" role="alert" hidden></p><div class="attachment-items" tabindex="-1"></div><button class="list-more" data-center-action="more" hidden>加载更多附件</button>`;
+    container.innerHTML=`<div class="list-head" data-tauri-drag-region><button type="button" class="icon-btn mobile-menu-btn" data-action="toggle-drawer" title="导航菜单" aria-label="打开导航菜单" aria-controls="sidebar" aria-expanded="false">${ICON_SIDEBAR}</button><h1>附件</h1><button type="button" class="icon-btn" data-center-action="refresh" aria-label="刷新附件">${ICON_REFRESH}</button><button type="button" class="link" data-center-action="collect">补充本地附件</button></div><div class="attachment-filters"><input type="search" data-center-filter="query" aria-label="附件名称" placeholder="搜索附件名称"><select data-center-filter="kind" aria-label="附件类型"><option value="all">所有类型</option><option value="pdf">PDF</option><option value="image">图片</option><option value="spreadsheet">表格</option><option value="other">其他</option></select><select data-center-filter="account" aria-label="附件账户"><option value="">全部当前账户</option>${accounts.map(a=>`<option value="${esc(a.id)}">${esc(a.email)}</option>`).join('')}</select><details><summary>更多条件</summary><input data-center-filter="sender" placeholder="发件人" aria-label="附件发件人"><label>从 <input type="date" data-center-filter="after"></label><label>至 <input type="date" data-center-filter="before"></label></details></div><p class="attachment-coverage" role="status">正在读取已发现的附件…</p><p class="attachment-center-error" role="alert" hidden></p><div class="attachment-items" tabindex="-1"></div><button class="list-more" data-center-action="more" hidden>加载更多附件</button>`;
     const query=()=>{const value=name=>container.querySelector(`[data-center-filter="${name}"]`).value;const before=value('before')?new Date(value('before')+'T00:00:00'):null;if(before)before.setDate(before.getDate()+1);return {targets:rootTargets.filter(t=>!value('account')||t.accountId===value('account')),query:value('query').trim(),kind:value('kind'),sender:value('sender').trim(),after:value('after')?new Date(value('after')+'T00:00:00').getTime():null,before:before?.getTime()??null,pageSize:100,cursor:null};};
     const error=value=>{const el=container.querySelector('.attachment-center-error');el.hidden=!value;el.textContent=String(value||'');};
     centerFocusTargets.set(container.querySelector('.attachment-items'),(key,action)=>{

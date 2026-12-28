@@ -550,7 +550,7 @@ try {
   await sleep(180);
   check("the faded hint is removed", (await state()).hintCount === 0);
 
-  await send("Emulation.setDeviceMetricsOverride", { width: 920, height: 800, deviceScaleFactor: 1, mobile: false });
+  await send("Emulation.setDeviceMetricsOverride", { width: 852, height: 800, deviceScaleFactor: 1, mobile: false });
   await installFixture("short");
   await open(100);
   const narrow = await run(`
@@ -744,6 +744,70 @@ try {
   check("a later arrival creates a fresh notice after the earlier batch was acknowledged",
     nextBatch.pending === 1 && nextBatch.text === '收到 1 封新邮件 · 点击查看' && nextBatch.uid === 3343 &&
     nextBatch.arrivalRendered && !nextBatch.seen, nextBatch);
+
+  // Real mouse wheel scrolling on a virtualized list (> VIRTUAL_MIN rows) must
+  // stay pinned once wheel input stops — never self-scroll via CSS scroll anchoring.
+  const wheelBox = await run(`
+    const rows = document.querySelector('#list .rows');
+    rows.scrollTop = 0;
+    updateListWindow();
+    const r = rows.getBoundingClientRect();
+    return {
+      virtual: !!rows.querySelector('.rows-window'),
+      overflowAnchor: getComputedStyle(rows).overflowAnchor,
+      x: Math.round(r.left + r.width / 2),
+      y: Math.round(r.top + r.height / 2),
+    };
+  `);
+  for (let i = 0; i < 5; i++) {
+    await send("Input.dispatchMouseEvent", {
+      type: "mouseWheel",
+      x: wheelBox.x,
+      y: wheelBox.y,
+      deltaX: 0,
+      deltaY: 120,
+    });
+    await sleep(40);
+  }
+  const readWheelMetrics = () => run(`
+    const rows = document.querySelector('#list .rows');
+    const win = rows.querySelector('.rows-window');
+    const rowsRect = rows.getBoundingClientRect();
+    const winRect = win.getBoundingClientRect();
+    return {
+      top: Math.round(rows.scrollTop),
+      winStart: listWindow?.start ?? -1,
+      topHeight: rows.querySelector('.rows-top')?.style.height || '',
+      coversViewport: winRect.top <= rowsRect.top + 8 && winRect.bottom >= rowsRect.bottom - 8,
+    };
+  `);
+  const afterDown = await readWheelMetrics();
+  await sleep(450);
+  const settledDown = await readWheelMetrics();
+  check("virtual list wheel scrolling downward settles without scroll-anchoring runaway or blank gap",
+    wheelBox.virtual && wheelBox.overflowAnchor === 'none' &&
+    afterDown.winStart > 0 && settledDown.winStart > 0 &&
+    Math.abs(settledDown.top - afterDown.top) <= 2 &&
+    settledDown.top >= 450 && settledDown.top <= 750 &&
+    settledDown.coversViewport, { wheelBox, afterDown, settledDown });
+
+  for (let i = 0; i < 3; i++) {
+    await send("Input.dispatchMouseEvent", {
+      type: "mouseWheel",
+      x: wheelBox.x,
+      y: wheelBox.y,
+      deltaX: 0,
+      deltaY: -120,
+    });
+    await sleep(40);
+  }
+  const afterUp = await readWheelMetrics();
+  await sleep(350);
+  const settledUp = await readWheelMetrics();
+  check("virtual list wheel scrolling upward also settles cleanly without drift",
+    settledUp.top < settledDown.top &&
+    Math.abs(settledUp.top - afterUp.top) <= 2 &&
+    settledUp.coversViewport, { afterUp, settledUp });
 
   await installFixture("short");
   await open(100);
