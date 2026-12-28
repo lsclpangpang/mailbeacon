@@ -572,7 +572,6 @@ mark[data-mailbeacon-search-hit] { background: #fde047 !important; color: #1c191
   from { opacity: 0; transform: translateX(10px); }
   to { opacity: 1; transform: translateX(0); }
 }
-.subject-line, .thread, .mail-card, .reply-bar, .quick-reply-teaser { max-width: 820px; }
 .subject-line { display: flex; align-items: center; gap: 8px; margin: 0 0 16px; }
 .subject-line h2 { flex: 1; min-width: 0; margin: 0; font-size: 22px; line-height: 1.35; font-weight: 600; letter-spacing: -0.02em; -webkit-user-select: text; user-select: text; }
 .privacy-pill {
@@ -670,6 +669,7 @@ mark[data-mailbeacon-search-hit] { background: #fde047 !important; color: #1c191
   }
 }
 .mail-body .plain {
+  max-width: 86ch;
   padding: 20px 0 16px; white-space: pre-wrap; word-break: break-word;
   font-size: 14.5px; line-height: 1.72; color: var(--text); -webkit-user-select: text; user-select: text;
 }
