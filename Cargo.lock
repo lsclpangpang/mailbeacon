@@ -2470,7 +2470,7 @@ dependencies = [
 
 [[package]]
 name = "mailbeacon-app"
-version = "0.26.1"
+version = "0.26.2"
 dependencies = [
  "anyhow",
  "async-imap",
