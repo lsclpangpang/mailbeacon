@@ -136,11 +136,14 @@ function loadAppContext({ innerWidth = 390 } = {}) {
       getPendingStarPopKey() { return pendingStarPopKey; },
       setAttachmentCenter(c, scope) { attachmentCenter = c; attachmentCenterScope = scope; },
       getAttachmentCenter() { return { center: attachmentCenter, scope: attachmentCenterScope }; },
+      renderList, openMessage, openMessageNow,
+      setRevealSelectedRow(fn) { revealSelectedRow = fn; },
     };
   `, context);
 
   return {
     ...context.api,
+    listeners,
     window: windowObj,
     document,
     app,
@@ -801,4 +804,363 @@ test('pendingStarPopKey is strictly one-shot and clears unconditionally on error
   });
   await assert.rejects(() => ctx.setFlag(m1, 'flagged', true), /network error/);
   assert.equal(ctx.getPendingStarPopKey(), null, 'pendingStarPopKey must not leak after rejection');
+});
+
+function createMiniDomElement(tagName = 'div', attrs = {}, ownerDoc = null) {
+  const decode = (s) => String(s).replace(/&(amp|lt|gt|quot|#39);/g, (_, e) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" })[e]);
+  const attrMap = new Map(Object.entries(attrs).map(([k, v]) => [k, String(v)]));
+  const classSet = new Set((attrMap.get('class') || '').split(/\s+/).filter(Boolean));
+  const dataset = {};
+  for (const [k, v] of attrMap.entries()) {
+    if (k.startsWith('data-')) dataset[k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = v;
+  }
+  const el = {
+    nodeType: 1,
+    tagName: String(tagName).toUpperCase(),
+    id: attrMap.get('id') || '',
+    ownerDocument: ownerDoc,
+    parentElement: null,
+    children: [],
+    dataset,
+    disabled: attrMap.has('disabled'),
+    hidden: attrMap.has('hidden'),
+    scrollTop: 0,
+    clientHeight: 600,
+    style: { setProperty() {}, removeProperty() {} },
+    innerHTMLWrites: 0,
+    focused: 0,
+    focus() { this.focused++; },
+    addEventListener() {},
+    classList: {
+      add: (...ns) => ns.forEach((n) => n && classSet.add(n)),
+      remove: (...ns) => ns.forEach((n) => classSet.delete(n)),
+      contains: (n) => classSet.has(n),
+      toggle: (n, force) => {
+        const next = force === undefined ? !classSet.has(n) : !!force;
+        if (next) classSet.add(n);
+        else classSet.delete(n);
+        return next;
+      },
+    },
+    get className() { return [...classSet].join(' '); },
+    set className(v) {
+      classSet.clear();
+      for (const n of String(v || '').split(/\s+/).filter(Boolean)) classSet.add(n);
+      attrMap.set('class', this.className);
+    },
+    get firstChild() { return this.children[0] || null; },
+    get firstElementChild() { return this.children.find((c) => c.nodeType === 1) || null; },
+    get childElementCount() { return this.children.filter((c) => c.nodeType === 1).length; },
+    getAttribute(k) {
+      if (k === 'class') return this.className;
+      if (k.startsWith('data-')) {
+        const prop = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        return prop in this.dataset ? this.dataset[prop] : null;
+      }
+      return attrMap.has(k) ? attrMap.get(k) : null;
+    },
+    setAttribute(k, v) {
+      const sv = String(v);
+      attrMap.set(k, sv);
+      if (k === 'class') this.className = sv;
+      if (k === 'id') this.id = sv;
+      if (k.startsWith('data-')) this.dataset[k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = sv;
+    },
+    removeAttribute(k) {
+      attrMap.delete(k);
+      if (k.startsWith('data-')) delete this.dataset[k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())];
+    },
+    appendChild(child) {
+      if (child.parentElement) child.remove();
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    },
+    insertBefore(child, ref) {
+      if (child.parentElement) child.remove();
+      child.parentElement = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.push(child);
+      return child;
+    },
+    remove() {
+      if (!this.parentElement) return;
+      this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+      this.parentElement = null;
+    },
+    matches(sel) {
+      return sel.split(',').some((raw) => {
+        const part = raw.trim();
+        if (!part) return false;
+        const chunks = part.split(/\s+/);
+        const leaf = chunks[chunks.length - 1];
+        const okLeaf = (node, s) => {
+          const tokens = s.match(/(#[\w-]+|\.[\w-]+|\[[^\]]+\]|[a-zA-Z][\w-]*)/g) || [];
+          return tokens.every((tok) => {
+            if (tok.startsWith('#')) return node.id === tok.slice(1);
+            if (tok.startsWith('.')) return node.classList.contains(tok.slice(1));
+            if (tok.startsWith('[')) {
+              const m = tok.match(/^\[([\w-]+)(?:="([^"]*)")?\]$/);
+              if (!m) return false;
+              const val = node.getAttribute(m[1]);
+              return m[2] === undefined ? val !== null : val === m[2];
+            }
+            return node.tagName === tok.toUpperCase();
+          });
+        };
+        if (!okLeaf(this, leaf)) return false;
+        let cur = this.parentElement;
+        for (let i = chunks.length - 2; i >= 0; i--) {
+          while (cur && !okLeaf(cur, chunks[i])) cur = cur.parentElement;
+          if (!cur) return false;
+          cur = cur.parentElement;
+        }
+        return true;
+      });
+    },
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (cur.nodeType === 1 && cur.matches(sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (node) => {
+        for (const c of node.children) {
+          if (c.nodeType !== 1) continue;
+          if (c.matches(sel)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    },
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    insertAdjacentHTML(pos, html) {
+      const tmp = createMiniDomElement('div', {}, this.ownerDocument);
+      tmp.innerHTML = html;
+      if (pos === 'beforeend') {
+        for (const c of [...tmp.children]) this.appendChild(c);
+      }
+    },
+    _text: undefined,
+    _html: '',
+    get textContent() {
+      if (this._text !== undefined) return this._text;
+      return this.children.map((c) => (c.nodeType === 3 ? c.textContent : c.textContent)).join('');
+    },
+    set textContent(v) {
+      this._text = String(v ?? '');
+      this.children = [];
+    },
+    get innerHTML() { return this._html; },
+    set innerHTML(html) {
+      this.innerHTMLWrites++;
+      const str = String(html ?? '');
+      this._html = str;
+      this._text = undefined;
+      this.children = [];
+      const stack = [this];
+      const voids = new Set(['input', 'img', 'br', 'hr', 'meta', 'link', 'path', 'circle', 'line', 'polyline', 'rect', 'polygon']);
+      for (const m of str.matchAll(/<\/?([a-zA-Z][\w-]*)([^>]*)>|([^<]+)/g)) {
+        if (m[3]) {
+          stack[stack.length - 1].children.push({ nodeType: 3, textContent: decode(m[3]), parentElement: stack[stack.length - 1], remove() {} });
+        } else if (m[0].startsWith('</')) {
+          if (stack.length > 1) stack.pop();
+        } else {
+          const tag = m[1].toLowerCase();
+          const a = {};
+          for (const am of m[2].matchAll(/([\w:-]+)(?:="([^"]*)")?/g)) a[am[1]] = decode(am[2] ?? '');
+          const child = createMiniDomElement(tag, a, this.ownerDocument);
+          stack[stack.length - 1].appendChild(child);
+          if (!m[0].endsWith('/>') && !voids.has(tag)) stack.push(child);
+        }
+      }
+    },
+  };
+  return el;
+}
+
+test('renderList patches selection, unread/unreadMeta, in-flight flags, and checking state in place without destroying .rows or .row nodes', () => {
+  const ctx = loadAppContext({ innerWidth: 1280 });
+  const liveList = createMiniDomElement('section', { id: 'list' }, ctx.document);
+  const origQuery = ctx.document.querySelector.bind(ctx.document);
+  ctx.document.querySelector = (sel) => (sel === '#list' ? liveList : origQuery(sel));
+  ctx.document.createElement = (tag) => createMiniDomElement(tag, {}, ctx.document);
+
+  ctx.S.accounts = [{ id: 'a1', kind: 'gmail', name: 'Work', email: 'work@gmail.com', receiveEpoch: 1, receiveProtocol: 'imap' }];
+  ctx.S.folders.a1 = [
+    { path: 'INBOX', name: '收件箱', role: 'inbox' },
+    { path: 'Archive', name: '归档', role: 'archive' },
+    { path: 'Trash', name: '已删除', role: 'trash' },
+  ];
+  ctx.S.acct = 'a1';
+  ctx.S.folder = 'INBOX';
+  ctx.S.live.a1 = { state: 'online', unread: 2 };
+  const m1 = { accountId: 'a1', receiveEpoch: 1, uidValidity: 1, folder: 'INBOX', uid: 101, fromName: 'Alice', fromAddr: 'a@x.com', subject: 'Unread One', date: 1764580000000, seen: false, flagged: false, attachment: false };
+  const m2 = { accountId: 'a1', receiveEpoch: 1, uidValidity: 1, folder: 'INBOX', uid: 102, fromName: 'Bob', fromAddr: 'b@x.com', subject: 'Unread Two', date: 1764570000000, seen: false, flagged: false, attachment: false };
+  ctx.S.lists.set('a1|INBOX', [m1, m2]);
+
+  // Initial full render
+  ctx.renderList();
+  assert.equal(liveList.innerHTMLWrites, 1);
+  const rowsEl = liveList.querySelector('.rows');
+  const mailRow0 = liveList.querySelectorAll('.mail-row')[0];
+  const rowBtn0 = mailRow0.querySelector('.row[data-open]');
+  const actions0 = rowBtn0.querySelector('.row-actions');
+  const seenBtn0 = actions0.querySelector('[data-row-action="toggle-seen"]');
+  const flagBtn0 = actions0.querySelector('[data-row-action="toggle-flagged"]');
+  const rowBtn1 = liveList.querySelectorAll('.mail-row')[1].querySelector('.row[data-open]');
+  assert.equal(liveList.querySelector('.list-unread-meta')?.textContent, '2 未读');
+  assert.equal(rowBtn0.classList.contains('unread'), true);
+  assert.ok(rowBtn0.querySelector('.unread-dot'));
+
+  // 1. Selection change keeps exact same .rows, .mail-row, .row, and .row-actions nodes
+  ctx.S.sel = { accountId: 'a1', folder: 'INBOX', uid: 101 };
+  ctx.renderList();
+  assert.equal(liveList.innerHTMLWrites, 1, 'selection change must not rebuild #list');
+  assert.equal(liveList.querySelector('.rows'), rowsEl);
+  assert.equal(liveList.querySelectorAll('.mail-row')[0], mailRow0);
+  assert.equal(liveList.querySelectorAll('.mail-row')[0].querySelector('.row[data-open]'), rowBtn0);
+  assert.equal(rowBtn0.querySelector('.row-actions'), actions0);
+  assert.equal(rowBtn0.classList.contains('sel'), true);
+  assert.equal(rowBtn1.classList.contains('sel'), false);
+
+  // 2. Unread -> read transition + unreadMeta decrement patches in place
+  m1.seen = true;
+  ctx.S.live.a1.unread = 1;
+  ctx.renderList();
+  assert.equal(liveList.innerHTMLWrites, 1, 'seen + unreadMeta update must patch in place');
+  assert.equal(liveList.querySelector('.rows'), rowsEl);
+  assert.equal(rowBtn0.querySelector('.row-actions'), actions0);
+  assert.equal(actions0.querySelector('[data-row-action="toggle-seen"]'), seenBtn0);
+  assert.equal(rowBtn0.classList.contains('unread'), false);
+  assert.equal(rowBtn0.querySelector('.unread-dot'), null);
+  assert.equal(seenBtn0.dataset.rowTargetSeen, '0');
+  assert.equal(seenBtn0.getAttribute('title'), '标为未读');
+  assert.equal(liveList.querySelector('.list-unread-meta')?.textContent, '1 未读');
+
+  // Last unread cleared removes .list-unread-meta cleanly in place
+  m2.seen = true;
+  ctx.S.live.a1.unread = 0;
+  ctx.renderList();
+  assert.equal(liveList.innerHTMLWrites, 1);
+  assert.equal(liveList.querySelector('.list-unread-meta'), null);
+
+  // Re-marking unread re-inserts .unread-dot and .list-unread-meta in place
+  m1.seen = false;
+  ctx.S.live.a1.unread = 1;
+  ctx.renderList();
+  assert.equal(liveList.innerHTMLWrites, 1);
+  assert.equal(rowBtn0.classList.contains('unread'), true);
+  assert.ok(rowBtn0.querySelector('.unread-dot'));
+  assert.equal(liveList.querySelector('.list-unread-meta')?.textContent, '1 未读');
+
+  // 3. In-flight flag toggle keeps .row-actions alive (no .is-moving hover drop) & sets aria-disabled
+  const sk1 = ctx.window.MailBeaconSelection.key(m1);
+  ctx.S.moving.add('a1|INBOX|101');
+  ctx.S.flagOperations.set(sk1, { action: 'flagged', value: true, operationId: 'op-1' });
+  ctx.renderList();
+  assert.equal(liveList.innerHTMLWrites, 1, 'in-flight flag toggle must patch in place');
+  assert.equal(mailRow0.classList.contains('is-moving'), false, 'flag op must not dim row or drop pointer-events via .is-moving');
+  assert.equal(rowBtn0.querySelector('.row-actions'), actions0);
+  assert.equal(actions0.querySelector('[data-row-action="toggle-flagged"]'), flagBtn0);
+  assert.equal(flagBtn0.classList.contains('on'), true);
+  assert.equal(flagBtn0.getAttribute('aria-disabled'), 'true');
+  assert.equal(flagBtn0.dataset.rowTargetFlagged, '0');
+  assert.ok(rowBtn0.querySelector('.date .flag-saving'));
+
+  // Confirmed flag completion clears aria-disabled & spinner in place
+  ctx.S.moving.delete('a1|INBOX|101');
+  ctx.S.flagOperations.delete(sk1);
+  m1.flagged = true;
+  ctx.renderList();
+  assert.equal(liveList.innerHTMLWrites, 1);
+  assert.equal(flagBtn0.getAttribute('aria-disabled'), null);
+  assert.equal(flagBtn0.classList.contains('on'), true);
+  assert.equal(rowBtn0.querySelector('.date .flag-saving'), null);
+  assert.ok(rowBtn0.querySelector('.date .star'));
+
+  // 4. Background loading & checking toggles patch buttons in place without tearing down .rows
+  ctx.S.checking = true;
+  ctx.S.loading.add('a1|INBOX');
+  ctx.renderList();
+  assert.equal(liveList.innerHTMLWrites, 1);
+  const checkBtn = liveList.querySelector('[data-action="check-mail"]');
+  assert.equal(checkBtn.classList.contains('spin'), true);
+  assert.equal(checkBtn.disabled, true);
+  ctx.S.checking = false;
+  ctx.S.loading.delete('a1|INBOX');
+  ctx.renderList();
+  assert.equal(liveList.innerHTMLWrites, 1);
+  assert.equal(checkBtn.classList.contains('spin'), false);
+  assert.equal(checkBtn.disabled, false);
+
+  // 4b. Transient cached-body online validation keeps archive/trash buttons in place (no 4->2->4 width jump)
+  const archiveBtn0 = actions0.querySelector('[data-row-action="archive"]');
+  ctx.S.msg = { uid: 101, localOnly: true, syncing: true };
+  ctx.renderList();
+  assert.equal(liveList.innerHTMLWrites, 1);
+  assert.equal(actions0.querySelector('[data-row-action="archive"]'), archiveBtn0, 'transient syncing keeps archive button node');
+  assert.equal(actions0.querySelector('[data-row-action="toggle-seen"]'), seenBtn0, 'transient syncing keeps toggle-seen node');
+  assert.equal(archiveBtn0.getAttribute('aria-disabled'), 'true');
+  assert.equal(archiveBtn0.dataset.rowSyncing, '1');
+  ctx.S.msg = { uid: 101, localOnly: false, syncing: false };
+  ctx.renderList();
+  assert.equal(liveList.innerHTMLWrites, 1);
+  assert.equal(actions0.querySelector('[data-row-action="archive"]'), archiveBtn0);
+  assert.equal(archiveBtn0.getAttribute('aria-disabled'), null);
+  assert.equal(archiveBtn0.dataset.rowSyncing, undefined);
+
+  // 5. CSS .thread-count reserves transparent border so .row.sel causes 0px size shift
+  const styleCss = readUi('style.css');
+  assert.match(styleCss, /\.thread-count\s*\{[^}]*border:\s*1px solid transparent/);
+  assert.match(styleCss, /\.row\.sel\s+\.thread-count\s*\{[^}]*border-color:/);
+});
+
+test('mouse clicking a list row opens message with reveal: false while direct/keyboard openMessage defaults to reveal: true', async () => {
+  const ctx = loadAppContext({ innerWidth: 1280 });
+  const liveList = createMiniDomElement('section', { id: 'list' }, ctx.document);
+  const liveReader = createMiniDomElement('main', { id: 'reader' }, ctx.document);
+  const origQuery = ctx.document.querySelector.bind(ctx.document);
+  ctx.document.querySelector = (sel) => (sel === '#list' ? liveList : sel === '#reader' ? liveReader : origQuery(sel));
+  ctx.document.createElement = (tag) => createMiniDomElement(tag, {}, ctx.document);
+  ctx.S.accounts = [{ id: 'a1', kind: 'gmail', name: 'Work', email: 'work@gmail.com', receiveEpoch: 1, receiveProtocol: 'imap' }];
+  ctx.S.acct = 'a1';
+  ctx.S.folder = 'INBOX';
+  const m1 = { accountId: 'a1', receiveEpoch: 1, uidValidity: 1, folder: 'INBOX', uid: 201, fromName: 'Alice', fromAddr: 'a@x.com', subject: 'One', date: 1764580000000, seen: true, flagged: false };
+  const m2 = { accountId: 'a1', receiveEpoch: 1, uidValidity: 1, folder: 'INBOX', uid: 202, fromName: 'Bob', fromAddr: 'b@x.com', subject: 'Two', date: 1764570000000, seen: true, flagged: false };
+  ctx.S.lists.set('a1|INBOX', [m1, m2]);
+
+  let revealCalls = 0;
+  ctx.setRevealSelectedRow(() => { revealCalls++; });
+
+  // Direct / keyboard openMessage defaults to reveal: true
+  await ctx.openMessage({ accountId: 'a1', folder: 'INBOX', uid: 201 });
+  assert.equal(revealCalls, 1, 'direct/keyboard openMessage must call revealSelectedRow by default');
+
+  // Mouse click handler on [data-open] passes { reveal: false }
+  const openRow = createMiniDomElement('button', { class: 'row', 'data-open': 'a1|202|INBOX' }, ctx.document);
+  const clickListeners = ctx.listeners.get('click') || [];
+  assert.ok(clickListeners.length > 0);
+  await Promise.all(clickListeners.map((fn) => fn({
+    target: openRow,
+    button: 0,
+    detail: 1,
+    metaKey: false,
+    ctrlKey: false,
+    shiftKey: false,
+    preventDefault() {},
+    stopPropagation() {},
+  })));
+  assert.equal(ctx.S.sel?.uid, 202, 'click handler selected clicked row');
+  assert.equal(revealCalls, 1, 'mouse click on list row must NOT call revealSelectedRow');
+
+  // Explicit reveal: false on direct openMessageNow also suppresses revealSelectedRow
+  await ctx.openMessage({ accountId: 'a1', folder: 'INBOX', uid: 201 }, { reveal: false });
+  assert.equal(revealCalls, 1);
 });
