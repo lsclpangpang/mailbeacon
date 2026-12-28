@@ -1,7 +1,7 @@
 {
   "name": "mailbeacon",
   "private": true,
-  "version": "0.26.2",
+  "version": "0.27.0",
   "scripts": {
     "tauri": "tauri",
     "test": "node --test tests/*.test.js",
