@@ -2607,6 +2607,8 @@ function paintPreviews() {
     const text = source && S.previews.get(messagePreviewKey(source));
     if (text) {
       prev.innerHTML = searchText(text);
+      const mailRow = row.closest?.(".mail-row");
+      if (mailRow) mailRow._rowSig = "";
       painted = true;
     }
   }
@@ -2696,9 +2698,11 @@ function updateListWindow() {
   const bottom = w.rowsEl.querySelector(".rows-bottom");
   if (top) top.style.height = `${start * ROW_H}px`;
   if (bottom) bottom.style.height = `${Math.max(0, total - end) * ROW_H}px`;
+  const rowMeta = computeListRowMeta(w.units, start, end, w.grouped, w.multi);
+  stampListRowSigs(win, rowMeta.rowSigs, rowMeta.dateSigs);
   const list = $("#list");
   if (list && list._renderHeadSig && list._renderVirtual) {
-    list._renderSig = `${list._renderHeadSig}\0${computeListWindowSig(w.units, start, end, w.grouped, w.multi)}`;
+    list._renderSig = `${list._renderHeadSig}\0${computeListWindowSig(w.units, start, end, w.grouped, w.multi, rowMeta.rowSigs)}`;
   }
   loadWindowPreviews(w);
 }
@@ -4340,43 +4344,91 @@ function searchText(text) {
   return window.MailBeaconSearch?.highlightText(text, searchActive() ? S.query : "") ?? esc(text);
 }
 
-function rowActionsHtml(m, g, unread, flagged = !!g?.flagged) {
-  if (S.batchMode || !m || m.folder === "__outbox" || m.folder === "__local_drafts") return "";
+function rowActionsModel(m, g, unread, flagged = !!g?.flagged, pendingFlag = null) {
+  if (S.batchMode || !m || m.folder === "__outbox" || m.folder === "__local_drafts") return [];
   const role = folderInfo(m.accountId, m.folder)?.role || (m.folder === "INBOX" ? "inbox" : "other");
-  const moving = S.moving.has(messageKey(m));
+  const moving = S.moving.has(messageKey(m)) && !pendingFlag;
+  if (moving) return [];
+  const busy = Boolean(pendingFlag);
   const readOnly = localReadOnly(m);
-  const canArchive = !moving && !readOnly && !!(folderByRole(m.accountId, "archive") || folderByRole(m.accountId, "all")) && role !== "archive" && role !== "all";
-  const canTrash = !moving && !readOnly && role !== "trash" && role !== "local-drafts" && !!folderByRole(m.accountId, "trash");
-  const canFlag = !moving && account(m.accountId)?.receiveProtocol !== "pop3";
-  const btns = [];
-  if (canArchive) btns.push(`<span class="row-action-btn" role="button" data-row-action="archive" title="归档" aria-label="归档">${icon("archive")}</span>`);
-  if (canTrash) btns.push(`<span class="row-action-btn" role="button" data-row-action="trash" title="删除" aria-label="删除">${icon("trash")}</span>`);
-  if (!moving) btns.push(`<span class="row-action-btn" role="button" data-row-action="toggle-seen" data-row-target-seen="${unread ? "1" : "0"}" title="${unread ? "标为已读" : "标为未读"}" aria-label="${unread ? "标为已读" : "标为未读"}">${icon(unread ? "mail" : "unread")}</span>`);
-  if (canFlag) btns.push(`<span class="row-action-btn${flagged ? " on" : ""}" role="button" data-row-action="toggle-flagged" data-row-target-flagged="${flagged ? "0" : "1"}" title="${flagged ? "取消星标" : "加星标"}" aria-label="${flagged ? "取消星标" : "加星标"}">${icon("star")}</span>`);
-  return btns.length ? `<span class="row-actions" role="group" aria-label="邮件快捷操作">${btns.join("")}</span>` : "";
+  // 预热/本地缓存正文在毫秒级联网校验期间保持按钮数量与宽度稳定，避免 4→2→4 跳动；仍通过 aria-disabled 禁止并发移动。
+  const transientSyncing = !m.localOnly && isSel(m) && !!S.msg?.localOnly && !!S.msg?.syncing;
+  const hardReadOnly = readOnly && !transientSyncing;
+  const moveBusy = busy || transientSyncing;
+  const canArchive = !hardReadOnly && !!(folderByRole(m.accountId, "archive") || folderByRole(m.accountId, "all")) && role !== "archive" && role !== "all";
+  const canTrash = !hardReadOnly && role !== "trash" && role !== "local-drafts" && !!folderByRole(m.accountId, "trash");
+  const canFlag = account(m.accountId)?.receiveProtocol !== "pop3";
+  const actions = [];
+  if (canArchive) actions.push({ action: "archive", title: "归档", iconName: "archive", busy: moveBusy, syncing: !busy && transientSyncing });
+  if (canTrash) actions.push({ action: "trash", title: "删除", iconName: "trash", busy: moveBusy, syncing: !busy && transientSyncing });
+  actions.push({
+    action: "toggle-seen",
+    targetKey: "rowTargetSeen",
+    targetAttr: "data-row-target-seen",
+    targetVal: unread ? "1" : "0",
+    title: unread ? "标为已读" : "标为未读",
+    iconName: unread ? "mail" : "unread",
+    busy,
+  });
+  if (canFlag) {
+    actions.push({
+      action: "toggle-flagged",
+      targetKey: "rowTargetFlagged",
+      targetAttr: "data-row-target-flagged",
+      targetVal: flagged ? "0" : "1",
+      title: flagged ? "取消星标" : "加星标",
+      iconName: "star",
+      on: !!flagged,
+      busy,
+    });
+  }
+  return actions;
 }
 
-function rowHtml(g, grouped, multi) {
+function rowActionButtonsHtml(actions) {
+  return actions.map((a) => `<span class="row-action-btn${a.on ? " on" : ""}" role="button" data-row-action="${a.action}"${a.targetAttr ? ` ${a.targetAttr}="${a.targetVal}"` : ""}${a.busy ? ' aria-disabled="true"' : ""}${a.syncing ? ' data-row-syncing="1"' : ""} title="${a.title}" aria-label="${a.title}">${icon(a.iconName)}</span>`).join("");
+}
+
+function rowActionsHtml(m, g, unread, flagged = !!g?.flagged, pendingFlag = null) {
+  const actions = rowActionsModel(m, g, unread, flagged, pendingFlag);
+  return actions.length ? `<span class="row-actions" role="group" aria-label="邮件快捷操作">${rowActionButtonsHtml(actions)}</span>` : "";
+}
+
+function rowDateInnerHtml(m, g, { snooze, pendingFlag, displayFlagged, multi, rowAcct }) {
+  return `${snooze ? `<span class="snooze-badge" title="稍后处理：${esc(fmtDate(snooze.dueAt,true))}" aria-label="稍后处理：${esc(fmtDate(snooze.dueAt,true))}">◷ ${esc(fmtDate(snooze.dueAt))}</span>` : ""}${pendingFlag ? `<span class="flag-saving" role="status" aria-label="${flagProgressLabel(pendingFlag)}" title="${flagProgressLabel(pendingFlag)}">${icon("refresh")}</span>` : ""}${displayFlagged ? icon("star", "star") : ""}${g.attachment ? icon("clip") : ""}${multi ? `<span class="acct-tag" title="${esc(rowAcct?.email || "")}"><span class="acct-dot" style="background:${accountColor(rowAcct)}"></span><span class="acct-tag-text">${esc(accountShortLabel(rowAcct))}</span></span>` : ""}${esc(fmtDate(m.date))}`;
+}
+
+function rowViewModel(g, grouped, multi) {
   const m = g.latest;
   const sentView = S.folder !== "INBOX" && ["sent", "outbox"].includes(folderInfo(m.accountId, m.folder)?.role || (m.folder === "__outbox" ? "outbox" : ""));
   const who = sentView ? (m.to ? `发给 ${m.to}` : "(无收件人)")
     : g.count > 1 ? (g.participants.length > 3 ? `${g.participants.slice(0, 3).join("、")} 等` : g.participants.join("、"))
     : (m.fromName || m.fromAddr || "(未知发件人)");
   const prev = S.previews.get(messagePreviewKey(m)) || "";
-  const unread = g.unread > 0, sel = !S.batchMode && (grouped ? groupSelected(g) : isSel(m));
-  const checked = MS().state(g,S.batch);
-  const snooze=window.MailBeaconProductivity?.snoozeFor(m,S.mailReminders);
+  const unread = g.unread > 0;
+  const sel = !S.batchMode && (grouped ? groupSelected(g) : isSel(m));
+  const checked = MS().state(g, S.batch);
+  const snooze = window.MailBeaconProductivity?.snoozeFor(m, S.mailReminders);
   const pendingFlag = (g.items || [m]).map(item => S.flagOperations.get(MS().key(item))).find(Boolean);
   const displayUnread = pendingFlag?.action === "seen" ? !pendingFlag.value : unread;
   const displayFlagged = pendingFlag?.action === "flagged" ? !!pendingFlag.value : !!g.flagged;
-  const isMoving = S.moving.has(messageKey(m));
+  const isMoving = S.moving.has(messageKey(m)) && !pendingFlag;
   const rowAcct = multi ? account(m.accountId) : null;
-  return `<div class="mail-row ${S.batchMode?"selectable":""} ${checked!=="none"?"batch-selected":""} ${isMoving?"is-moving":""}">${S.batchMode ? `<button class="mail-checkbox" role="checkbox" aria-checked="${checked==="mixed"?"mixed":checked==="all"}" aria-label="选择 ${esc(m.subject||"无主题")}" data-select-mail="${esc(MS().key(m))}">${checked==="all"?icon("check"):checked==="mixed"?icon("minus"):""}</button>` : ""}<button class="row ${displayUnread ? "unread" : ""} ${sel ? "sel" : ""}" data-open="${esc(m.accountId)}|${m.uid}|${esc(m.folder)}"${S.batchMode ? ` aria-pressed="${checked!=="none"}"` : ""}${g.count > 1 ? ` aria-label="${esc(`${who}，${m.subject || "(无主题)"}，会话共 ${g.count} 封${displayUnread ? `，${g.unread} 封未读` : ""}`)}"` : ""}>
+  const subject = m.subject || "(无主题)";
+  const query = searchActive() ? S.query : "";
+  return {
+    m, g, who, subject, prev, query, unread, sel, checked, snooze, pendingFlag,
+    displayUnread, displayFlagged, isMoving, multi, rowAcct,
+  };
+}
+
+function rowHtml(g, grouped, multi) {
+  const vm = rowViewModel(g, grouped, multi);
+  const { m, who, subject, prev, sel, checked, pendingFlag, displayUnread, displayFlagged, isMoving } = vm;
+  return `<div class="mail-row ${S.batchMode?"selectable":""} ${checked!=="none"?"batch-selected":""} ${isMoving?"is-moving":""}">${S.batchMode ? `<button class="mail-checkbox" role="checkbox" aria-checked="${checked==="mixed"?"mixed":checked==="all"}" aria-label="选择 ${esc(subject)}" data-select-mail="${esc(MS().key(m))}">${checked==="all"?icon("check"):checked==="mixed"?icon("minus"):""}</button>` : ""}<button class="row ${displayUnread ? "unread" : ""} ${sel ? "sel" : ""}" data-open="${esc(m.accountId)}|${m.uid}|${esc(m.folder)}"${S.batchMode ? ` aria-pressed="${checked!=="none"}"` : ""}${g.count > 1 ? ` aria-label="${esc(`${who}，${subject}，会话共 ${g.count} 封${displayUnread ? `，${g.unread} 封未读` : ""}`)}"` : ""}>
     ${displayUnread ? '<span class="unread-dot"></span>' : ""}
-    <div class="l1"><span class="from">${searchText(who)}</span>${g.count > 1 ? `<span class="thread-count" aria-hidden="true">${g.count}</span>` : ""}<span class="date">
-      ${snooze ? `<span class="snooze-badge" title="稍后处理：${esc(fmtDate(snooze.dueAt,true))}" aria-label="稍后处理：${esc(fmtDate(snooze.dueAt,true))}">◷ ${esc(fmtDate(snooze.dueAt))}</span>` : ""}${pendingFlag ? `<span class="flag-saving" role="status" aria-label="${flagProgressLabel(pendingFlag)}" title="${flagProgressLabel(pendingFlag)}">${icon("refresh")}</span>` : ""}${displayFlagged ? icon("star", "star") : ""}${g.attachment ? icon("clip") : ""}
-      ${multi ? `<span class="acct-tag" title="${esc(rowAcct?.email || "")}"><span class="acct-dot" style="background:${accountColor(rowAcct)}"></span><span class="acct-tag-text">${esc(accountShortLabel(rowAcct))}</span></span>` : ""}${esc(fmtDate(m.date))}</span></div>
-    <div class="l2"><span class="subj">${searchText(m.subject || "(无主题)")}</span><span class="prev">${searchText(prev)}</span></div>${rowActionsHtml(m, g, displayUnread, displayFlagged)}
+    <div class="l1"><span class="from">${searchText(who)}</span>${g.count > 1 ? `<span class="thread-count" aria-hidden="true">${g.count}</span>` : ""}<span class="date">${rowDateInnerHtml(m, g, vm)}</span></div>
+    <div class="l2"><span class="subj">${searchText(subject)}</span><span class="prev">${searchText(prev)}</span></div>${rowActionsHtml(m, g, displayUnread, displayFlagged, pendingFlag)}
   </button></div>`;
 }
 
@@ -4386,8 +4438,9 @@ function hasRenderedDom(el) {
   return !!(el.firstElementChild || el.childElementCount > 0 || el.innerHTML);
 }
 
-function computeListWindowSig(units, start, end, grouped, multi) {
-  const parts = [`${units.length}|${start}|${end}|${grouped ? 1 : 0}|${multi ? 1 : 0}`];
+function computeListRowMeta(units, start, end, grouped, multi) {
+  const rowSigs = [];
+  const dateSigs = [];
   const hasBatch = S.batchMode || S.batch.size > 0;
   const hasReminders = Array.isArray(S.mailReminders) && S.mailReminders.length > 0;
   const hasFlagOps = S.flagOperations.size > 0;
@@ -4403,21 +4456,265 @@ function computeListWindowSig(units, start, end, grouped, multi) {
     const checked = hasBatch ? MS().state(g, S.batch) : "";
     const snooze = hasReminders ? window.MailBeaconProductivity?.snoozeFor(m, S.mailReminders) : null;
     const pendingFlag = hasFlagOps ? (g.items || [m]).map(item => S.flagOperations.get(MS().key(item))).find(Boolean) : null;
-    const isMoving = hasMoving && S.moving.has(mk);
+    const displayFlagged = pendingFlag?.action === "flagged" ? !!pendingFlag.value : !!g.flagged;
+    const isMoving = hasMoving && S.moving.has(mk) && !pendingFlag;
     const readOnly = localReadOnly(m);
+    const transientSyncing = !m.localOnly && isSel(m) && !!S.msg?.localOnly && !!S.msg?.syncing;
     const role = folderInfo(m.accountId, m.folder)?.role || (m.folder === "INBOX" ? "inbox" : m.folder === "__outbox" ? "outbox" : "");
     const sentView = sentFolder && (role === "sent" || role === "outbox");
     const who = sentView ? (m.to || "") : g.count > 1 ? g.participants.slice(0, 4).join("\x1f") : (m.fromName || m.fromAddr || "");
-    parts.push(
+    const dateText = fmtDate(m.date);
+    const rowAcct = multi ? account(m.accountId) : null;
+    const dateSig = [
+      snooze ? `${snooze.dueAt}:${fmtDate(snooze.dueAt, true)}:${fmtDate(snooze.dueAt)}` : "",
+      pendingFlag ? `${pendingFlag.action}:${pendingFlag.value}` : "",
+      displayFlagged ? 1 : 0,
+      g.attachment ? 1 : 0,
+      multi ? `${rowAcct?.id || ""}:${rowAcct?.email || ""}:${accountColor(rowAcct)}:${accountShortLabel(rowAcct)}` : "",
+      dateText,
+    ].join("\x1f");
+    dateSigs.push(dateSig);
+    rowSigs.push(
       `${m.accountId}\x1f${m.folder}\x1f${m.uid}\x1f${m.receiveEpoch ?? 1}\x1f${m.uidValidity ?? 0}`
       + `\x1f${g.count}\x1f${g.unread}\x1f${g.flagged ? 1 : 0}\x1f${g.attachment ? 1 : 0}`
-      + `\x1f${sel ? 1 : 0}\x1f${checked}\x1f${isMoving ? 1 : 0}\x1f${readOnly ? 1 : 0}`
+      + `\x1f${sel ? 1 : 0}\x1f${checked}\x1f${isMoving ? 1 : 0}\x1f${readOnly ? 1 : 0}\x1f${transientSyncing ? 1 : 0}`
       + `\x1f${pendingFlag ? `${pendingFlag.action}:${pendingFlag.value}` : ""}`
       + `\x1f${snooze ? snooze.dueAt : ""}`
-      + `\x1f${who}\x1f${m.subject || ""}\x1f${m.date || 0}\x1f${fmtDate(m.date)}\x1f${prev}`,
+      + `\x1f${who}\x1f${m.subject || ""}\x1f${m.date || 0}\x1f${dateText}\x1f${prev}`,
     );
   }
-  return parts.join("\x1e");
+  return { rowSigs, dateSigs };
+}
+
+function computeListWindowSig(units, start, end, grouped, multi, rowSigs = null) {
+  const sigs = rowSigs || computeListRowMeta(units, start, end, grouped, multi).rowSigs;
+  return [`${units.length}|${start}|${end}|${grouped ? 1 : 0}|${multi ? 1 : 0}`, ...sigs].join("\x1e");
+}
+
+function stampListRowSigs(rowContainer, rowSigs, dateSigs) {
+  if (!rowContainer || !rowContainer.children || typeof rowContainer.children.length !== "number") return;
+  let idx = 0;
+  for (let i = 0; i < rowContainer.children.length && idx < rowSigs.length; i++) {
+    const child = rowContainer.children[i];
+    if (!child?.classList?.contains?.("mail-row")) continue;
+    child._rowSig = rowSigs[idx];
+    child._dateSig = dateSigs[idx];
+    idx++;
+  }
+}
+
+function patchRowText(el, rawText, query) {
+  if (!el) return;
+  if (!query) {
+    if (el.textContent !== rawText) el.textContent = rawText;
+    return;
+  }
+  const nextHtml = searchText(rawText);
+  if (el._searchHtml !== nextHtml) {
+    el.innerHTML = nextHtml;
+    el._searchHtml = nextHtml;
+  }
+}
+
+function patchRowActions(rowBtn, actions) {
+  const actionsEl = rowBtn.querySelector(".row-actions");
+  if (!actions.length) {
+    actionsEl?.remove?.();
+    return;
+  }
+  if (!actionsEl) {
+    rowBtn.insertAdjacentHTML("beforeend", `<span class="row-actions" role="group" aria-label="邮件快捷操作">${rowActionButtonsHtml(actions)}</span>`);
+    return;
+  }
+  const existingBtns = actionsEl.children ? [...actionsEl.children] : [];
+  const sameLayout = existingBtns.length === actions.length
+    && existingBtns.every((btn, i) => btn.dataset?.rowAction === actions[i].action);
+  if (!sameLayout) {
+    actionsEl.innerHTML = rowActionButtonsHtml(actions);
+    return;
+  }
+  for (let i = 0; i < actions.length; i++) {
+    const btn = existingBtns[i];
+    const a = actions[i];
+    btn.classList.toggle("on", !!a.on);
+    if (a.busy) {
+      if (btn.getAttribute("aria-disabled") !== "true") btn.setAttribute("aria-disabled", "true");
+    } else if (btn.getAttribute("aria-disabled") != null) {
+      btn.removeAttribute("aria-disabled");
+    }
+    if (a.syncing) {
+      if (btn.dataset.rowSyncing !== "1") btn.dataset.rowSyncing = "1";
+    } else if (btn.dataset.rowSyncing !== undefined) {
+      delete btn.dataset.rowSyncing;
+    }
+    const prevIcon = btn._iconName || (a.action === "toggle-seen"
+      ? (btn.dataset?.rowTargetSeen === "1" ? "mail" : "unread")
+      : a.iconName);
+    if (a.targetKey && btn.dataset[a.targetKey] !== a.targetVal) {
+      btn.dataset[a.targetKey] = a.targetVal;
+    }
+    if (btn.getAttribute("title") !== a.title) btn.setAttribute("title", a.title);
+    if (btn.getAttribute("aria-label") !== a.title) btn.setAttribute("aria-label", a.title);
+    if (prevIcon !== a.iconName) {
+      btn.innerHTML = icon(a.iconName);
+    }
+    btn._iconName = a.iconName;
+  }
+}
+
+function patchMailRow(mailRowEl, rowBtn, g, grouped, multi, rowSig, dateSig) {
+  const vm = rowViewModel(g, grouped, multi);
+  const { m, who, subject, prev, query, sel, checked, pendingFlag, displayUnread, displayFlagged, isMoving } = vm;
+  mailRowEl.classList.toggle("is-moving", isMoving);
+  mailRowEl.classList.toggle("batch-selected", checked !== "none");
+  rowBtn.classList.toggle("unread", displayUnread);
+  rowBtn.classList.toggle("sel", sel);
+  if (g.count > 1) {
+    const label = `${who}，${subject}，会话共 ${g.count} 封${displayUnread ? `，${g.unread} 封未读` : ""}`;
+    if (rowBtn.getAttribute("aria-label") !== label) rowBtn.setAttribute("aria-label", label);
+  } else if (rowBtn.getAttribute("aria-label") != null) {
+    rowBtn.removeAttribute("aria-label");
+  }
+  const dot = rowBtn.querySelector(".unread-dot");
+  if (displayUnread && !dot) {
+    const nextDot = document.createElement("span");
+    nextDot.className = "unread-dot";
+    rowBtn.insertBefore(nextDot, rowBtn.firstChild);
+  } else if (!displayUnread && dot) {
+    dot.remove();
+  }
+  const l1 = rowBtn.querySelector(".l1");
+  const fromEl = l1.querySelector(".from");
+  const dateEl = l1.querySelector(".date");
+  patchRowText(fromEl, who, query);
+  let countEl = l1.querySelector(".thread-count");
+  if (g.count > 1) {
+    if (!countEl) {
+      countEl = document.createElement("span");
+      countEl.className = "thread-count";
+      countEl.setAttribute("aria-hidden", "true");
+      l1.insertBefore(countEl, dateEl);
+    }
+    const countText = String(g.count);
+    if (countEl.textContent !== countText) countEl.textContent = countText;
+  } else if (countEl) {
+    countEl.remove();
+  }
+  if (mailRowEl._dateSig !== dateSig) {
+    dateEl.innerHTML = rowDateInnerHtml(m, g, vm);
+    mailRowEl._dateSig = dateSig;
+  }
+  const l2 = rowBtn.querySelector(".l2");
+  patchRowText(l2.querySelector(".subj"), subject, query);
+  patchRowText(l2.querySelector(".prev"), prev, query);
+  patchRowActions(rowBtn, rowActionsModel(m, g, displayUnread, displayFlagged, pendingFlag));
+  mailRowEl._rowSig = rowSig;
+}
+
+function tryPatchListInPlace(list, oldRows, {
+  units, winStart, winEnd, grouped, multi, virtual, emptyMode,
+  structHeadSig, headSig, fullSig, unreadMeta, scrollMoved, searchHead,
+  nextListKeys, scope, rowMeta,
+  isSearchActive, loading, localLoading, incomplete, listError, canMore, hasMoreSaved,
+}) {
+  if (!hasRenderedDom(list) || !units || !units.length || emptyMode || S.batchMode || scrollMoved) return false;
+  if (list._renderStructHeadSig !== structHeadSig || list._renderVirtual !== virtual) return false;
+  if (S.searching && !searchHead) return false;
+  if (!oldRows || oldRows.nodeType !== 1 || typeof oldRows.querySelectorAll !== "function" || !oldRows.classList) return false;
+  if (typeof document.createElement !== "function") return false;
+  let rowContainer = oldRows;
+  if (virtual) {
+    if (!listWindow || listWindow.rowsEl !== oldRows || listWindow.start !== winStart || listWindow.end !== winEnd) return false;
+    rowContainer = oldRows.querySelector?.(".rows-window");
+    if (!rowContainer || rowContainer.nodeType !== 1) return false;
+  }
+  if (!rowContainer.children || typeof rowContainer.children.length !== "number") return false;
+  const visibleCount = winEnd - winStart;
+  if (visibleCount <= 0 || !rowMeta || rowMeta.rowSigs.length !== visibleCount) return false;
+  const existingMailRows = [];
+  for (let i = 0; i < rowContainer.children.length; i++) {
+    const child = rowContainer.children[i];
+    if (child?.classList?.contains?.("mail-row")) existingMailRows.push(child);
+  }
+  if (existingMailRows.length !== visibleCount) return false;
+  const rowBtns = new Array(visibleCount);
+  for (let i = 0; i < visibleCount; i++) {
+    const mailRowEl = existingMailRows[i];
+    const g = units[winStart + i];
+    const m = g?.latest;
+    if (!m || !mailRowEl.classList?.toggle || typeof mailRowEl.querySelector !== "function") return false;
+    const rowBtn = mailRowEl.querySelector(".row[data-open]");
+    const expectedOpen = `${m.accountId}|${m.uid}|${m.folder}`;
+    if (!rowBtn || rowBtn.dataset?.open !== expectedOpen || !rowBtn.classList?.toggle) return false;
+    if (typeof rowBtn.getAttribute !== "function" || typeof rowBtn.setAttribute !== "function"
+      || typeof rowBtn.removeAttribute !== "function" || typeof rowBtn.insertBefore !== "function") return false;
+    const l1 = rowBtn.querySelector(".l1");
+    const l2 = rowBtn.querySelector(".l2");
+    if (!l1?.querySelector(".from") || !l1?.querySelector(".date") || !l2?.querySelector(".subj") || !l2?.querySelector(".prev")) return false;
+    rowBtns[i] = rowBtn;
+  }
+  const moreBtn = canMore ? $('.list-more[data-action="more"]', oldRows) : null;
+  if (canMore && !moreBtn) return false;
+  const savedMoreBtn = !isSearchActive && hasMoreSaved ? $('.list-more[data-action="saved-more"]', oldRows) : null;
+  if (!isSearchActive && hasMoreSaved && !savedMoreBtn) return false;
+  const retryHistoryBtn = !isSearchActive && incomplete ? $('.list-more[data-action="retry-history"]', oldRows) : null;
+  if (!isSearchActive && incomplete && !retryHistoryBtn) return false;
+  if (!S.searching) {
+    const titleWrap = $(".list-head-title", list);
+    if (titleWrap && typeof titleWrap.appendChild === "function") {
+      let metaEl = $(".list-unread-meta", titleWrap);
+      if (unreadMeta) {
+        if (!metaEl) {
+          metaEl = document.createElement("span");
+          metaEl.className = "list-unread-meta";
+          titleWrap.appendChild(metaEl);
+        }
+        if (metaEl.textContent !== unreadMeta) metaEl.textContent = unreadMeta;
+      } else if (metaEl) {
+        metaEl.remove();
+      }
+    }
+    const checkBtn = $('[data-action="check-mail"]', list);
+    if (checkBtn) {
+      checkBtn.classList?.toggle?.("spin", !!S.checking);
+      checkBtn.disabled = !!S.checking;
+    }
+  }
+  if (moreBtn) {
+    const text = loading ? "正在加载…" : "加载更早的邮件";
+    if (moreBtn.textContent !== text) moreBtn.textContent = text;
+  }
+  if (savedMoreBtn) {
+    savedMoreBtn.disabled = !!localLoading;
+    const text = localLoading ? "正在读取本地邮件…" : "加载更早的邮件";
+    if (savedMoreBtn.textContent !== text) savedMoreBtn.textContent = text;
+  }
+  if (retryHistoryBtn) {
+    retryHistoryBtn.disabled = !!(loading && !listError);
+    const text = listError ? "历史同步失败，点击重试" : loading ? "正在后台核对邮件，本地邮件可继续浏览…" : "历史尚未同步完整，点击继续同步";
+    if (retryHistoryBtn.textContent !== text) retryHistoryBtn.textContent = text;
+  }
+  for (let i = 0; i < visibleCount; i++) {
+    const mailRowEl = existingMailRows[i];
+    const nextSig = rowMeta.rowSigs[i];
+    if (mailRowEl._rowSig === nextSig) continue;
+    patchMailRow(mailRowEl, rowBtns[i], units[winStart + i], grouped, multi, nextSig, rowMeta.dateSigs[i]);
+  }
+  list._renderSig = fullSig;
+  list._renderHeadSig = headSig;
+  list._renderStructHeadSig = structHeadSig;
+  list._renderVirtual = virtual;
+  renderedListKeys = nextListKeys;
+  renderedListScope = scope;
+  if (virtual && listWindow) {
+    listWindow.units = units;
+    listWindow.grouped = grouped;
+    listWindow.multi = multi;
+  }
+  if (document.activeElement === oldRows && !S.batchMode) {
+    $(".row.sel", list)?.focus?.({ preventScroll: true });
+  }
+  return true;
 }
 
 function renderList() {
@@ -4430,7 +4727,7 @@ function renderList() {
   if (renderProductivityList()) {
     listWindow = null;
     const listEl = $("#list");
-    if (listEl) { listEl._renderSig = ""; listEl._renderHeadSig = ""; listEl._renderVirtual = false; }
+    if (listEl) { listEl._renderSig = ""; listEl._renderHeadSig = ""; listEl._renderStructHeadSig = ""; listEl._renderVirtual = false; }
     return;
   }
   reconcileBatchScope();
@@ -4529,17 +4826,13 @@ function renderList() {
       : (S.live[S.acct]?.unread || 0))
     : 0;
   const unreadMeta = unreadSummaryCount > 0 ? `${unreadSummaryCount} 未读` : "";
-  const headSig = [
+  const structHeadSig = [
     scope,
     titleText,
-    unreadMeta,
+    S.searching ? 1 : 0,
     queryValue,
-    S.checking ? 1 : 0,
     S.batchMode ? 1 : 0,
-    loading ? 1 : 0,
-    localLoading ? 1 : 0,
     incomplete ? 1 : 0,
-    listError || "",
     waitingInbox ? 1 : 0,
     multi ? 1 : 0,
     visibleListPending,
@@ -4555,7 +4848,16 @@ function renderList() {
     singleAcctStatusHtml,
     bulkBarHtml,
   ].join("\x1d");
-  const windowSig = units ? computeListWindowSig(units, winStart, winEnd, !!grouped, multi) : "";
+  const headSig = [
+    structHeadSig,
+    unreadMeta,
+    S.checking ? 1 : 0,
+    loading ? 1 : 0,
+    localLoading ? 1 : 0,
+    listError || "",
+  ].join("\x1d");
+  const rowMeta = units ? computeListRowMeta(units, winStart, winEnd, !!grouped, multi) : null;
+  const windowSig = units ? computeListWindowSig(units, winStart, winEnd, !!grouped, multi, rowMeta.rowSigs) : "";
   const fullSig = `${headSig}\0${windowSig}`;
   const scrollMoved = scroll !== oldScroll;
   const searchHead = S.searching ? $("#q", list)?.closest(".list-head") : null;
@@ -4576,6 +4878,33 @@ function renderList() {
     if (document.activeElement === oldRows && !S.batchMode) {
       $(".row.sel", list)?.focus?.({ preventScroll: true });
     }
+    return;
+  }
+  if (tryPatchListInPlace(list, oldRows, {
+    units,
+    winStart,
+    winEnd,
+    grouped: !!grouped,
+    multi,
+    virtual,
+    emptyMode,
+    structHeadSig,
+    headSig,
+    fullSig,
+    unreadMeta,
+    scrollMoved,
+    searchHead,
+    nextListKeys,
+    scope,
+    rowMeta,
+    isSearchActive,
+    loading,
+    localLoading,
+    incomplete,
+    listError,
+    canMore,
+    hasMoreSaved,
+  })) {
     return;
   }
 
@@ -4639,8 +4968,12 @@ function renderList() {
   }
   list._renderSig = fullSig;
   list._renderHeadSig = headSig;
+  list._renderStructHeadSig = structHeadSig;
   list._renderVirtual = virtual;
   const rowsEl = $(".rows", list);
+  if (rowsEl && rowMeta) {
+    stampListRowSigs(virtual ? $(".rows-window", rowsEl) : rowsEl, rowMeta.rowSigs, rowMeta.dateSigs);
+  }
   const advanced = $(".search-controls details",list);
   if (advanced && advancedOpen) advanced.open = true;
   rowsEl.scrollTop = scroll;
@@ -6997,7 +7330,7 @@ function sameOpenSelection(a, b) {
 }
 
 function openMessage(sel, options) { return guardComposeNavigation(() => openMessageNow(sel, options), sel); }
-async function openMessageNow(sel, { forceOnline = false, focusRow = false, alignRow = "nearest", downloadFull = false } = {}) {
+async function openMessageNow(sel, { forceOnline = false, focusRow = false, alignRow = "nearest", downloadFull = false, reveal = true } = {}) {
   clearTimeout(stepRepeatTimer); stepRepeatTimer = 0;
   clearBatch();
   S.attachmentPreviewMail = null;
@@ -7007,7 +7340,7 @@ async function openMessageNow(sel, { forceOnline = false, focusRow = false, alig
   sel = { ...current, ...sel, localOnly: !forceOnline && !!(current ? current.localOnly : sel.localOnly) };
   // 连点同一封正在打开的邮件时直接复用在途请求，避免自断后端 reader 连接（SYNC-5.2）
   if (!forceOnline && opening?.inFlight && sameOpenSelection(opening.sel, sel) && (!downloadFull || opening.downloadFull)) {
-    revealSelectedRow({ align: alignRow });
+    if (reveal !== false) revealSelectedRow({ align: alignRow });
     if (focusRow) $("#list .row.sel")?.focus({ preventScroll: true });
     return opening.done;
   }
@@ -7036,7 +7369,7 @@ async function openMessageNow(sel, { forceOnline = false, focusRow = false, alig
   S.msg = prewarmed || partial;
   if (S.threads) showListedThread(sel); else S.thread = null;
   render();
-  revealSelectedRow({ align: alignRow });
+  if (reveal !== false) revealSelectedRow({ align: alignRow });
   if (focusRow) $("#list .row.sel")?.focus({ preventScroll: true });
   const download = { accountId: sel.accountId, sel: { ...sel }, downloadFull: !!downloadFull, inFlight: true, done: null };
   download.done = fetchMessage(sel, seq, { downloadFull, prewarmedView: prewarmed });
@@ -7408,7 +7741,7 @@ function paintBatchSelection() {
   const clear = $('[data-action="bulk-clear"]');
   if (clear) clear.disabled = !count;
   const list = $("#list");
-  if (list) { list._renderSig = ""; list._renderHeadSig = ""; }
+  if (list) { list._renderSig = ""; list._renderHeadSig = ""; list._renderStructHeadSig = ""; }
   syncNativeMenu();
 }
 function validBatchDrag(drag) {
@@ -12944,7 +13277,7 @@ function renderWelcome() {
   $("#sidebar").hidden = $("#list").hidden = true;
   listWindow = null;
   const listEl = $("#list");
-  if (listEl) { listEl._renderSig = ""; listEl._renderHeadSig = ""; listEl._renderVirtual = false; }
+  if (listEl) { listEl._renderSig = ""; listEl._renderHeadSig = ""; listEl._renderStructHeadSig = ""; listEl._renderVirtual = false; }
   $("#reader")._emptyRendered = false;
   if ($(".welcome")) return;
   $("#reader").innerHTML = `<div class="toolbar" data-tauri-drag-region style="border:0;background:none"></div>
@@ -12964,7 +13297,7 @@ function leaveWelcome() {
   $("#reader").style.gridColumn = "";
   $("#sidebar").hidden = $("#list").hidden = false;
   const listEl = $("#list");
-  if (listEl) { listEl._renderSig = ""; listEl._renderHeadSig = ""; listEl._renderVirtual = false; }
+  if (listEl) { listEl._renderSig = ""; listEl._renderHeadSig = ""; listEl._renderStructHeadSig = ""; listEl._renderVirtual = false; }
   $("#reader").dataset.sig = "";
   $("#reader")._emptyRendered = false;
 }
@@ -13176,6 +13509,7 @@ document.addEventListener("click", async (e) => {
   if (rowAct) {
     e.preventDefault();
     e.stopPropagation();
+    if (rowAct.getAttribute?.("aria-disabled") === "true") return;
     const rowEl = rowAct.closest(".row[data-open]");
     const rowTarget = rowEl && findMsg(rowSelection(rowEl));
     if (!rowTarget) return;
@@ -13203,7 +13537,7 @@ document.addEventListener("click", async (e) => {
   const openRow = t.closest("[data-open]");
   if (openRow) {
     if (S.batchMode || e.metaKey || e.ctrlKey || e.shiftKey) { e.preventDefault(); const m=findMsg(rowSelection(openRow)); return m && selectMailRow(MS().key(m),e.shiftKey); }
-    return openMessage(rowSelection(openRow));
+    return openMessage(rowSelection(openRow), { reveal: false });
   }
   const threadItem = t.closest("[data-thread-open]");
   if (threadItem) {

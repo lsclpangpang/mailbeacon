@@ -840,6 +840,199 @@ try {
     threadAfter.uid === 60 && threadAfter.body === '新到邮件正文 60' && threadAfter.seen &&
     threadAfter.selectedRow === 'a1|100|INBOX' && threadAfter.focused && threadAfter.selectedVisible &&
     threadAfter.pending === 0 && !threadAfter.text, threadAfter);
+  // List row click jitter regression checks (real mouse hover + click):
+  // Hovering and clicking read rows, unread rows (through readMarked + unreadMeta
+  // decrement), partially-clipped bottom rows, and virtualized 200-row lists must
+  // preserve exact DOM node identity, 0px scrollTop/rect shift, and unbroken :hover/.row-actions.
+  await installFixture("short");
+  await run(`
+    S.live.a1 = { state: 'online', unread: 2 };
+    S.folders.a1 = [
+      { path: 'INBOX', name: '收件箱', role: 'inbox' },
+      { path: 'Archive', name: '归档', role: 'archive' },
+      { path: 'Trash', name: '已删除', role: 'trash' },
+    ];
+    render();
+    window.__jitterProbe = {
+      start(openKey) {
+        const list = document.querySelector('#list');
+        const rowsEl = document.querySelector('#list .rows');
+        const rowEl = document.querySelector(\`#list .rows .row[data-open="\${openKey}"]\`);
+        const mailRowEl = rowEl?.closest('.mail-row');
+        const actionsEl = rowEl?.querySelector('.row-actions');
+        const seenBtnEl = actionsEl?.querySelector('[data-row-action="toggle-seen"]');
+        const before = {
+          scrollTop: rowsEl?.scrollTop ?? 0,
+          top: rowEl ? Math.round(rowEl.getBoundingClientRect().top * 100) / 100 : null,
+          hovered: !!mailRowEl?.matches(':hover'),
+          unreadMeta: document.querySelector('#list .list-unread-meta')?.textContent || '',
+        };
+        let rowsReplaced = 0, rowReplaced = 0, actionsReplaced = 0;
+        let curRows = rowsEl, curRow = rowEl, curActions = actionsEl;
+        const frames = [];
+        const mo = new MutationObserver(() => {
+          const nr = document.querySelector('#list .rows');
+          if (nr && nr !== curRows) { rowsReplaced++; curRows = nr; }
+          const nRow = document.querySelector(\`#list .rows .row[data-open="\${openKey}"]\`);
+          if (nRow && nRow !== curRow) { rowReplaced++; curRow = nRow; }
+          const nAct = nRow?.querySelector('.row-actions');
+          if (nAct !== curActions) { actionsReplaced++; curActions = nAct; }
+        });
+        mo.observe(list, { childList: true, subtree: true, attributes: true });
+        let running = true;
+        const sample = () => {
+          const rEl = document.querySelector(\`#list .rows .row[data-open="\${openKey}"]\`);
+          const mrEl = rEl?.closest('.mail-row');
+          const aEl = rEl?.querySelector('.row-actions');
+          const l1 = rEl?.querySelector('.l1');
+          const dt = rEl?.querySelector('.date');
+          const rs = document.querySelector('#list .rows');
+          frames.push({
+            sameRows: rs === rowsEl,
+            sameRow: rEl === rowEl,
+            sameActions: aEl === actionsEl,
+            sameSeenBtn: aEl?.querySelector('[data-row-action="toggle-seen"]') === seenBtnEl,
+            scrollTop: rs?.scrollTop ?? 0,
+            top: rEl ? Math.round(rEl.getBoundingClientRect().top * 100) / 100 : null,
+            hovered: !!mrEl?.matches(':hover'),
+            l1PadRight: l1 ? getComputedStyle(l1).paddingRight : null,
+            dateOpacity: dt ? Number(getComputedStyle(dt).opacity) : null,
+            actionsOpacity: aEl ? Number(getComputedStyle(aEl).opacity) : null,
+            actionsTransform: aEl ? getComputedStyle(aEl).transform : null,
+            unread: !!rEl?.classList.contains('unread'),
+            sel: !!rEl?.classList.contains('sel'),
+            unreadMeta: document.querySelector('#list .list-unread-meta')?.textContent || '',
+          });
+          if (running) requestAnimationFrame(sample);
+        };
+        requestAnimationFrame(sample);
+        window.__jitterProbe.stop = () => {
+          running = false;
+          mo.disconnect();
+          const last = frames.at(-1) || {};
+          return {
+            before,
+            rowsReplaced,
+            rowReplaced,
+            actionsReplaced,
+            sameRowsEl: frames.length > 0 && frames.every((f) => f.sameRows),
+            sameRowNode: frames.length > 0 && frames.every((f) => f.sameRow),
+            sameActionsNode: frames.length > 0 && frames.every((f) => f.sameActions),
+            sameSeenBtn: frames.length > 0 && frames.every((f) => f.sameSeenBtn),
+            hoverDropped: frames.some((f) => !f.hovered),
+            minActionsOpacity: Math.min(...frames.map((f) => f.actionsOpacity ?? 0)),
+            padDropped: frames.some((f) => f.l1PadRight !== '120px'),
+            dateFlashed: frames.some((f) => (f.dateOpacity ?? 1) > 0.01),
+            transforms: [...new Set(frames.map((f) => f.actionsTransform))],
+            scrollDelta: Math.abs((last.scrollTop ?? 0) - before.scrollTop),
+            rectTopDelta: Math.abs((last.top ?? before.top) - before.top),
+            afterSel: !!last.sel,
+            afterUnread: !!last.unread,
+            afterUnreadMeta: last.unreadMeta || '',
+          };
+        };
+        return before;
+      },
+    };
+  `);
+
+  const hoverAndClickRow = async (openKey, customPoint = null) => {
+    const pt = customPoint || await run(`
+      const r = document.querySelector(\`#list .rows .row[data-open="\${${JSON.stringify(openKey)}}"]\`);
+      const b = r.getBoundingClientRect();
+      return { x: Math.round(b.left + Math.min(b.width / 2, 80)), y: Math.round(b.top + b.height / 2) };
+    `);
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y, button: "none", buttons: 0 });
+    await sleep(220);
+    await run(`window.__jitterProbe.start(${JSON.stringify(openKey)});`);
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: pt.x, y: pt.y, button: "left", buttons: 1, clickCount: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pt.x, y: pt.y, button: "left", buttons: 0, clickCount: 1 });
+    await sleep(320);
+    return run(`return window.__jitterProbe.stop();`);
+  };
+
+  // 1) Hover & click READ row (uid 90)
+  const readClick = await hoverAndClickRow("a1|90|INBOX");
+  check("clicking a hovered read row patches in place with 0px shift and unbroken hover/row-actions",
+    readClick.sameRowsEl && readClick.sameRowNode && readClick.sameActionsNode && readClick.sameSeenBtn &&
+    readClick.rowsReplaced === 0 && readClick.rowReplaced === 0 && readClick.actionsReplaced === 0 &&
+    !readClick.hoverDropped && readClick.minActionsOpacity >= 0.99 && !readClick.padDropped && !readClick.dateFlashed &&
+    readClick.transforms.length === 1 && readClick.scrollDelta === 0 && readClick.rectTopDelta === 0 && readClick.afterSel,
+    readClick);
+
+  // 2) Hover & click UNREAD row (uid 80) through online seen transition + unreadMeta decrement
+  const unreadClick = await hoverAndClickRow("a1|80|INBOX");
+  check("clicking a hovered unread row survives readMarked + unreadMeta update with 0px shift and unbroken hover/row-actions",
+    unreadClick.sameRowsEl && unreadClick.sameRowNode && unreadClick.sameActionsNode && unreadClick.sameSeenBtn &&
+    unreadClick.rowsReplaced === 0 && unreadClick.rowReplaced === 0 && unreadClick.actionsReplaced === 0 &&
+    !unreadClick.hoverDropped && unreadClick.minActionsOpacity >= 0.99 && !unreadClick.padDropped && !unreadClick.dateFlashed &&
+    unreadClick.transforms.length === 1 && unreadClick.scrollDelta === 0 && unreadClick.rectTopDelta === 0 &&
+    unreadClick.afterSel && !unreadClick.afterUnread && unreadClick.before.unreadMeta === '2 未读' && unreadClick.afterUnreadMeta === '1 未读',
+    unreadClick);
+
+  // 3) Clicking a partially-clipped bottom row must not yank scrollTop or shift row rect
+  const clipSetup = await run(`
+    const base = window.__readerFixture.summaries.slice();
+    const extra = Array.from({ length: 30 }, (_, idx) => ({
+      accountId: 'a1', receiveEpoch: 1, folder: 'INBOX', uidValidity: 1, uid: 5000 + idx,
+      fromName: '长列表发件人 ' + idx, fromAddr: 'clip' + idx + '@example.invalid',
+      to: '我', subject: '截断行验证 ' + idx, date: Date.now() - (idx + 10) * 60000,
+      seen: true, flagged: false, attachment: false, recipients: ['jarvis@gmail.com'],
+    }));
+    for (const m of extra) {
+      window.__readerFixture.bodies[m.uid] = { ...window.__readerFixture.bodies[100], subject: m.subject, text: '正文 ' + m.uid };
+    }
+    S.lists.set('a1|INBOX', [...base, ...extra]);
+    renderList();
+    const rows = document.querySelector('#list .rows');
+    rows.scrollTop = 20;
+    const rowsRect = rows.getBoundingClientRect();
+    const clipped = [...document.querySelectorAll('#list .rows .row[data-open]')].find((r) => {
+      const b = r.getBoundingClientRect();
+      return b.top < rowsRect.bottom - 10 && b.bottom > rowsRect.bottom + 8;
+    });
+    if (!clipped) return null;
+    const b = clipped.getBoundingClientRect();
+    return { openKey: clipped.dataset.open, x: Math.round(b.left + 80), y: Math.round(Math.min(b.top + 15, rowsRect.bottom - 5)) };
+  `);
+  const clipClick = clipSetup ? await hoverAndClickRow(clipSetup.openKey, { x: clipSetup.x, y: clipSetup.y }) : null;
+  check("clicking a partially-clipped bottom row preserves exact scrollTop, rect, and DOM node identity",
+    !!clipClick && clipClick.sameRowsEl && clipClick.sameRowNode &&
+    clipClick.rowsReplaced === 0 && clipClick.rowReplaced === 0 &&
+    clipClick.scrollDelta === 0 && clipClick.rectTopDelta === 0 && clipClick.afterSel,
+    { clipSetup, clipClick });
+
+  // 4) Virtualized >120-row list click also patches in place with 0px shift and unbroken hover
+  const virtOpenKey = await run(`
+    const many = Array.from({ length: 200 }, (_, idx) => ({
+      accountId: 'a1', receiveEpoch: 1, folder: 'INBOX', uidValidity: 1, uid: 6000 + idx,
+      fromName: '虚拟行发件人 ' + idx, fromAddr: 'virt' + idx + '@example.invalid',
+      to: '我', subject: '虚拟列表零抖动 ' + idx, date: Date.now() - (idx + 20) * 60000,
+      seen: true, flagged: false, attachment: false, recipients: ['jarvis@gmail.com'],
+    }));
+    for (const m of many) {
+      window.__readerFixture.bodies[m.uid] = { ...window.__readerFixture.bodies[100], subject: m.subject, text: '正文 ' + m.uid };
+    }
+    S.lists.set('a1|INBOX', many);
+    renderList();
+    const rows = document.querySelector('#list .rows');
+    rows.scrollTop = 66 * 80;
+    updateListWindow();
+    const rowsRect = rows.getBoundingClientRect();
+    const mid = [...document.querySelectorAll('#list .rows .row[data-open]')].find((r) => {
+      const b = r.getBoundingClientRect();
+      return b.top > rowsRect.top + 80 && b.bottom < rowsRect.bottom - 80;
+    });
+    return mid?.dataset.open || null;
+  `);
+  const virtClick = virtOpenKey ? await hoverAndClickRow(virtOpenKey) : null;
+  check("clicking a hovered row in a virtualized 200-row list preserves DOM nodes, 0px shift, and hover/row-actions",
+    !!virtClick && virtClick.sameRowsEl && virtClick.sameRowNode && virtClick.sameActionsNode &&
+    virtClick.rowsReplaced === 0 && virtClick.rowReplaced === 0 && virtClick.actionsReplaced === 0 &&
+    !virtClick.hoverDropped && virtClick.minActionsOpacity >= 0.99 && !virtClick.padDropped && !virtClick.dateFlashed &&
+    virtClick.transforms.length === 1 && virtClick.scrollDelta === 0 && virtClick.rectTopDelta === 0 && virtClick.afterSel,
+    { virtOpenKey, virtClick });
+
   console.log(`Screenshots: ${screenshots.join(", ")}`);
 } catch (error) {
   check("browser test completed", false, error.stack || String(error));
