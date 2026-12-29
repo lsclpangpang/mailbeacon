@@ -1114,7 +1114,11 @@ function currentListRaw() {
   const query = S.query.trim();
   const q = query.toLocaleLowerCase();
   const scoped = S.results.get("__search");
-  if (searchActive() && scoped?.query === query) return dedupeLogicalMessages(scoped.items, S.folder);
+  if (searchActive() && scoped?.query === query) {
+    // Provisional rows are display-only. Navigation, selection and bulk
+    // operations must never treat the previous query as confirmed matches.
+    return scoped.pending ? [] : dedupeLogicalMessages(scoped.items, S.folder);
+  }
   if (searchActive() && !q) return [];
   const ids = S.acct === "all" ? S.accounts.map((a) => a.id) : [S.acct];
   let items = ids.flatMap((id) => {
@@ -2197,18 +2201,30 @@ function scheduleSearchRefresh() {
 
 function requestServerSearch({ more = false } = {}) {
   const selected = S.acct === "all" ? S.accounts : [account(S.acct)].filter(Boolean);
-  if (!S.activeSavedView && selected.length === 1 && selected[0].receiveProtocol === "pop3" && S.searchScope === "folder") return requestLegacySearch();
+  if (!S.activeSavedView && selected.length === 1 && selected[0].receiveProtocol === "pop3" && S.searchScope === "folder") {
+    S.results.delete("__search");
+    S.searchPage = null;
+    return requestLegacySearch();
+  }
+  const current = S.results.get("__search");
+  // A click queued on the old "more" button must not cancel the new query.
+  if (more && (!current?.nextCursor || current.pending)) return;
   clearTimeout(searchTimer);
   const query = S.query.trim();
   const seq = ++S.searchSeq;
   S.searchErrors = [];
   if (!searchActive()) { S.results.clear(); S.searchPage = null; S.indexing.clear(); return; }
-  if (!more) S.searchPage = null;
   const epochs = accountSetKeyCompat(S.accounts, false);
-  const cursor = more ? S.results.get("__search")?.nextCursor : null;
+  const cursor = more ? current.nextCursor : null;
   const input = S.activeSavedView ? {id:null,spec:window.MailBeaconSearch.editSpec(S.savedSearchSpec,S),cursor} : window.MailBeaconSearch.request(S, cursor);
-  const requestKey = JSON.stringify({ ...input, cursor: null });
-  if (!more && S.results.get("__search")?.requestKey !== requestKey) S.results.set("__search", { query, requestKey, items: [] });
+  // Only a keyword edit may carry visible rows across requests. A refresh of
+  // the same query keeps the entire committed page, including its coverage.
+  const scopeKey = JSON.stringify([epochs, S.activeSavedView, { ...(input.spec || input), query: null, cursor: null }]);
+  const sameScope = current?.scopeKey === scopeKey;
+  if (!more && (!sameScope || current.query !== query || !S.searchPage)) {
+    if (!sameScope) S.searchPage = null;
+    S.results.set("__search", { query, scopeKey, pending: true, items: sameScope ? current.items : [] });
+  }
   searchTimer = setTimeout(async () => {
     try {
       const page = await invoke(S.activeSavedView ? "search_saved_view" : "search_mail", S.activeSavedView ? input : { input });
@@ -2223,10 +2239,14 @@ function requestServerSearch({ more = false } = {}) {
           ?? (Number.isSafeInteger(page.flagsRevision) ? page.flagsRevision : undefined),
       ));
       const previous = more ? S.results.get("__search")?.items || [] : [];
-      S.results.set("__search", { ...page, query, requestKey, items: previous.concat(interned) });
+      S.results.set("__search", { ...page, query, scopeKey, items: previous.concat(interned) });
       S.searchPage = page;
     } catch (error) {
       if (seq !== S.searchSeq) return;
+      if (S.results.get("__search")?.pending) {
+        S.results.set("__search", { query, scopeKey, items: [] });
+        S.searchPage = null;
+      }
       S.searchErrors = [{ query, email: "搜索", message: String(error) }];
     }
     renderList();
@@ -2471,6 +2491,7 @@ function requestLegacySearch() {
 function searchNotice() {
   const query = S.query.trim();
   if (!searchActive()) return "";
+  if (!S.searchPage && S.results.get("__search")?.pending) return "";
   if (S.searchPage) {
     const page = S.searchPage;
     const times = (page.coverage || []).map(c => c.snapshotAt).filter(Boolean);
@@ -3124,7 +3145,9 @@ function onMailEvent(ev) {
       S.indexing.delete(k);
     }
     const inView = S.searchScope === "all" || ((S.acct === "all" || a === S.acct) && (S.searchScope === "account" || folder === S.folder));
-    if (S.searching && inView) renderList();
+    // Paged searches publish coverage with the results. Only legacy searches
+    // render the per-account indexing events directly.
+    if (S.searching && inView && !S.results.has("__search")) renderList();
     // 索引刚建完/失败：本地库这时才有最终结果，防抖再查一次。只处理从“未完成”到
     // “完成/失败”的跳变，避免同一状态的事件反复触发刷新（requestServerSearch 里
     // 还会校验 searchSeq 和 query，用户改了关键词就放弃这次刷新）。
@@ -4677,7 +4700,7 @@ function patchMailRow(mailRowEl, rowBtn, g, grouped, multi, rowSig, dateSig) {
 
 function tryPatchListInPlace(list, oldRows, {
   units, winStart, winEnd, grouped, multi, virtual, emptyMode,
-  structHeadSig, headSig, fullSig, unreadMeta, scrollMoved, searchHead,
+  structHeadSig, headSig, fullSig, unreadMeta, scrollMoved, searchHead, coverageHtml,
   nextListKeys, scope, rowMeta,
   isSearchActive, loading, localLoading, incomplete, listError, canMore, hasMoreSaved,
 }) {
@@ -4723,6 +4746,11 @@ function tryPatchListInPlace(list, oldRows, {
   if (!isSearchActive && hasMoreSaved && !savedMoreBtn) return false;
   const retryHistoryBtn = !isSearchActive && incomplete ? $('.list-more[data-action="retry-history"]', oldRows) : null;
   if (!isSearchActive && incomplete && !retryHistoryBtn) return false;
+  if (coverageHtml && list._renderHeadSig !== headSig) {
+    const note = $(".search-coverage", list);
+    if (!note) return false;
+    if (note.outerHTML !== coverageHtml) note.outerHTML = coverageHtml;
+  }
   if (!S.searching) {
     const titleWrap = $(".list-head-title", list);
     if (titleWrap && typeof titleWrap.appendChild === "function") {
@@ -4788,17 +4816,23 @@ function renderList() {
   }
   return withRenderListCache(() => {
   if (typeof batchDrag !== "undefined" && batchDrag) { deferredListRender = true; return; }
+  const list = $("#list");
+  const isSearchActive = searchActive();
+  const scoped = isSearchActive && S.results.get("__search");
+  const searchPending = !!scoped?.pending;
+  // Keep progress accessible outside the inert provisional rows.
+  if (searchPending) list?.setAttribute?.("aria-busy", "true");
+  else list?.removeAttribute?.("aria-busy");
   if (renderProductivityList()) {
     listWindow = null;
-    const listEl = $("#list");
-    if (listEl) { listEl._renderSig = ""; listEl._renderHeadSig = ""; listEl._renderStructHeadSig = ""; listEl._renderVirtual = false; }
+    if (list) { list._renderSig = ""; list._renderHeadSig = ""; list._renderStructHeadSig = ""; list._renderVirtual = false; }
     return;
   }
   reconcileBatchScope();
   syncNativeMenu();
-  const list = $("#list");
   if (!list) return;
-  const items = currentList();
+  const matches = currentList();
+  const items = searchPending ? dedupeLogicalMessages(scoped.items, S.folder) : matches;
   const k = key(S.acct, S.folder);
   const loading = S.acct === "all" ? S.accounts.some((a) => S.loading.has(key(a.id, S.folder))) : S.loading.has(k);
   const listKeys = (S.acct === "all" ? S.accounts.map(a => a.id) : [S.acct]).map(id => key(id, S.folder));
@@ -4810,18 +4844,20 @@ function renderList() {
     ? S.accounts.every((a) => !S.lists.has(key(a.id, "INBOX")))
     : !S.lists.has(key(S.acct, "INBOX")));
   const multi = S.accounts.length > 1 && S.acct === "all";
-  const isSearchActive = searchActive();
 
   const activeQuery = document.activeElement?.id === "q" ? document.activeElement.value : null;
   const queryValue = activeQuery ?? S.query;
   const titleText = folderTitle();
   const searchControlsHtml = searchControls();
   const searchNoticeHtml = isSearchActive ? searchNotice() : "";
+  // A single coverage notice can change independently of the rows. Errors
+  // with retry controls and legacy notices still require a structural update.
+  const coverageHtml = S.searchPage && !S.searchErrors.length ? searchNoticeHtml : "";
   const singleAcctStatusHtml = isSearchActive ? "" : singleAccountListStatusMarkup();
   const bulkBarHtml = bulkBar();
 
   // 记住原来的滚动位置和可视高度，长列表按它算出这次要渲染的行
-  const scope = selectionScope();
+  const scope = searchPending && items.length ? renderedListScope : selectionScope();
   const oldRows = $(".rows", list);
   const oldScroll = oldRows ? oldRows.scrollTop : 0;
   let scroll = renderedListScope === scope ? oldScroll : 0;
@@ -4838,14 +4874,18 @@ function renderList() {
   let canMore = false;
   let hasMoreSearch = false;
   let hasMoreSaved = false;
-  if (!items.length && (loading || waitingInbox)) {
+  if (!items.length && searchPending) {
+    emptyMode = "searching";
+  } else if (!items.length && isSearchActive && S.searchErrors.length) {
+    emptyMode = "search-error";
+  } else if (!items.length && (loading || waitingInbox)) {
     emptyMode = "skeleton";
   } else if (!items.length) {
     noFolders = window.MailBeaconViews.needsFolders(S.folder) &&
       (S.acct === "all" ? S.accounts : [account(S.acct)].filter(Boolean)).some((a) => !S.folders[a.id]);
     emptyMode = `empty:${isSearchActive ? 1 : 0}:${noFolders ? 1 : 0}:${S.filter}`;
   } else {
-    grouped = listGroups();
+    grouped = searchPending && S.threads ? TH().groupThreads(items, isMine) : listGroups();
     units = grouped || items.map((m) => ({ latest: m, items: [m], count: 1, unread: m.seen ? 0 : 1, flagged: m.flagged, attachment: m.attachment }));
     // A new reply can replace a conversation's representative. Any retained
     // member still identifies the same visible row for scroll anchoring.
@@ -4909,17 +4949,19 @@ function renderList() {
     units?.length || 0, // Conversation count determines virtual spacer heights.
     virtual ? 1 : 0,
     emptyMode,
+    searchPending ? 1 : 0,
     canMore ? 1 : 0,
     hasMoreSearch ? 1 : 0,
     hasMoreSaved ? 1 : 0,
     accountsStructSig,
     searchControlsHtml,
-    searchNoticeHtml,
+    coverageHtml ? "coverage" : searchNoticeHtml,
     singleAcctStatusHtml,
     bulkBarHtml,
   ].join("\x1d");
   const headSig = [
     structHeadSig,
+    coverageHtml,
     accountsSig,
     unreadMeta,
     S.checking ? 1 : 0,
@@ -4965,6 +5007,7 @@ function renderList() {
     unreadMeta,
     scrollMoved,
     searchHead,
+    coverageHtml,
     nextListKeys,
     scope,
     rowMeta,
@@ -4996,6 +5039,9 @@ function renderList() {
   if (emptyMode === "skeleton") {
     listWindow = null;
     body = Array.from({ length: 8 }, () => `<div class="skeleton"><i style="width:${40 + Math.random() * 25}%"></i><i style="width:${70 + Math.random() * 25}%"></i></div>`).join("");
+  } else if (emptyMode === "searching" || emptyMode === "search-error") {
+    // Progress uses the search icon; errors are already shown in the notice.
+    listWindow = null;
   } else if (!items.length) {
     listWindow = null;
     body = `<div class="list-empty">${isSearchActive ? "当前已覆盖内容中没有匹配；请查看上方搜索范围与覆盖" : noFolders ? "还没读到邮箱的文件夹列表，连接后会自动显示" : S.filter !== "all" ? "没有符合筛选的邮件" : "这里没有邮件"}</div>`;
@@ -5026,7 +5072,8 @@ function renderList() {
   const focusedData = listFocused ? { ...focused.dataset } : null;
   const searchCaret = listFocused && typeof focused.selectionStart === "number" ? [focused.selectionStart,focused.selectionEnd] : null;
   const advancedOpen = $(".search-controls details",list)?.open;
-  const content = `${searchControlsHtml}${filters}${singleAcctStatusHtml}${!isSearchActive && incomplete ? '<div class="list-note">已显示本地邮件，历史邮件将在后台补齐</div>' : ""}${searchNoticeHtml}${visibleListPending ? `<button class="list-updates" data-action="merge-list">收到 ${visibleListPending} 封新邮件 · 点击查看</button>` : ""}${bulkBarHtml}<div class="rows${S.batchMode?" selection-mode":""}" tabindex="-1">${body}</div>`;
+  const pendingAttrs = searchPending ? " inert" : "";
+  const content = `${searchControlsHtml}${filters}${singleAcctStatusHtml}${!isSearchActive && incomplete ? '<div class="list-note">已显示本地邮件，历史邮件将在后台补齐</div>' : ""}${searchNoticeHtml}${visibleListPending ? `<button class="list-updates" data-action="merge-list">收到 ${visibleListPending} 封新邮件 · 点击查看</button>` : ""}${bulkBarHtml}<div class="rows${S.batchMode?" selection-mode":""}" tabindex="-1"${pendingAttrs}>${body}</div>`;
   if (searchHead) {
     // 搜索返回、收信和索引更新都可能在选字时重绘。输入框必须始终留在
     // 文档中；移走再放回或重写 value/选区也会打断原生输入法。
@@ -8727,8 +8774,8 @@ function searchBySender(addr) {
   S.searchScope = S.acct === "all" ? "all" : "account";
   S.searchFilters = { ...S.searchFilters, sender };
   reconcileBatchScope();
-  renderList();
   requestServerSearch();
+  renderList();
 }
 
 async function openContactsWithPrefill(name, addr) {
@@ -13985,8 +14032,8 @@ document.addEventListener("click", async (e) => {
         if (k === "days" || k === "relativeDays") { S.searchFilters.relativeDays = val; if (!val) S.searchFilters.after = ""; }
       }
       reconcileBatchScope();
-      renderList();
       requestServerSearch();
+      renderList();
       return;
     }
     case "clear-search-filters": {
@@ -13994,8 +14041,8 @@ document.addEventListener("click", async (e) => {
       S.searchIncludeExcluded = false;
       if (!S.activeSavedView) S.searchScope = defaultSearchScope();
       reconcileBatchScope();
-      renderList();
       requestServerSearch();
+      renderList();
       return;
     }
     case "quick-search-chip": {
@@ -14010,8 +14057,8 @@ document.addEventListener("click", async (e) => {
       else if (kind === "starred") S.searchFilters.flaggedOnly = true;
       else if (kind === "days7") S.searchFilters.relativeDays = 7;
       reconcileBatchScope();
-      renderList();
       requestServerSearch();
+      renderList();
       return;
     }
     case "filter":
@@ -14287,8 +14334,8 @@ function onSearchOptionsChange(e) {
   else return;
   // Exit immediately; an in-flight search must never leave picks from its old scope active.
   reconcileBatchScope();
-  renderList();
   requestServerSearch();
+  renderList();
 }
 document.addEventListener("change", onSearchOptionsChange);
 
@@ -14428,22 +14475,25 @@ let searchLocalTimer = 0;
 function updateSearchQuery(input) {
   if (S.query === input.value) return;
   S.query = input.value;
+  requestServerSearch();
   const activeCount = S.acct === "all"
     ? S.accounts.reduce((sum, a) => sum + (S.lists.get(key(a.id, S.folder))?.length || 0), 0)
     : (S.lists.get(key(S.acct, S.folder))?.length || 0);
   clearTimeout(searchLocalTimer);
+  // Make provisional rows inert immediately, even in large folders. Keep
+  // debouncing the expensive local filtering and reader highlighting.
+  const delayList = activeCount > 250 && !S.results.get("__search")?.pending;
+  if (!delayList) renderList();
   if (activeCount > 250) {
     searchLocalTimer = setTimeout(() => {
       searchLocalTimer = 0;
       if (!S.accounts.length) return;
-      renderList();
+      if (delayList) renderList();
       highlightReaderSearch();
     }, 60);
   } else {
-    renderList();
     highlightReaderSearch();
   }
-  requestServerSearch();
 }
 
 const composingTargets = new WeakSet();
@@ -14744,9 +14794,9 @@ function onKey(e) {
       if (e.target.value !== parsed.query) e.target.value = parsed.query;
       S.query = parsed.query;
       reconcileBatchScope();
+      requestServerSearch();
       renderList();
       highlightReaderSearch();
-      requestServerSearch();
       return;
     }
   }
