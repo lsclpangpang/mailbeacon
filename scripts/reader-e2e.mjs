@@ -267,6 +267,7 @@ try {
         }
         if (command === 'prefetch_message') return false;
         if (command === 'thread_messages') return [];
+        if (command === 'search_mail' && fixture.searchPage) return structuredClone(fixture.searchPage);
         if (command === 'get_previews') return args.uids.map(uid => ({ uid, text: '模拟邮件，未连接真实邮箱' }));
         if (command === 'list_saved_messages') return {
           items: structuredClone(fixture.summaries.filter(m => m.accountId === args.accountId && m.folder === args.folder)),
@@ -525,6 +526,44 @@ try {
   await pressSpace();
   const button = await run(`return { uid: S.sel?.uid, flagged: findMsg(S.sel).flagged, calls: window.__readerCalls.filter(c => c.command === 'execute_mail_operation' && c.args.request.action === 'flagged' && c.args.request.value === true).length, event: window.__readerLastKey };`);
   check("Space on a button keeps its native click behavior without navigating", button.uid === 100 && button.flagged && button.calls === 1 && button.event.tag === "BUTTON", button);
+
+  await installFixture("short");
+  const searching = await run(`
+    const fixture = window.__readerFixture;
+    fixture.searchPage = { items: fixture.summaries.slice(0, 3),
+      coverage: [{ indexed: 5000, total: 5000, full: 3400, prefix: 1600 }] };
+    openMailSearch();
+    const q = document.querySelector('#q');
+    const x = q.getBoundingClientRect().left;
+    q.value = '31415';
+    q.dispatchEvent(new Event('input', { bubbles: true }));
+    return { busy: document.querySelector('#list').ariaBusy, inert: document.querySelector('#list .rows').inert,
+      indicator: getComputedStyle(document.querySelector('.search-box .i')).animationName,
+      shift: q.getBoundingClientRect().left - x };
+  `);
+  check("pending search uses the existing icon space", searching.busy === 'true' && searching.inert &&
+    searching.indicator === 'spin' && searching.shift === 0, searching);
+  await waitFor(`document.querySelector('.search-coverage')?.textContent.includes('3400')`, "initial search coverage");
+  const searchRefresh = await run(`
+    const row = document.querySelector('#list .row'), top = row.getBoundingClientRect().top;
+    window.__readerFixture.firstRow = row;
+    window.__readerFixture.searchPage.coverage[0].full++;
+    requestServerSearch();
+    renderList();
+    const waitingTop = row.isConnected ? row.getBoundingClientRect().top : null;
+    return { top, waitingTop };
+  `);
+  await waitFor(`document.querySelector('.search-coverage')?.textContent.includes('3401')`, "updated search coverage");
+  const searchDone = await run(`
+    const row = document.querySelector('#list .row');
+    const result = { top: row.getBoundingClientRect().top, sameRow: row === window.__readerFixture.firstRow,
+      focused: document.activeElement.id === 'q' };
+    resetProductivityNavigation(); render();
+    return result;
+  `);
+  check("background search preserves the first row while coverage changes",
+    searchRefresh.top === searchRefresh.waitingTop && searchDone.top === searchRefresh.top && searchDone.sameRow && searchDone.focused,
+    { searchRefresh, searchDone });
 
   await installFixture("short");
   await open(100);

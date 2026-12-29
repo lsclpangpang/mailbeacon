@@ -13,6 +13,9 @@ function page(invoke = async () => ({ items: [], coverage: [], hasMore: false })
   const decode = value => value.replaceAll('&quot;', '"').replaceAll('&#39;', "'").replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
   const list = {
     children: [],
+    attributes: new Map(),
+    setAttribute(key, value) { this.attributes.set(key, value); },
+    removeAttribute(key) { this.attributes.delete(key); },
     contains(node) { return this.children.some(child => child.contains(node)); },
     get innerHTML() { return this.children.map(child => child.html).join(''); },
     set innerHTML(html) {
@@ -115,7 +118,8 @@ function page(invoke = async () => ({ items: [], coverage: [], hasMore: false })
   const source = fs.readFileSync(require.resolve('../ui/app.js'), 'utf8');
   vm.runInContext(`${source.slice(0, source.indexOf('(async function boot()'))}
     renderSidebar = renderReader = updateBadge = () => {};
-    globalThis.api = { S, renderList, render, onMailEvent, requestServerSearch, onKey, resetProductivityNavigation };
+    globalThis.api = { S, renderList, render, onMailEvent, requestServerSearch, onSearchOptionsChange,
+      currentList, selectionGroups, markAllRead, onKey, resetProductivityNavigation };
   `, context);
   const { S } = context.api;
   Object.assign(S, { acct: 'a', accounts: [{ id: 'a', email: 'demo@example.test', receiveEpoch: 1 }], searching: true });
@@ -143,6 +147,145 @@ function preserved(t, q = t.q) {
 }
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function searchFixture(t, count = 1) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = [];
+  const p = page((cmd, args) => {
+    if (cmd === 'search_mail' || cmd === 'search_saved_view') {
+      return new Promise((resolve, reject) => pending.push({ args, resolve, reject }));
+    }
+  });
+  t.after(() => p.close());
+  const mail = uid => ({ accountId: 'a', folder: 'INBOX', uidValidity: 7, receiveEpoch: 1, uid,
+    subject: 'Body-only match', date: uid, seen: false });
+  p.S.lists.set('a|INBOX', Array.from({ length: count }, (_, i) => mail(i + 1)));
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  return Object.assign(p, {
+    pending, settle,
+    type(value) {
+      p.q.nativeInput(value);
+      p.listeners.input({ target: p.q });
+    },
+    async answer(uids, extra = {}) {
+      pending.shift().resolve({ items: uids.map(mail), coverage: [{ indexed: 300, total: 300, full: 260 }], ...extra });
+      await settle();
+    },
+  });
+}
+
+for (const count of [1, 300]) test(`editing a query keeps body hits and coverage until the latest response (${count} loaded)`, async t => {
+  const p = searchFixture(t, count);
+  p.type('31415');
+  t.mock.timers.tick(60);
+  assert.equal(p.list.attributes.get('aria-busy'), 'true');
+  assert.doesNotMatch(p.list.innerHTML, /没有匹配/);
+  t.mock.timers.tick(120);
+  await p.answer([7], { hasMore: true, nextCursor: 'old-page' });
+  p.type('3141');
+  t.mock.timers.tick(60);
+  assert.match(p.list.innerHTML, /data-open="a\|7\|INBOX"/);
+  assert.equal(p.list.attributes.get('aria-busy'), 'true');
+  assert.match(p.list.innerHTML, /search-coverage/);
+  assert.doesNotMatch(p.list.innerHTML, /没有匹配|search-more/);
+  p.requestServerSearch({ more: true }); // A late click cannot reuse the previous cursor.
+  t.mock.timers.tick(120);
+  assert.equal(p.pending[0].args.input.cursor, null);
+  p.type('31416');
+  t.mock.timers.tick(180);
+  await p.answer([8]);
+  assert.match(p.list.innerHTML, /data-open="a\|7\|INBOX"/);
+  await p.answer([9]);
+  assert.equal(p.list.attributes.has('aria-busy'), false);
+  assert.doesNotMatch(p.list.innerHTML, /data-open="a\|[78]\|INBOX"/);
+  assert.match(p.list.innerHTML, /data-open="a\|9\|INBOX"/);
+  preserved(p);
+});
+
+test('provisional hits are display-only, including during the large-folder debounce', async t => {
+  const p = searchFixture(t, 300);
+  p.S.threads = true;
+  p.type('one');
+  t.mock.timers.tick(180);
+  await p.answer(Array.from({ length: 15 }, (_, i) => i + 7));
+  const rows = p.list.querySelector('.rows');
+  rows.scrollTop = 211;
+  p.type('two');
+  assert.equal(p.currentList().length, 0);
+  assert.equal(p.selectionGroups().length, 0);
+  assert.equal(await p.markAllRead(), false);
+  assert.equal(p.list.attributes.get('aria-busy'), 'true');
+  assert.match(p.list.innerHTML, /class="rows"[^>]* inert/);
+  t.mock.timers.tick(60);
+  assert.match(p.list.innerHTML, /data-open="a\|7\|INBOX"/);
+  assert.equal(p.list.querySelector('.rows').scrollTop, 211);
+  t.mock.timers.tick(120);
+  await p.answer([99]);
+  assert.doesNotMatch(p.list.innerHTML, / inert/);
+  assert.equal(p.selectionGroups()[0].latest.uid, 99);
+  assert.equal(p.list.querySelector('.rows').scrollTop, 0);
+});
+
+test('index events during refresh keep the coverage and rows mounted', async t => {
+  const p = searchFixture(t);
+  p.type('31415');
+  t.mock.timers.tick(180);
+  await p.answer([7]);
+  const rows = p.list.querySelector('.rows');
+  const progress = complete => p.onMailEvent({ type: 'searchIndex', accountId: 'a', folder: 'INBOX',
+    indexing: { indexed: 300, total: 300, complete, running: !complete } });
+  progress(false);
+  t.mock.timers.tick(150);
+  for (const complete of [false, true]) {
+    progress(complete);
+    p.renderList(); // Other sync events may also request a render during debounce.
+    assert.match(p.list.innerHTML, /search-coverage/);
+    assert.doesNotMatch(p.list.innerHTML, /正在建立本地搜索索引/);
+    assert.equal(p.list.querySelector('.rows'), rows);
+    assert.equal(p.currentList()[0].uid, 7);
+  }
+  t.mock.timers.tick(150);
+  t.mock.timers.tick(180);
+  await p.answer([7]);
+  assert.equal(p.list.querySelector('.rows'), rows);
+  preserved(p);
+});
+
+test('failed edits discard provisional rows and only confirmed empty results say no matches', async t => {
+  const p = searchFixture(t);
+  p.type('one');
+  t.mock.timers.tick(180);
+  await p.answer([7]);
+  p.type('two');
+  t.mock.timers.tick(180);
+  p.pending.shift().reject(new Error('offline'));
+  await p.settle();
+  assert.equal(p.list.attributes.has('aria-busy'), false);
+  assert.match(p.list.innerHTML, /offline/);
+  assert.doesNotMatch(p.list.innerHTML, /data-open=|没有匹配|search-coverage/);
+  p.type('three');
+  t.mock.timers.tick(180);
+  await p.answer([]);
+  assert.match(p.list.innerHTML, /没有匹配/);
+  preserved(p);
+});
+
+test('scope changes and clearing a query immediately drop previous rows and coverage', async t => {
+  const p = searchFixture(t);
+  p.type('one');
+  t.mock.timers.tick(180);
+  await p.answer([7]);
+  p.onSearchOptionsChange({ target: { id: 'search-scope', value: 'all' } });
+  assert.doesNotMatch(p.list.innerHTML, /data-open=|search-coverage|没有匹配/);
+  t.mock.timers.tick(180);
+  await p.answer([8]);
+  p.type('three');
+  assert.equal(p.list.attributes.get('aria-busy'), 'true');
+  p.type('');
+  assert.equal(p.list.attributes.has('aria-busy'), false);
+  assert.doesNotMatch(p.list.innerHTML, /search-coverage|data-open="a\|8\|INBOX"/);
+  assert.match(p.list.innerHTML, /data-open="a\|1\|INBOX"/);
+});
 
 test('list refresh preserves a composing input, marked text and selection', t => {
   const p = page(); t.after(() => p.close());
