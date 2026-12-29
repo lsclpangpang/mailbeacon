@@ -157,6 +157,10 @@ try {
     return { expanded: menu.right < sidebar.left, collapsed: menu.right < expand.left && expand.right < title.left };
   `);
   check('Windows menu leaves room for expanded and collapsed sidebar controls', windowsLayout.expanded && windowsLayout.collapsed, windowsLayout);
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 4, y: 400 });
+  const peek = await run(`return document.querySelector('#app').classList.contains('rail-peek');`);
+  check('hovering at the desktop left edge reveals the collapsed sidebar', peek);
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 600, y: 400 });
   for (const surface of ['settings', 'compose']) {
     await run(surface === 'settings' ? 'await openSettings();' : 'await openCompose();');
     const hit = await run(`
@@ -663,6 +667,48 @@ try {
   `);
   check('macOS platform activates tuned GPU motion tokens and preserves .row-actions vertical centering on 66px rows',
     motionCheck.macDurMed === '210ms' && motionCheck.macPress === '0.985' && motionCheck.centered && Math.abs(motionCheck.rowHeight - 66) < 0.5, motionCheck);
+
+  await send('Emulation.setDeviceMetricsOverride', { width: 800, height: 700, deviceScaleFactor: 1, mobile: false });
+  const drawer = await run(`
+    S.sel = selectionOf(currentList()[0]);
+    render();
+    const ops = [], original = runMailOperation;
+    runMailOperation = action => ops.push(action);
+    try {
+      document.querySelector('[data-action="toggle-drawer"]').click();
+      const focus = document.activeElement;
+      for (const key of ['Delete', 'e', 's']) {
+        focus.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+      }
+      document.querySelector('#list .row').focus();
+      return { ops, open: isDrawerOpen(), stayed: document.activeElement === focus && focus.closest('#sidebar') != null };
+    } finally {
+      runMailOperation = original;
+      setDrawerOpen(false);
+    }
+  `);
+  check('open drawer keeps focus and shortcuts away from selected mail', drawer.open && drawer.stayed && !drawer.ops.length, drawer);
+
+  for (const acct of ['a1', 'all']) {
+    const scopes = await run(`
+      const values = [];
+      for (const folder of ['__attachments', '__snoozed', '__reminders']) {
+        goNow(folder, '${acct}');
+        document.querySelector('[data-action="search"]').click();
+        const select = document.querySelector('#search-scope');
+        values.push({ value: select.value, invalid: !!select.querySelector('option[value="folder"]:enabled') });
+        document.querySelector('[data-chip="unread"]')?.click();
+        document.querySelector('[data-action="clear-search-filters"]')?.click();
+        values.at(-1).reset = S.searchScope;
+      }
+      goNow('INBOX', '${acct}');
+      document.querySelector('[data-action="search"]').click();
+      return { values, inbox: S.searchScope };
+    `);
+    const expected = acct === 'all' ? 'all' : 'account';
+    check(`search and reset in productivity views use ${expected} scope without changing Inbox`,
+      scopes.values.every(v => v.value === expected && !v.invalid && v.reset === expected) && scopes.inbox === 'folder', scopes);
+  }
 
 } catch (error) {
   check('browser test completes without an unexpected exception', false, error.stack || String(error));

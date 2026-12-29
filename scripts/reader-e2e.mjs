@@ -1033,6 +1033,28 @@ try {
     virtClick.transforms.length === 1 && virtClick.scrollDelta === 0 && virtClick.rectTopDelta === 0 && virtClick.afterSel,
     { virtOpenKey, virtClick });
 
+  await installFixture("short");
+  const regroup = await run(`
+    const seed = currentList()[0];
+    const items = Array.from({ length: 200 }, (_, i) => ({
+      ...seed, uid: i + 9000, date: seed.date - i * 10000, subject: 'Unique ' + i, messageId: 'id' + i,
+    }));
+    S.threads = true;
+    const measure = messages => {
+      S.lists.set('a1|INBOX', messages);
+      renderList();
+      const bottom = document.querySelector('.rows-bottom').offsetHeight;
+      return { count: listWindow.units.length, bottom, expected: (listWindow.units.length - listWindow.end) * ROW_H };
+    };
+    const before = measure(items);
+    const grouped = measure(items.map((m, i) => i < 150 ? m : {
+      ...m, uid: m.uid + 9000, inReplyTo: 'id149', subject: 'Re: Unique 149',
+    }));
+    return [before, grouped, measure(items)];
+  `);
+  check("virtual spacers follow conversation count when mail count and visible rows stay unchanged",
+    regroup.map(r => r.count).join() === "200,150,200" && regroup.every(r => r.bottom === r.expected), regroup);
+
   console.log(`Screenshots: ${screenshots.join(", ")}`);
 } catch (error) {
   check("browser test completed", false, error.stack || String(error));

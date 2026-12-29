@@ -12,8 +12,19 @@
     if (next) d.setDate(d.getDate()+1);
     return d.getTime();
   }
+  // These panels have no corresponding IMAP folder or aggregate mail view.
+  function defaultScope(s) {
+    if (['__attachments', '__snoozed', '__reminders'].includes(s.folder)) {
+      return s.acct === 'all' ? 'all' : 'account';
+    }
+    return 'folder';
+  }
+  function resolveScope(s, scope = s.searchScope) {
+    if (scope === 'all' || (scope === 'account' && s.acct !== 'all')) return scope;
+    return defaultScope(s);
+  }
   function request(s,cursor=null,now=new Date()) {
-    const scope=s.searchScope||'folder';
+    const scope=resolveScope(s);
     const currentView=scope==='folder';
     const f=s.searchFilters||{};
     let after=dateBoundary(f.after), before=dateBoundary(f.before,true);
@@ -34,7 +45,7 @@
     return spec;
   }
   function captureSpec(s,accounts,folders) {
-    const scope=s.searchScope||'folder', targets=[];
+    const scope=resolveScope(s), targets=[];
     if (scope!=='all') {
       const selected=s.acct==='all'?accounts:accounts.filter(a=>a.id===s.acct);
       if (!selected.length) throw new Error('请先选择有效账户');
@@ -283,7 +294,7 @@
     }
     return chips;
   }
-  const api={active,request,captureSpec,editSpec,source,coverageText,highlightText,highlight,highlightCss,extractSearchSyntax,buildActiveFilterChips};
+  const api={active,defaultScope,resolveScope,request,captureSpec,editSpec,source,coverageText,highlightText,highlight,highlightCss,extractSearchSyntax,buildActiveFilterChips};
   if(typeof module!=='undefined')module.exports=api;
   root.MailBeaconSearch=api;
 })(typeof window!=='undefined'?window:globalThis);

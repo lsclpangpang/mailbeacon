@@ -2258,9 +2258,25 @@ function buildActiveFilterChipsCompat(filters = {}, options = {}) {
   return chips;
 }
 
+function defaultSearchScope() {
+  return window.MailBeaconSearch?.defaultScope?.(S) ?? "folder";
+}
+
+function openMailSearch() {
+  setDrawerOpen(false);
+  if (!S.searching) {
+    const scope = defaultSearchScope();
+    if (scope !== "folder" || (S.searchScope === "account" && S.acct === "all")) S.searchScope = scope;
+  }
+  S.searching = true;
+  renderList();
+  $("#q")?.focus();
+}
+
 function searchChipOptions() {
   return {
     scope: S.searchScope,
+    defaultScope: defaultSearchScope(),
     includeExcluded: S.searchIncludeExcluded,
     lockedScope: !!S.activeSavedView,
     accountLabel: S.acct !== "all" ? account(S.acct)?.email : "",
@@ -2270,14 +2286,19 @@ function searchChipOptions() {
 function searchControls() {
   if (!S.searching) return "";
   const f = S.searchFilters;
-  const activeChips = buildActiveFilterChipsCompat(f, searchChipOptions()) || [];
+  const options = searchChipOptions();
+  const activeChips = buildActiveFilterChipsCompat(f, options) || [];
   const chipBar = activeChips.length
     ? `<div class="search-chip-bar" role="group" aria-label="已生效筛选条件">${activeChips.map((chip, idx) => `<button class="search-filter-chip" type="button" data-action="clear-search-chip" data-chip-index="${idx}" title="移除条件：${esc(chip.label)}"><span>${esc(chip.label)}</span><span aria-hidden="true">×</span></button>`).join("")}<button class="link" type="button" data-action="clear-search-filters">清空条件</button></div>`
     : !S.query.trim()
       ? `<div class="search-quick-chips" role="group" aria-label="快捷搜索条件"><button class="search-quick-chip" type="button" data-action="quick-search-chip" data-chip="attachment">有附件</button><button class="search-quick-chip" type="button" data-action="quick-search-chip" data-chip="unread">未读</button><button class="search-quick-chip" type="button" data-action="quick-search-chip" data-chip="starred">星标</button><button class="search-quick-chip" type="button" data-action="quick-search-chip" data-chip="days7">最近 7 天</button><button class="search-quick-chip" type="button" data-action="quick-search-chip" data-chip="sender">发件人:</button></div>`
       : "";
   return `<div class="search-controls" role="group" aria-label="搜索范围与条件">
-    <select id="search-scope" aria-label="搜索范围" ${S.activeSavedView ? "disabled" : ""}><option value="folder" ${S.searchScope === "folder" ? "selected" : ""}>${String(S.folder).startsWith("__") ? "当前聚合视图" : "当前文件夹"}</option><option value="account" ${S.searchScope === "account" ? "selected" : ""} ${S.acct === "all" ? "disabled" : ""}>当前账户</option><option value="all" ${S.searchScope === "all" ? "selected" : ""}>全部账户</option></select>
+    <select id="search-scope" aria-label="搜索范围" ${S.activeSavedView ? "disabled" : ""}>
+      <option value="folder" ${S.searchScope === "folder" ? "selected" : ""} ${options.defaultScope !== "folder" ? "disabled" : ""}>${String(S.folder).startsWith("__") ? "当前聚合视图" : "当前文件夹"}</option>
+      <option value="account" ${S.searchScope === "account" ? "selected" : ""} ${S.acct === "all" ? "disabled" : ""}>当前账户</option>
+      <option value="all" ${S.searchScope === "all" ? "selected" : ""}>全部账户</option>
+    </select>
     ${[["unreadOnly","未读"],["flaggedOnly","星标"],["attachmentOnly","有附件"]].map(([name,label])=>`<label><input type="checkbox" data-search-filter="${name}" ${f[name] ? "checked" : ""}>${label}</label>`).join("")}
     <details><summary>更多条件</summary><div class="search-advanced"><input aria-label="发件人" placeholder="发件人" data-search-filter="sender" value="${esc(f.sender || "")}"><label>从 <input type="date" aria-label="开始日期" data-search-filter="after" value="${esc(f.after || "")}"></label><label>至 <input type="date" aria-label="结束日期" data-search-filter="before" value="${esc(f.before || "")}"></label><label><input id="search-include-excluded" type="checkbox" ${S.searchIncludeExcluded ? "checked" : ""}>跨文件夹时包含垃圾邮件和垃圾篓</label></div></details>
   </div>${chipBar}<div class="saved-search-name">${S.activeSavedView ? `<strong>${esc(S.savedViews.find(v=>v.id===S.activeSavedView)?.name||'智能文件夹')}</strong><span>临时修改条件不会覆盖保存定义</span>` : ''}<button class="link search-save" data-action="save-search">${S.activeSavedView?'编辑保存的条件':'保存为智能文件夹'}</button></div>`;
@@ -4216,6 +4237,10 @@ function syncDrawerA11y() {
   const open = drawerMode && isDrawerOpen();
   const sidebar = $("#sidebar");
   if (sidebar && "inert" in sidebar) sidebar.inert = drawerMode && !open;
+  for (const selector of ["#list", "#reader", "#compose-host", "#compose-dock", "#app-menu"]) {
+    const background = $(selector);
+    if (background && "inert" in background) background.inert = open;
+  }
   const sideToggle = typeof sidebar?.querySelector === "function" ? sidebar.querySelector('[data-action="toggle-sidebar"]') : null;
   if (sideToggle?.setAttribute) {
     sideToggle.setAttribute("aria-label", drawerMode ? "关闭导航菜单" : "收起侧栏");
@@ -4235,6 +4260,7 @@ function setDrawerOpen(open, { restoreFocus = false } = {}) {
   app.classList.toggle("drawer-open", next);
   document.body?.classList?.toggle("drawer-open", next);
   syncDrawerA11y();
+  if (wasOpen !== next) syncNativeMenu();
   if (next && !wasOpen) {
     $('#sidebar [data-action="toggle-sidebar"]')?.focus?.();
   } else if (!next && wasOpen && restoreFocus) {
@@ -4837,6 +4863,7 @@ function renderList() {
     multi ? 1 : 0,
     visibleListPending,
     items.length,
+    units?.length || 0, // Conversation count determines virtual spacer heights.
     virtual ? 1 : 0,
     emptyMode,
     canMore ? 1 : 0,
@@ -8302,7 +8329,7 @@ function overlayHasContent() {
   return typeof el.childElementCount === "number" ? el.childElementCount > 0 : !!el.innerHTML;
 }
 function nativeMenuStates() {
-  const modal = overlayHasContent()
+  const modal = overlayHasContent() || isDrawerOpen()
     || !!window.MailImageLightbox?.isOpen?.()
     || !!window.MailBeaconAttachments?.previewActive?.();
   return window.MailBeaconNativeMenu?.states(S, {
@@ -8381,7 +8408,7 @@ async function runNativeMenuAction(action) {
       case "check-mail": return await checkMail();
       case "download-message": return await downloadMessage(source);
       case "create-folder": return openCreateFolder(null, window.MailBeaconNativeMenu.createFolderAccount(S)?.id);
-      case "search": setDrawerOpen(false); S.searching = true; renderList(); return $("#q")?.focus();
+      case "search": return openMailSearch();
       case "toggle-sidebar": return toggleSidebar();
       case "toggle-threads": return toggleThreads();
       case "filter-all": case "filter-unread": case "filter-starred":
@@ -9529,6 +9556,7 @@ function openCompose(d = {}) {
   </section>` : "";
   $("#overlay").innerHTML = `<div class="scrim" role="dialog" aria-modal="true" aria-labelledby="compose-title"><div class="sheet compose-sheet">
     <div class="sheet-head"><h3 id="compose-title">${esc(d.subject ? d.subject : "新邮件")}</h3><div class="compose-session-tools"><button class="secondary" data-action="compose-next" hidden>保存并开始另一封</button><button class="secondary" data-action="compose-expand" title="展开完整编辑器" hidden>展开</button><button class="icon-btn" data-action="compose-collapse" title="折叠写信" aria-label="折叠写信窗口">${icon("minus")}</button><button class="icon-btn" data-action="compose-close" title="关闭" aria-label="关闭写信窗口">${icon("x")}</button></div></div>
+    <div class="compose-content">
     <div class="compose-inline-summary" hidden><span class="compose-inline-target"></span><button class="link" type="button" data-action="compose-toggle-headers">收件人 / 主题</button></div>
     ${S.accounts.length > 1 ? `<div class="field"><label for="c-from">发件人</label><select id="c-from">${S.accounts.map((a) => `<option value="${esc(a.id)}" ${a.id === from ? "selected" : ""}>${esc(a.name)} &lt;${esc(a.email)}&gt;</option>`).join("")}</select></div>` : ""}
     <div class="field"><label>收件人</label><input id="c-to" value="${esc(d.to || "")}" spellcheck="false" autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="c-suggest" aria-expanded="false"><button class="link" data-action="pick-contacts" title="从通讯录选择">通讯录</button>${showCc ? "" : '<button class="link" data-action="show-cc">抄送 / 密送</button>'}</div>
@@ -9546,6 +9574,7 @@ function openCompose(d = {}) {
     <div class="compose-body" id="c-body" contenteditable="true" role="textbox" aria-multiline="true" spellcheck="true" data-placeholder="${preservedQuote ? "在这里写回复…" : "写点什么…"}" aria-label="邮件正文"></div>
     ${quoteMarkup}${preservedQuote ? "</div>" : ""}
     <div class="compose-atts" aria-label="附件" hidden></div>
+    </div>
     <div class="compose-confirm" role="group" aria-label="邮件确认" hidden>
       <p class="compose-confirm-message" role="alert"></p>
       <div class="compose-confirm-actions"><button class="secondary" data-action="compose-continue">继续编辑</button>
@@ -13801,11 +13830,7 @@ document.addEventListener("click", async (e) => {
     case "toggle-side-section": return toggleSideSection(btn.dataset.section, btn);
     case "toggle-folder-node": return toggleFolderNode(btn.dataset.folderNode, btn);
     case "create-folder": setDrawerOpen(false); return openCreateFolder(null, createFolderTargetAccount()?.id || null);
-    case "search":
-      setDrawerOpen(false);
-      S.searching = true;
-      renderList();
-      return $("#q")?.focus();
+    case "search": return openMailSearch();
     case "search-close":
       resetProductivityNavigation();
       requestServerSearch();
@@ -13816,7 +13841,7 @@ document.addEventListener("click", async (e) => {
       if (!chip?.clearPatch) return;
       const patch = chip.clearPatch;
       if ("includeExcluded" in patch) S.searchIncludeExcluded = !!patch.includeExcluded;
-      if ("scope" in patch && !S.activeSavedView) S.searchScope = patch.scope || "folder";
+      if ("scope" in patch && !S.activeSavedView) S.searchScope = window.MailBeaconSearch.resolveScope(S, patch.scope);
       for (const [k, val] of Object.entries(patch)) {
         if (k === "includeExcluded" || k === "scope") continue;
         S.searchFilters[k] = val;
@@ -13832,7 +13857,7 @@ document.addEventListener("click", async (e) => {
     case "clear-search-filters": {
       S.searchFilters = {};
       S.searchIncludeExcluded = false;
-      if (!S.activeSavedView) S.searchScope = "folder";
+      if (!S.activeSavedView) S.searchScope = defaultSearchScope();
       reconcileBatchScope();
       renderList();
       requestServerSearch();
@@ -14117,7 +14142,7 @@ document.addEventListener("click", async (e) => {
 });
 
 function onSearchOptionsChange(e) {
-  if (e.target.id === "search-scope") S.searchScope = e.target.value;
+  if (e.target.id === "search-scope") S.searchScope = window.MailBeaconSearch.resolveScope(S, e.target.value);
   else if (e.target.id === "search-include-excluded") S.searchIncludeExcluded = e.target.checked;
   else if (e.target.dataset?.searchFilter) {
     const key = e.target.dataset.searchFilter;
@@ -14561,6 +14586,13 @@ function onKey(e) {
   const productivitySheet=$("#overlay .productivity-sheet");
   if(productivitySheet && window.MailBeaconProductivity?.trapFocus(e,productivitySheet))return;
   if (window.MailBeaconAttachments?.previewActive()) return;
+  // A drawer covers the current selection, including a docked reply. Leave
+  // button activation and tree navigation to the sidebar, and Escape to the
+  // normal overlay/drawer close order below.
+  if (isDrawerOpen() && e.key !== "Escape" && !overlayHasContent()) {
+    if (!e.metaKey && !e.ctrlKey && !e.altKey) handleSidebarTreeKey(e);
+    return;
+  }
   if (e.target?.id === "q" && e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.altKey) {
     const parsed = extractSearchSyntaxCompat(e.target.value, S.searchFilters);
     if (parsed?.extracted) {
@@ -14698,8 +14730,7 @@ function onKey(e) {
       if (!S.accounts.length) return;
       if (action === "check-mail") return checkMail();
       if (action === "compose") return openCompose();
-      setDrawerOpen(false);
-      S.searching = true; renderList(); return $("#q")?.focus();
+      return openMailSearch();
     }
   }
   const activeSheet = activeCompose();
@@ -14771,7 +14802,9 @@ function onKey(e) {
       if (!outer) return;
       e.preventDefault();
       cancelReaderScroll();
-      const delta = Math.max(1, (outer.clientHeight || 600) * 0.9) * (e.key === "PageDown" ? 1 : -1);
+      const { viewportTop, viewportBottom } = readerSpaceGeometry($("#reader"), outer);
+      const height = Math.min(outer.clientHeight, viewportBottom - viewportTop);
+      const delta = Math.max(1, height * 0.9) * (e.key === "PageDown" ? 1 : -1);
       if (typeof outer.scrollBy === "function") outer.scrollBy({ top: delta, behavior: prefersReducedMotion() ? "auto" : "smooth" });
       else outer.scrollTop += delta;
       return;
@@ -14939,6 +14972,7 @@ function resetProductivityNavigation() {
   clearTimeout(searchTimer); clearTimeout(searchRefreshTimer); ++S.searchSeq;
   S.searchComposing=false;
   S.attachmentPreviewMail=null;
+  if (S.searching && defaultSearchScope() !== "folder") S.searchScope = "folder";
   S.activeSavedView=null; S.savedSearchSpec=null; S.searching=false; S.query=''; S.searchFilters={}; S.searchPage=null; S.searchErrors=[]; S.results.delete('__search');
   visibleListSnapshot?.reset(); visibleListPending=0; visibleListArrivals=[]; renderedListKeys=[]; renderedListScope="";
   attachmentCenter?.dispose(); attachmentCenter=null; attachmentCenterScope='';

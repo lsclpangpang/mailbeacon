@@ -8,7 +8,7 @@ const message = (uid, seen = true, extra = {}) => ({ accountId: 'a', folder: 'IN
 const selection = (m) => ({ accountId: m.accountId, folder: m.folder, uid: m.uid });
 const target = (matches = []) => ({ id: '', closest: (s) => matches.some((m) => s.split(/,\s*/).includes(m)) ? target(matches) : null });
 
-function app({ reducedMotion = true } = {}) {
+function app({ reducedMotion = true, dockedTop } = {}) {
   const listeners = {}, calls = [], opened = [], toasts = [], actionEvents = [];
   const frames = new Map();
   let motionNow = 1000, frameId = 0;
@@ -31,6 +31,7 @@ function app({ reducedMotion = true } = {}) {
     if (s === '#overlay') return overlay;
     if (s === '.read-scroll' || s === '#reader .read-scroll') return scroll;
     if (s === '#mail-frame') return frame;
+    if (s === '#compose-host.is-docked:not([hidden])' && dockedTop != null) return { getBoundingClientRect: () => ({ top: dockedTop }) };
     const action = s.match(/\[data-action=["']?([\w-]+)["']?\]/)?.[1];
     return action ? actions[action] || null : null;
   };
@@ -75,6 +76,21 @@ function app({ reducedMotion = true } = {}) {
     pointerEvent: name => listeners[name]?.({ target: target() }),
     setFrame(inner, bottom = 652) { frame = { contentDocument: { scrollingElement: inner }, getBoundingClientRect: () => ({ top: bottom - inner.clientHeight, bottom }) }; return frame.contentDocument; } };
 }
+
+test('PageDown and PageUp in a fitted iframe keep overlap above a docked reply', () => {
+  const t = app({ dockedTop: 452 });
+  t.scroll.scrollHeight = 3000;
+  const inner = { scrollTop: 0, clientHeight: 2400, scrollHeight: 2400 };
+  const body = { ...target(), ownerDocument: t.setFrame(inner) };
+  assert.equal(t.key('PageDown', { target: body }), true);
+  assert.equal(t.scroll.scrollTop, 360);
+  assert.equal(t.key('PageUp', { target: body }), true);
+  assert.equal(t.scroll.scrollTop, 0);
+  assert.equal(t.key('PageDown'), false);
+  inner.scrollHeight += 500;
+  assert.equal(t.key('PageDown', { target: body }), false);
+  assert.equal(t.opened.length, 0);
+});
 
 test('Space at the bottom prefers the next unread and prevents native scrolling', () => {
   const t = app();
