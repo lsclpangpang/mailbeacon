@@ -3009,6 +3009,26 @@ fn save_signature(
         .map_err(err)
 }
 
+/// 更新账号展示别名（留空恢复默认显示）；授权码、发信人姓名和服务器配置保持原值。
+#[tauri::command]
+async fn set_account_alias(
+    app: AppHandle,
+    account_id: String,
+    alias: String,
+) -> CmdResult<Account> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state
+            .store
+            .lock()
+            .unwrap()
+            .set_account_alias(&account_id, alias)
+            .map_err(err)
+    })
+    .await
+    .map_err(|e| format!("保存邮箱别名任务中断：{e}"))?
+}
+
 /// 按前端指定顺序重排账号列表；不修改账号凭据或服务器连接状态。
 #[tauri::command]
 async fn reorder_accounts(app: AppHandle, account_ids: Vec<String>) -> CmdResult<Vec<String>> {
@@ -8797,6 +8817,7 @@ pub fn run() {
             remove_account,
             reorder_accounts,
             save_signature,
+            set_account_alias,
             save_auto_download,
             choose_download_directory,
             archive_status,

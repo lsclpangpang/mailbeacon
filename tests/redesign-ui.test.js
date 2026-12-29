@@ -42,7 +42,7 @@ function makeNode(extra = {}) {
   };
 }
 
-function loadAppContext({ innerWidth = 390 } = {}) {
+function loadAppContext({ innerWidth = 390, invoke = async () => [] } = {}) {
   const app = makeNode({ classes: ['app'] });
   const sideToggle = makeNode();
   const drawerTrigger = makeNode();
@@ -110,7 +110,7 @@ function loadAppContext({ innerWidth = 390 } = {}) {
     MailBeaconRecipients: require('../ui/recipients.js'),
     MailBeaconQuote: require('../ui/compose-quote.js'),
     MailBeaconNativeMenu: require('../ui/native-menu.js'),
-    __TAURI__: { core: { invoke: async () => [] }, event: { listen: async () => {} } },
+    __TAURI__: { core: { invoke: (...args) => invoke(...args) }, event: { listen: async () => {} } },
   };
   const context = vm.createContext({
     window: windowObj,
@@ -123,7 +123,9 @@ function loadAppContext({ innerWidth = 390 } = {}) {
   const source = readUi('app.js');
   vm.runInContext(source.slice(0, source.indexOf('(async function boot()')) + `
     globalThis.api = {
-      S, accountShortLabel, setDrawerOpen, isDrawerOpen, applyLayout,
+      S, accountShortLabel, accountAlias, accountDisplayName, accountOptionLabel, accountNavTitle,
+      accountMenu, openSettings, hasDirtySettingsForms, saveAccountAlias, updateAliasFormPreviewAndDirty,
+      syncOpenAccountSelectors, accountAliasForm, setDrawerOpen, isDrawerOpen, applyLayout,
       renderWelcome, leaveWelcome, renderProductivityList, showMessageMenu,
       onKey, clampListWidth, fitMailFrame, syncSettingsNavActive, requestOverlayClose,
       nativeMenuStates, runNativeMenuAction, renderRecipientFieldFeedback,
@@ -143,6 +145,7 @@ function loadAppContext({ innerWidth = 390 } = {}) {
 
   return {
     ...context.api,
+    setInvoke(fn) { invoke = fn; },
     listeners,
     window: windowObj,
     document,
@@ -927,12 +930,14 @@ function createMiniDomElement(tagName = 'div', attrs = {}, ownerDoc = null) {
         const chunks = part.split(/\s+/);
         const leaf = chunks[chunks.length - 1];
         const okLeaf = (node, s) => {
-          const tokens = s.match(/(#[\w-]+|\.[\w-]+|\[[^\]]+\]|[a-zA-Z][\w-]*)/g) || [];
+          const tokens = s.match(/(:not\([^)]+\)|:[\w-]+|#[\w-]+|\.[\w-]+|\[[^\]]+\]|[a-zA-Z][\w-]*)/g) || [];
           return tokens.every((tok) => {
+            if (tok.startsWith(':not(') && tok.endsWith(')')) return !okLeaf(node, tok.slice(5, -1));
+            if (tok === ':disabled') return !!node.disabled;
             if (tok.startsWith('#')) return node.id === tok.slice(1);
             if (tok.startsWith('.')) return node.classList.contains(tok.slice(1));
             if (tok.startsWith('[')) {
-              const m = tok.match(/^\[([\w-]+)(?:="([^"]*)")?\]$/);
+              const m = tok.match(/^\[([\w-]+)(?:=["']([^"']*)["'])?\]$/);
               if (!m) return false;
               const val = node.getAttribute(m[1]);
               return m[2] === undefined ? val !== null : val === m[2];
@@ -1194,4 +1199,232 @@ test('mouse clicking a list row opens message with reveal: false while direct/ke
   // Explicit reveal: false on direct openMessageNow also suppresses revealSelectedRow
   await ctx.openMessage({ accountId: 'a1', folder: 'INBOX', uid: 201 }, { reveal: false });
   assert.equal(revealCalls, 1);
+});
+
+test('accountShortLabel and account display helpers prioritize alias, escape HTML, and fall back cleanly when empty', () => {
+  const ctx = loadAppContext({ innerWidth: 1280 });
+  ctx.S.accounts = [
+    { id: 'a1', kind: 'gmail', name: 'Jarvis Li', email: 'jarvis@gmail.com', alias: '' },
+    { id: 'a2', kind: 'gmail', name: 'Work Mail', email: 'work@gmail.com', alias: '  北航\t\n研究生  ' },
+    { id: 'a3', kind: 'exmail', name: '李嘉文', email: 'li@company.com', alias: '   ' },
+  ];
+
+  // Empty / whitespace alias falls back 100% identically to automatic logic
+  assert.equal(ctx.accountAlias(ctx.S.accounts[0]), '');
+  assert.equal(ctx.accountShortLabel(ctx.S.accounts[0]), 'Jarvis');
+  assert.equal(ctx.accountDisplayName(ctx.S.accounts[0]), 'Jarvis Li');
+  assert.equal(ctx.accountOptionLabel(ctx.S.accounts[0]), 'jarvis@gmail.com');
+  assert.equal(ctx.accountShortLabel(ctx.S.accounts[2]), '企业邮');
+
+  // Non-empty alias takes priority directly without mutating a.name
+  assert.equal(ctx.accountAlias(ctx.S.accounts[1]), '北航 研究生');
+  assert.equal(ctx.accountShortLabel(ctx.S.accounts[1]), '北航 研究生');
+  assert.equal(ctx.accountDisplayName(ctx.S.accounts[1]), '北航 研究生');
+  assert.equal(ctx.accountOptionLabel(ctx.S.accounts[1]), '北航 研究生 · work@gmail.com');
+  assert.equal(ctx.accountNavTitle(ctx.S.accounts[1]), '北航 研究生 · work@gmail.com');
+  assert.equal(ctx.S.accounts[1].name, 'Work Mail');
+
+  // Sidebar renders alias in .account-nav (all) and .account-card .name (single), keeping email intact
+  ctx.S.acct = 'all';
+  ctx.S.folder = 'INBOX';
+  const allSidebar = ctx.buildSidebarHtml();
+  assert.match(allSidebar, /data-switch="a2"[^>]*title="北航 研究生 · work@gmail\.com"[\s\S]*?<span class="label">北航 研究生<\/span>/);
+  assert.match(allSidebar, /data-switch="a1"[^>]*title="jarvis@gmail\.com"[\s\S]*?<span class="label">jarvis@gmail\.com<\/span>/);
+
+  ctx.S.acct = 'a2';
+  const singleSidebar = ctx.buildSidebarHtml();
+  assert.match(singleSidebar, /<div class="name">北航 研究生<\/div><div class="mail">work@gmail\.com<\/div>/);
+
+  // Account Switcher menu provides alias + email sublabel ONLY when alias is non-empty
+  let capturedMenu = null;
+  ctx.setShowMenu((_anchor, entries) => { capturedMenu = entries; });
+  ctx.accountMenu({});
+  const e1 = capturedMenu.find((e) => e.account?.id === 'a1');
+  const e2 = capturedMenu.find((e) => e.account?.id === 'a2');
+  assert.equal(e1.label, 'jarvis@gmail.com');
+  assert.equal(e1.sublabel, '');
+  assert.equal(e2.label, '北航 研究生');
+  assert.equal(e2.sublabel, 'work@gmail.com');
+
+  // HTML escaping safety for alias
+  ctx.S.accounts[1].alias = '<b>测试</b>';
+  const escapedSidebar = ctx.buildSidebarHtml();
+  assert.match(escapedSidebar, /&lt;b&gt;测试&lt;\/b&gt;/);
+  assert.doesNotMatch(escapedSidebar, /<b>测试<\/b>/);
+});
+
+test('All-Accounts list updates .acct-tag pills in place when account alias changes without rebuilding #list', () => {
+  const ctx = loadAppContext({ innerWidth: 1280 });
+  const liveList = createMiniDomElement('section', { id: 'list' }, ctx.document);
+  const origQuery = ctx.document.querySelector.bind(ctx.document);
+  ctx.document.querySelector = (sel) => (sel === '#list' ? liveList : origQuery(sel));
+  ctx.document.createElement = (tag) => createMiniDomElement(tag, {}, ctx.document);
+
+  ctx.S.accounts = [
+    { id: 'a1', kind: 'gmail', name: 'Jarvis Li', email: 'jarvis@gmail.com', alias: '', receiveEpoch: 1, receiveProtocol: 'imap' },
+    { id: 'a2', kind: 'exmail', name: '李嘉文', email: 'li@company.com', alias: '', receiveEpoch: 1, receiveProtocol: 'imap' },
+  ];
+  ctx.S.acct = 'all';
+  ctx.S.folder = 'INBOX';
+  ctx.S.folders.a1 = [{ path: 'INBOX', name: '收件箱', role: 'inbox' }];
+  ctx.S.folders.a2 = [{ path: 'INBOX', name: '收件箱', role: 'inbox' }];
+  ctx.S.lists.set('a1|INBOX', [
+    { accountId: 'a1', receiveEpoch: 1, uidValidity: 1, folder: 'INBOX', uid: 301, fromName: 'Alice', fromAddr: 'a@x.com', subject: 'From Gmail', date: 1764580000000, seen: false, flagged: false },
+  ]);
+  ctx.S.lists.set('a2|INBOX', [
+    { accountId: 'a2', receiveEpoch: 1, uidValidity: 1, folder: 'INBOX', uid: 302, fromName: 'Bob', fromAddr: 'b@x.com', subject: 'From Exmail', date: 1764570000000, seen: true, flagged: false },
+  ]);
+
+  ctx.renderList();
+  assert.equal(liveList.innerHTMLWrites, 1);
+  const rowsBefore = liveList.querySelector('.rows');
+  const row0 = liveList.querySelectorAll('.mail-row')[0];
+  const row1 = liveList.querySelectorAll('.mail-row')[1];
+  assert.equal(row0.querySelector('.acct-tag-text')?.textContent, 'Gmail');
+  assert.equal(row0.querySelector('.acct-tag')?.getAttribute('title'), 'jarvis@gmail.com');
+  assert.equal(row1.querySelector('.acct-tag-text')?.textContent, '企业邮');
+
+  // Set alias on a1 -> .acct-tag updates in place with zero #list teardown
+  ctx.S.accounts[0].alias = '个人Gmail';
+  ctx.renderList();
+  assert.equal(liveList.innerHTMLWrites, 1, 'alias change must patch All-Accounts .acct-tag in place');
+  assert.equal(liveList.querySelector('.rows'), rowsBefore);
+  assert.equal(liveList.querySelectorAll('.mail-row')[0], row0);
+  assert.equal(row0.querySelector('.acct-tag-text')?.textContent, '个人Gmail');
+  assert.equal(row0.querySelector('.acct-tag')?.getAttribute('title'), '个人Gmail · jarvis@gmail.com');
+  assert.equal(row1.querySelector('.acct-tag-text')?.textContent, '企业邮');
+
+  // Clear alias back to empty -> reverts cleanly in place
+  ctx.S.accounts[0].alias = '';
+  ctx.renderList();
+  assert.equal(liveList.innerHTMLWrites, 1);
+  assert.equal(row0.querySelector('.acct-tag-text')?.textContent, 'Gmail');
+  assert.equal(row0.querySelector('.acct-tag')?.getAttribute('title'), 'jarvis@gmail.com');
+});
+
+test('Settings .alias-form tracks dirty state, integrates with hasDirtySettingsForms/requestOverlayClose, and saves cleanly', async () => {
+  const ctx = loadAppContext({ innerWidth: 1280 });
+  ctx.S.accounts = [
+    { id: 'a1', kind: 'gmail', name: 'Jarvis Li', email: 'jarvis@gmail.com', alias: '', receiveEpoch: 1, receiveProtocol: 'imap' },
+  ];
+  ctx.S.live = { a1: { state: 'online', detail: '已连接' } };
+
+  // Markup checks: .alias-form comes first inside .settings-account-details
+  const formHtml = ctx.accountAliasForm(ctx.S.accounts[0]);
+  assert.match(formHtml, /class="alias-form"[^>]*data-alias-account="a1"[^>]*data-saved-alias=""/);
+  assert.match(formHtml, /maxlength="24"/);
+  assert.match(formHtml, /class="acct-tag alias-preview"/);
+  assert.match(formHtml, /<span class="acct-tag-text">Gmail<\/span>/);
+  assert.match(formHtml, /class="unsaved-badge" hidden/);
+
+  // Wire a mini-DOM .alias-form inside #overlay to test input dirty tracking + close guard + saveAccountAlias
+  const liveOverlay = createMiniDomElement('div', { id: 'overlay' }, ctx.document);
+  const origQuery = ctx.document.querySelector.bind(ctx.document);
+  ctx.document.querySelector = (sel) => (sel === '#overlay' ? liveOverlay : origQuery(sel));
+  ctx.document.createElement = (tag) => createMiniDomElement(tag, {}, ctx.document);
+  liveOverlay.innerHTML = `<div class="sheet"><div class="settings-unsaved-confirm" hidden><button data-action="settings-stay">留在设置</button></div>${formHtml}</div>`;
+
+  const aliasForm = liveOverlay.querySelector('.alias-form');
+  const aliasInput = aliasForm.querySelector('input[name="alias"]');
+  const previewText = aliasForm.querySelector('.alias-preview .acct-tag-text');
+  const badge = aliasForm.querySelector('.unsaved-badge');
+  const statusEl = aliasForm.querySelector('.alias-status');
+  const confirmBox = liveOverlay.querySelector('.settings-unsaved-confirm');
+
+  assert.equal(ctx.hasDirtySettingsForms(), false);
+  assert.equal(badge.hidden, true);
+
+  // Typing a new alias updates live preview + marks dirty
+  aliasInput.value = '北航';
+  ctx.updateAliasFormPreviewAndDirty(aliasForm);
+  assert.equal(previewText.textContent, '北航');
+  assert.equal(aliasForm.dataset.dirty, 'true');
+  assert.equal(badge.hidden, false);
+  assert.equal(ctx.hasDirtySettingsForms(), true);
+
+  // 1st requestOverlayClose opens confirm box; 2nd restores focus to alias input
+  ctx.requestOverlayClose();
+  assert.equal(confirmBox.hidden, false);
+  let inputFocused = 0;
+  aliasInput.focus = () => { inputFocused++; };
+  ctx.requestOverlayClose();
+  assert.equal(confirmBox.hidden, true);
+  assert.equal(inputFocused, 1);
+
+  // Clearing back to saved value clears dirty state and restores default preview
+  aliasInput.value = '   ';
+  ctx.updateAliasFormPreviewAndDirty(aliasForm);
+  assert.equal(previewText.textContent, 'Gmail');
+  assert.equal(aliasForm.dataset.dirty, 'false');
+  assert.equal(badge.hidden, true);
+  assert.equal(ctx.hasDirtySettingsForms(), false);
+
+  // Submitting invokes set_account_alias, updates S.accounts without mutating name, and clears dirty state
+  const calls = [];
+  ctx.setInvoke(async (cmd, args) => {
+    calls.push([cmd, args]);
+    return { ...ctx.S.accounts[0], alias: '北航研究生' };
+  });
+  ctx.stubSidebarNavOnly();
+  aliasInput.value = '  北航研究生  ';
+  ctx.updateAliasFormPreviewAndDirty(aliasForm);
+  await ctx.saveAccountAlias(aliasForm);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['set_account_alias', { accountId: 'a1', alias: '  北航研究生  ' }]]);
+  assert.equal(ctx.S.accounts[0].alias, '北航研究生');
+  assert.equal(ctx.S.accounts[0].name, 'Jarvis Li');
+  assert.equal(aliasForm.dataset.savedAlias, '北航研究生');
+  assert.equal(aliasInput.value, '北航研究生');
+  assert.equal(aliasForm.dataset.dirty, 'false');
+  assert.equal(badge.hidden, true);
+  assert.equal(statusEl.hidden, false);
+  assert.equal(statusEl.textContent, '别名已保存');
+
+  // CSS contract: .acct-tag max-width bumped to 88px while .row stays 66px
+  const styleCss = readUi('style.css');
+  assert.match(styleCss, /\.acct-tag,\s*\.row\s+\.acct-tag\s*\{[^}]*max-width:\s*88px/);
+  assert.match(styleCss, /\.alias-form[\s\S]*?\.alias-input-row/);
+});
+
+test('mock.js set_account_alias normalizes whitespace/control chars, enforces 24-code-point cap, and clears cleanly', async () => {
+  const mockCtx = vm.createContext({
+    window: {},
+    location: { search: '' },
+    document: {},
+    setTimeout: (fn) => { fn(); },
+    structuredClone,
+  });
+  vm.runInContext(readUi('mock.js'), mockCtx);
+  const invoke = mockCtx.window.__TAURI__.core.invoke;
+
+  // Normalization: \r\n\t -> space, control chars stripped, whitespace collapsed & trimmed
+  const saved = await invoke('set_account_alias', { accountId: 'a1', alias: '  北航\t\r\n\u0007研究生   邮箱  ' });
+  assert.equal(saved.alias, '北航 研究生 邮箱');
+  assert.equal(saved.name, 'Jarvis Li', 'set_account_alias must never mutate outgoing SMTP From name');
+  // Returned account must be a copy
+  saved.alias = 'mutated-copy';
+  const snap = await invoke('snapshot');
+  assert.equal(snap.accounts.find((a) => a.id === 'a1').alias, '北航 研究生 邮箱');
+
+  // Exact 24 Unicode code points (including astral emoji) succeeds
+  const twentyFourEmoji = '😀'.repeat(24);
+  const emojiSaved = await invoke('set_account_alias', { accountId: 'a1', alias: twentyFourEmoji });
+  assert.equal(emojiSaved.alias, twentyFourEmoji);
+
+  // > 24 code points rejected with exact message
+  await assert.rejects(
+    () => invoke('set_account_alias', { accountId: 'a1', alias: 'a'.repeat(25) }),
+    /邮箱别名最多 24 个字符/,
+  );
+  await assert.rejects(
+    () => invoke('set_account_alias', { accountId: 'a1', alias: '😀'.repeat(25) }),
+    /邮箱别名最多 24 个字符/,
+  );
+
+  // Clearing with whitespace / empty resets to ""
+  const cleared = await invoke('set_account_alias', { accountId: 'a1', alias: '  \t\n  ' });
+  assert.equal(cleared.alias, '');
+  assert.equal((await invoke('snapshot')).accounts.find((a) => a.id === 'a1').alias, '');
+
+  // Unknown account rejected
+  await assert.rejects(() => invoke('set_account_alias', { accountId: 'missing', alias: '测试' }));
 });

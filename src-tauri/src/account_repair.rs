@@ -531,6 +531,7 @@ mod tests {
     fn original() -> config::Account {
         serde_json::from_value(serde_json::json!({
             "id":"a", "kind":"custom", "email":"demo@example.test", "name":"Demo",
+            "alias":"工作主力",
             "imapHost":"imap.example.test", "imapPort":993,
             "smtpHost":"smtp.example.test", "smtpPort":465,
             "signature":"Keep signature", "archiveDirs":["/old-export"]
@@ -576,6 +577,7 @@ mod tests {
         assert_eq!(new.id, old.id);
         assert_eq!(new.receive_epoch, 1);
         assert_eq!(new.connection_revision, 2);
+        assert_eq!(new.alias, old.alias);
         assert_eq!(new.signature, old.signature);
         assert_eq!(new.archive_dirs, old.archive_dirs);
         assert_eq!(new.smtp_port, 587);
@@ -606,6 +608,7 @@ mod tests {
         );
         assert!(new.previous_archive_dirs.contains(&"/old-export".into()));
         assert!(new.previous_archive_dirs.contains(&"/auto-export".into()));
+        assert_eq!(new.alias, old.alias);
         assert_eq!(new.signature, old.signature);
     }
 
@@ -773,8 +776,10 @@ mod tests {
             store
                 .set_signature("a", "Updated separately".into())
                 .unwrap();
+            store.set_account_alias("a", "单独更新别名".into()).unwrap();
             store.recover_account_updates(&secrets).unwrap();
             assert_eq!(store.get("a").unwrap().signature, "Updated separately");
+            assert_eq!(store.get("a").unwrap().alias, "单独更新别名");
             assert_eq!(store.get("a").unwrap().smtp_port, 587);
             assert_eq!(secrets.load("a").unwrap().as_deref(), Some("new-secret"));
         }
@@ -972,6 +977,7 @@ mod tests {
         assert_eq!(acct1.connection_revision, 2);
         assert_eq!(acct1.receive_epoch, 1);
         assert_eq!(acct1.archive_dirs, old.archive_dirs);
+        assert_eq!(acct1.alias, old.alias);
         assert_eq!(acct1.signature, old.signature);
         assert!(acct1.proxy.enabled);
         assert!(acct1.proxy.has_password);
@@ -1081,13 +1087,17 @@ mod tests {
                     .unwrap();
             }
 
-            // 中断后单独修改签名，恢复时不能覆盖签名，且必须完整恢复 proxy 与代理密码
+            // 中断后单独修改签名与别名，恢复时不能覆盖，且必须完整恢复 proxy 与代理密码
             store
                 .set_signature("a", "Separate signature".into())
+                .unwrap();
+            store
+                .set_account_alias("a", "恢复后保留别名".into())
                 .unwrap();
             store.recover_account_updates(&cred_store).unwrap();
             let recovered = store.get("a").unwrap();
             assert_eq!(recovered.signature, "Separate signature");
+            assert_eq!(recovered.alias, "恢复后保留别名");
             assert_eq!(recovered.receive_epoch, 1);
             assert!(recovered.proxy.enabled);
             assert_eq!(recovered.proxy.kind, config::ProxyKind::Socks5);

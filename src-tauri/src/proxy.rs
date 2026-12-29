@@ -1010,6 +1010,7 @@ mod tests {
             kind: "custom".into(),
             email: "alice@example.test".into(),
             name: "Alice".into(),
+            alias: String::new(),
             signature: String::new(),
             auto_download: Default::default(),
             body_cache: Default::default(),

@@ -970,6 +970,7 @@ mod tests {
             kind: kind.into(),
             email: email.into(),
             name: id.into(),
+            alias: String::new(),
             signature: String::new(),
             auto_download: Default::default(),
             body_cache: Default::default(),
