@@ -232,6 +232,9 @@ pub struct Account {
     pub email: String,
     /// 发信时显示的名字
     pub name: String,
+    /// 用户自定义的展示别名（仅用于列表标签与侧栏展示，不影响发信人姓名）。
+    #[serde(default)]
+    pub alias: String,
     /// 新邮件、回复和转发时由编辑器插入的可编辑纯文本签名。
     #[serde(default)]
     pub signature: String,
@@ -265,6 +268,39 @@ pub struct Account {
 
 pub(crate) fn initial_revision() -> u64 {
     1
+}
+
+/// 账号自定义别名的最大 Unicode 字符数。
+pub const MAX_ACCOUNT_ALIAS_CHARS: usize = 24;
+
+/// 规范化账号别名：将 `\r`/`\n`/`\t` 转为空格，移除其余控制字符，折叠连续空白并裁剪首尾；
+/// 允许空字符串（表示恢复默认显示），最多 24 个字符。
+pub fn normalize_account_alias(raw: &str) -> Result<String> {
+    let mut normalized = String::with_capacity(raw.len());
+    let mut pending_space = false;
+    for c in raw.chars() {
+        if matches!(c, '\r' | '\n' | '\t') {
+            if !normalized.is_empty() {
+                pending_space = true;
+            }
+        } else if c.is_control() {
+            continue;
+        } else if c.is_whitespace() {
+            if !normalized.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                normalized.push(' ');
+                pending_space = false;
+            }
+            normalized.push(c);
+        }
+    }
+    if normalized.chars().count() > MAX_ACCOUNT_ALIAS_CHARS {
+        bail!("邮箱别名最多 24 个字符");
+    }
+    Ok(normalized)
 }
 
 /// 目录路径比较用：去掉首尾空白和末尾的分隔符（根目录除外）
@@ -340,6 +376,8 @@ pub struct NewAccount {
     pub password: String,
     #[serde(default)]
     pub name: String,
+    #[serde(default)]
+    pub alias: Option<String>,
     pub receive_protocol: Option<ReceiveProtocol>,
     pub pop3_host: Option<String>,
     pub pop3_port: Option<u16>,
@@ -430,6 +468,10 @@ impl NewAccount {
             "" => email.split('@').next().unwrap_or(&email).to_string(),
             n => n.to_string(),
         };
+        let alias = match self.alias.as_deref() {
+            Some(raw) => normalize_account_alias(raw)?,
+            None => String::new(),
+        };
         let acct = Account {
             id,
             receive_epoch: 1,
@@ -438,6 +480,7 @@ impl NewAccount {
             kind: self.kind,
             email,
             name,
+            alias,
             signature: String::new(),
             auto_download: Default::default(),
             body_cache: Default::default(),
@@ -812,6 +855,22 @@ impl Store {
         if let Err(error) = self.save() {
             self.accounts[index].signature = previous;
             return Err(error.context("保存签名失败"));
+        }
+        Ok(self.accounts[index].clone())
+    }
+
+    /// 保存指定账号的展示别名；空值表示恢复默认显示，落盘失败时恢复原来的内存值。
+    pub fn set_account_alias(&mut self, id: &str, alias: String) -> Result<Account> {
+        let alias = normalize_account_alias(&alias)?;
+        let index = self
+            .accounts
+            .iter()
+            .position(|a| a.id == id)
+            .ok_or_else(|| anyhow!("账号不存在"))?;
+        let previous = std::mem::replace(&mut self.accounts[index].alias, alias);
+        if let Err(error) = self.save() {
+            self.accounts[index].alias = previous;
+            return Err(error.context("保存邮箱别名失败"));
         }
         Ok(self.accounts[index].clone())
     }
@@ -1539,6 +1598,7 @@ mod tests {
         fs::remove_dir(dir.path().join("accounts.json.tmp")).unwrap();
 
         let mut a1 = credential_account("a1", "one@example.test");
+        a1.alias = "主力邮箱".into();
         a1.signature = "签名一".into();
         a1.connection_revision = 4;
         a1.receive_epoch = 2;
@@ -1588,7 +1648,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["a3", "a1", "a2"]
         );
-        // 重排不得篡改任何账号字段（签名、修订号、代次、代理等）。
+        // 重排不得篡改任何账号字段（别名、签名、修订号、代次、代理等）。
+        assert_eq!(reloaded.accounts[1].alias, a1.alias);
         assert_eq!(reloaded.accounts[1].signature, a1.signature);
         assert_eq!(
             reloaded.accounts[1].connection_revision,
@@ -1674,5 +1735,178 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["a1", "a2"]
         );
+    }
+
+    #[test]
+    fn normalize_account_alias_strips_controls_collapses_whitespace_and_enforces_limit() {
+        assert_eq!(normalize_account_alias("").unwrap(), "");
+        assert_eq!(
+            normalize_account_alias("  \r\n\t\u{3000}\u{00A0}  ").unwrap(),
+            ""
+        );
+        assert_eq!(
+            normalize_account_alias("\u{0000}\u{0007}\u{001B}\u{007F}\u{0085}").unwrap(),
+            ""
+        );
+        assert_eq!(
+            normalize_account_alias("  北航\t\r\n研究生\u{3000}\u{00A0}邮箱  ").unwrap(),
+            "北航 研究生 邮箱"
+        );
+        assert_eq!(
+            normalize_account_alias("Work\u{0000}\u{0007}Mail\u{001B}  Box").unwrap(),
+            "WorkMail Box"
+        );
+
+        let exact_ascii = "a".repeat(24);
+        assert_eq!(
+            normalize_account_alias(&format!("  {exact_ascii}\t\n")).unwrap(),
+            exact_ascii
+        );
+        let exact_cjk = "北".repeat(24);
+        assert_eq!(normalize_account_alias(&exact_cjk).unwrap(), exact_cjk);
+
+        let too_long_ascii = "a".repeat(25);
+        let err_ascii = normalize_account_alias(&too_long_ascii).unwrap_err();
+        assert!(format!("{err_ascii:#}").contains("邮箱别名最多 24 个字符"));
+
+        let too_long_cjk = "北".repeat(25);
+        let err_cjk = normalize_account_alias(&too_long_cjk).unwrap_err();
+        assert!(format!("{err_cjk:#}").contains("邮箱别名最多 24 个字符"));
+    }
+
+    #[test]
+    fn old_accounts_load_with_empty_alias_and_persist_normalized_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("accounts.json"), format!("[{OLD_ACCOUNT}]")).unwrap();
+        let mut store = Store::load(dir.path().to_path_buf()).unwrap();
+        assert_eq!(store.get("test").unwrap().alias, "");
+
+        let updated = store
+            .set_account_alias("test", "  北航\t\n研究生  ".into())
+            .unwrap();
+        assert_eq!(updated.alias, "北航 研究生");
+        assert_eq!(updated.name, "测试");
+        assert_eq!(updated.email, "test@example.com");
+        assert_eq!(updated.imap_host, "imap.example.com");
+        let saved_json = fs::read_to_string(dir.path().join("accounts.json")).unwrap();
+        assert!(
+            saved_json.contains(r#""alias":"北航 研究生""#)
+                || saved_json.contains(r#""alias": "北航 研究生""#)
+        );
+        assert_eq!(
+            Store::load(dir.path().to_path_buf())
+                .unwrap()
+                .get("test")
+                .unwrap()
+                .alias,
+            "北航 研究生"
+        );
+
+        let ascii = store
+            .set_account_alias("test", "  Work\u{0000}  Gmail  ".into())
+            .unwrap();
+        assert_eq!(ascii.alias, "Work Gmail");
+
+        // 超长（ASCII 与中文）均报错且不修改内存与磁盘上已有别名
+        for too_long in ["x".repeat(25), "邮".repeat(25)] {
+            let err = store.set_account_alias("test", too_long).err().unwrap();
+            assert!(format!("{err:#}").contains("邮箱别名最多 24 个字符"));
+        }
+        assert_eq!(store.get("test").unwrap().alias, "Work Gmail");
+        assert_eq!(
+            Store::load(dir.path().to_path_buf())
+                .unwrap()
+                .get("test")
+                .unwrap()
+                .alias,
+            "Work Gmail"
+        );
+
+        // 传空字符串或纯空白恢复默认空别名
+        let cleared = store.set_account_alias("test", String::new()).unwrap();
+        assert_eq!(cleared.alias, "");
+        store.set_account_alias("test", "临时".into()).unwrap();
+        let cleared_ws = store
+            .set_account_alias("test", "  \t\r\n  ".into())
+            .unwrap();
+        assert_eq!(cleared_ws.alias, "");
+        assert_eq!(
+            Store::load(dir.path().to_path_buf())
+                .unwrap()
+                .get("test")
+                .unwrap()
+                .alias,
+            ""
+        );
+
+        // 账号不存在
+        let missing = store
+            .set_account_alias("missing", "新别名".into())
+            .err()
+            .unwrap();
+        assert!(format!("{missing:#}").contains("账号不存在"));
+    }
+
+    #[test]
+    fn failed_account_alias_write_restores_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load(dir.path().to_path_buf()).unwrap();
+        store
+            .accounts
+            .push(serde_json::from_str(OLD_ACCOUNT).unwrap());
+        store.set_account_alias("test", "原别名".into()).unwrap();
+
+        fs::create_dir(dir.path().join("accounts.json.tmp")).unwrap();
+        let err = store
+            .set_account_alias("test", "不能保存".into())
+            .err()
+            .unwrap();
+        assert!(format!("{err:#}").contains("保存邮箱别名失败"));
+        assert_eq!(store.get("test").unwrap().alias, "原别名");
+        assert_eq!(
+            Store::load(dir.path().to_path_buf())
+                .unwrap()
+                .get("test")
+                .unwrap()
+                .alias,
+            "原别名"
+        );
+        let missing = store
+            .set_account_alias("missing", "别名".into())
+            .err()
+            .unwrap();
+        assert!(format!("{missing:#}").contains("账号不存在"));
+    }
+
+    #[test]
+    fn new_account_alias_is_optional_and_normalized() {
+        let legacy: NewAccount = serde_json::from_value(serde_json::json!({
+            "kind": "qq",
+            "email": "legacy@qq.com",
+            "password": "secret"
+        }))
+        .unwrap();
+        let (acct, _) = legacy.into_account("a-legacy".into()).unwrap();
+        assert_eq!(acct.alias, "");
+
+        let with_alias: NewAccount = serde_json::from_value(serde_json::json!({
+            "kind": "qq",
+            "email": "aliased@qq.com",
+            "password": "secret",
+            "alias": "  公司\t主号  "
+        }))
+        .unwrap();
+        let (acct, _) = with_alias.into_account("a-aliased".into()).unwrap();
+        assert_eq!(acct.alias, "公司 主号");
+
+        let too_long: NewAccount = serde_json::from_value(serde_json::json!({
+            "kind": "qq",
+            "email": "long@qq.com",
+            "password": "secret",
+            "alias": "长".repeat(25)
+        }))
+        .unwrap();
+        let err = too_long.into_account("a-long".into()).err().unwrap();
+        assert!(format!("{err:#}").contains("邮箱别名最多 24 个字符"));
     }
 }

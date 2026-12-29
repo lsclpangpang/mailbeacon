@@ -1070,6 +1070,7 @@ mod tests {
             kind: "qq".into(),
             email: "me@qq.com".into(),
             name: "我".into(),
+            alias: String::new(),
             signature: String::new(),
             auto_download: Default::default(),
             body_cache: Default::default(),

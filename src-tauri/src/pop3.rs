@@ -1503,6 +1503,7 @@ mod tests {
             kind: "custom".into(),
             email: "me@localhost".into(),
             name: "测试".into(),
+            alias: String::new(),
             signature: String::new(),
             auto_download: Default::default(),
             body_cache: Default::default(),

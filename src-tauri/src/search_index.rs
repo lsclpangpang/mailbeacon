@@ -3060,6 +3060,7 @@ mod tests {
             kind: "custom".into(),
             email,
             name: String::new(),
+            alias: String::new(),
             signature: String::new(),
             auto_download: Default::default(),
             body_cache: Default::default(),

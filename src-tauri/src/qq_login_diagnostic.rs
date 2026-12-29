@@ -41,6 +41,7 @@ async fn qq_login_diagnostic() {
         email: credentials.email,
         password: credentials.password,
         name: "diagnostic".into(),
+        alias: None,
         receive_protocol: Some(crate::config::ReceiveProtocol::Imap),
         pop3_host: None,
         pop3_port: None,

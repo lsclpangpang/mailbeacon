@@ -3,8 +3,8 @@
   const now = Date.now();
   const H = 3600e3;
   const accounts = [
-    { id: "a1", kind: "gmail", email: "jarvis@gmail.com", name: "Jarvis Li", signature: "Jarvis Li\nProduct · MailBeacon", receiveEpoch: 1, connectionRevision: 1, imapHost: "imap.example.test", imapPort: 993, smtpHost: "smtp.example.test", smtpPort: 465 },
-    { id: "a2", kind: "exmail", email: "li@company.com", name: "李嘉文", signature: "李嘉文 | 市场部", receiveEpoch: 1, connectionRevision: 1, imapHost: "imap.example.test", imapPort: 993, smtpHost: "smtp.example.test", smtpPort: 465 },
+    { id: "a1", kind: "gmail", email: "jarvis@gmail.com", name: "Jarvis Li", alias: "", signature: "Jarvis Li\nProduct · MailBeacon", receiveEpoch: 1, connectionRevision: 1, imapHost: "imap.example.test", imapPort: 993, smtpHost: "smtp.example.test", smtpPort: 465 },
+    { id: "a2", kind: "exmail", email: "li@company.com", name: "李嘉文", alias: "", signature: "李嘉文 | 市场部", receiveEpoch: 1, connectionRevision: 1, imapHost: "imap.example.test", imapPort: 993, smtpHost: "smtp.example.test", smtpPort: 465 },
   ];
   const fieldKeys = ["subject", "sender", "recipient", "body"];
   const emptyFieldKeywords = () => Object.fromEntries(fieldKeys.map(key => [key, []]));
@@ -20,6 +20,16 @@
       if (!seen.has(key)) { seen.add(key); normalized.push(keyword); }
     }
     if (normalized.length > 100) throw "最多可设置 100 个关键词";
+    return normalized;
+  };
+  const normalizeMockAlias = (raw) => {
+    if (raw != null && typeof raw !== "string") throw "邮箱别名必须是文本";
+    const normalized = String(raw ?? "")
+      .replace(/[\r\n\t]/g, " ")
+      .replace(/[\u0000-\u001f\u007f-\u009f]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if ([...normalized].length > 24) throw "邮箱别名最多 24 个字符";
     return normalized;
   };
   const defaultProxy = () => ({ enabled: false, kind: "socks5", host: "", port: 0, username: "", hasPassword: false });
@@ -689,6 +699,11 @@
       a.signature = signature;
       return a;
     },
+    set_account_alias: ({ accountId, alias }) => {
+      const a = accountFor(accountId);
+      a.alias = normalizeMockAlias(alias);
+      return { ...a, proxy: a.proxy ? { ...a.proxy } : undefined };
+    },
     choose_download_directory: () => {
       if (location.search.includes("directory-error")) throw "无法打开文件夹选择器";
       return location.search.includes("directory-cancel") ? null : "/Users/me/Documents/邮件归档";
@@ -932,6 +947,7 @@
         kind: input.kind || "custom",
         email: String(input.email || "").trim(),
         name: String(input.name || "").trim() || String(input.email || "").trim(),
+        alias: "",
         signature: "",
         receiveProtocol: input.receiveProtocol === "pop3" ? "pop3" : "imap",
         receiveEpoch: 1,

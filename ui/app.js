@@ -744,8 +744,44 @@ const initial = (s) => (String(s || "?").trim()[0] || "?").toUpperCase();
 const avatar = (label, seed, cls = "") => `<div class="avatar ${cls}" style="--av:${colorOf(seed)}">${esc(initial(label))}</div>`;
 
 const PROVIDER_SHORT_LABELS = { gmail: "Gmail", exmail: "企业邮", qq: "QQ", 163: "163", 126: "126" };
+const ACCOUNT_ALIAS_MAX = 24;
+function normalizeAccountAlias(raw) {
+  return String(raw ?? "")
+    .replace(/[\r\n\t]/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+function accountAlias(a) {
+  return normalizeAccountAlias(a?.alias);
+}
+function accountDisplayName(a) {
+  return accountAlias(a) || String(a?.name || "").trim() || String(a?.email || "").trim() || "";
+}
+function accountOptionLabel(a) {
+  if (!a) return "";
+  const alias = accountAlias(a);
+  return alias ? `${alias} · ${a.email}` : a.email;
+}
+function composeFromOptionHtml(acc, selected = false) {
+  const alias = accountAlias(acc);
+  const label = alias ? `${alias} <${acc.email}>` : `${acc.name} <${acc.email}>`;
+  return `<option value="${esc(acc.id)}"${selected ? " selected" : ""}>${esc(label)}</option>`;
+}
+function accountTagTitle(a) {
+  if (!a) return "";
+  const alias = accountAlias(a);
+  return alias ? `${alias} · ${a.email}` : (a.email || "");
+}
+function settingsAccountTitleHtml(a) {
+  if (!a) return "";
+  const alias = accountAlias(a);
+  return alias ? `${esc(alias)} <span class="acct-row-email">${esc(a.email)}</span>` : esc(a.email);
+}
 function accountShortLabel(a) {
   if (!a) return "";
+  const alias = accountAlias(a);
+  if (alias) return alias;
   const sameKindCount = S.accounts.filter((x) => x.kind === a.kind).length;
   const providerLabel = PROVIDER_SHORT_LABELS[a.kind];
   if (providerLabel && sameKindCount <= 1) return providerLabel;
@@ -2279,7 +2315,7 @@ function searchChipOptions() {
     defaultScope: defaultSearchScope(),
     includeExcluded: S.searchIncludeExcluded,
     lockedScope: !!S.activeSavedView,
-    accountLabel: S.acct !== "all" ? account(S.acct)?.email : "",
+    accountLabel: S.acct !== "all" ? (accountAlias(account(S.acct)) || account(S.acct)?.email || "") : "",
   };
 }
 
@@ -3561,11 +3597,13 @@ function accountStatusIconHtml(accountId) {
 
 function accountNavTitle(acct) {
   if (!acct) return "";
+  const alias = accountAlias(acct);
+  const head = alias ? `${alias} · ${acct.email}` : acct.email;
   const l = S.live[acct.id];
   const detail = String(l?.detail || "").trim();
-  if (l?.state === "error") return `${acct.email}\n登录失败${detail ? `：${detail}` : ""}`;
-  if (l?.state === "offline") return `${acct.email}\n未连接（正在重试）${detail ? `：${detail}` : ""}`;
-  return acct.email;
+  if (l?.state === "error") return `${head}\n登录失败${detail ? `：${detail}` : ""}`;
+  if (l?.state === "offline") return `${head}\n未连接（正在重试）${detail ? `：${detail}` : ""}`;
+  return head;
 }
 
 function createFolderTargetAccount() {
@@ -3755,7 +3793,7 @@ function buildSidebarHtml() {
   const a = account(S.acct);
   const card = all
     ? `${accountBadge(null)}<div class="meta"><div class="name">所有账户</div><div class="mail">${S.accounts.length} 个邮箱</div></div>`
-    : `${accountBadge(a)}<div class="meta"><div class="name">${esc(a.name)}</div><div class="mail">${esc(a.email)}</div></div>`;
+    : `${accountBadge(a)}<div class="meta"><div class="name">${esc(accountAlias(a) || a.name)}</div><div class="mail">${esc(a.email)}</div></div>`;
 
   const unread = all
     ? S.accounts.reduce((n, x) => n + (S.live[x.id]?.unread || 0), 0)
@@ -3853,7 +3891,7 @@ function buildSidebarHtml() {
 
   if (all) {
     const accountsBody = S.accounts.map((x) =>
-      `<button class="nav-item account-nav" data-switch="${esc(x.id)}" title="${esc(accountNavTitle(x))}">${accountBadge(x, "sm")}<span class="label">${esc(x.email)}</span>${accountStatusIconHtml(x.id)}${S.live[x.id]?.unread ? `<span class="count">${S.live[x.id].unread}</span>` : ""}</button>`).join("");
+      `<button class="nav-item account-nav" data-switch="${esc(x.id)}" title="${esc(accountNavTitle(x))}">${accountBadge(x, "sm")}<span class="label">${esc(accountAlias(x) || x.email)}</span>${accountStatusIconHtml(x.id)}${S.live[x.id]?.unread ? `<span class="count">${S.live[x.id].unread}</span>` : ""}</button>`).join("");
     accountsSectionHtml = renderSideSection({
       key: "accounts",
       title: "邮箱",
@@ -4421,7 +4459,7 @@ function rowActionsHtml(m, g, unread, flagged = !!g?.flagged, pendingFlag = null
 }
 
 function rowDateInnerHtml(m, g, { snooze, pendingFlag, displayFlagged, multi, rowAcct }) {
-  return `${snooze ? `<span class="snooze-badge" title="稍后处理：${esc(fmtDate(snooze.dueAt,true))}" aria-label="稍后处理：${esc(fmtDate(snooze.dueAt,true))}">◷ ${esc(fmtDate(snooze.dueAt))}</span>` : ""}${pendingFlag ? `<span class="flag-saving" role="status" aria-label="${flagProgressLabel(pendingFlag)}" title="${flagProgressLabel(pendingFlag)}">${icon("refresh")}</span>` : ""}${displayFlagged ? icon("star", "star") : ""}${g.attachment ? icon("clip") : ""}${multi ? `<span class="acct-tag" title="${esc(rowAcct?.email || "")}"><span class="acct-dot" style="background:${accountColor(rowAcct)}"></span><span class="acct-tag-text">${esc(accountShortLabel(rowAcct))}</span></span>` : ""}${esc(fmtDate(m.date))}`;
+  return `${snooze ? `<span class="snooze-badge" title="稍后处理：${esc(fmtDate(snooze.dueAt,true))}" aria-label="稍后处理：${esc(fmtDate(snooze.dueAt,true))}">◷ ${esc(fmtDate(snooze.dueAt))}</span>` : ""}${pendingFlag ? `<span class="flag-saving" role="status" aria-label="${flagProgressLabel(pendingFlag)}" title="${flagProgressLabel(pendingFlag)}">${icon("refresh")}</span>` : ""}${displayFlagged ? icon("star", "star") : ""}${g.attachment ? icon("clip") : ""}${multi ? `<span class="acct-tag" title="${esc(accountTagTitle(rowAcct))}"><span class="acct-dot" style="background:${accountColor(rowAcct)}"></span><span class="acct-tag-text">${esc(accountShortLabel(rowAcct))}</span></span>` : ""}${esc(fmtDate(m.date))}`;
 }
 
 function rowViewModel(g, grouped, multi) {
@@ -4496,7 +4534,7 @@ function computeListRowMeta(units, start, end, grouped, multi) {
       pendingFlag ? `${pendingFlag.action}:${pendingFlag.value}` : "",
       displayFlagged ? 1 : 0,
       g.attachment ? 1 : 0,
-      multi ? `${rowAcct?.id || ""}:${rowAcct?.email || ""}:${accountColor(rowAcct)}:${accountShortLabel(rowAcct)}` : "",
+      multi ? `${rowAcct?.id || ""}:${rowAcct?.email || ""}:${accountAlias(rowAcct)}:${accountColor(rowAcct)}:${accountShortLabel(rowAcct)}` : "",
       dateText,
     ].join("\x1f");
     dateSigs.push(dateSig);
@@ -4506,7 +4544,7 @@ function computeListRowMeta(units, start, end, grouped, multi) {
       + `\x1f${sel ? 1 : 0}\x1f${checked}\x1f${isMoving ? 1 : 0}\x1f${readOnly ? 1 : 0}\x1f${transientSyncing ? 1 : 0}`
       + `\x1f${pendingFlag ? `${pendingFlag.action}:${pendingFlag.value}` : ""}`
       + `\x1f${snooze ? snooze.dueAt : ""}`
-      + `\x1f${who}\x1f${m.subject || ""}\x1f${m.date || 0}\x1f${dateText}\x1f${prev}`,
+      + `\x1f${who}\x1f${m.subject || ""}\x1f${m.date || 0}\x1f${dateSig}\x1f${prev}`,
     );
   }
   return { rowSigs, dateSigs };
@@ -4841,10 +4879,15 @@ function renderList() {
   const activeAccountIds = (S.acct === "all" || (S.searching && S.searchScope === "all") || S.activeSavedView)
     ? S.accounts.map(a => a.id)
     : [S.acct];
+  const accountsStructSig = activeAccountIds.map((id) => {
+    const a = account(id);
+    const flds = S.folders[id] || [];
+    return `${id}:${a?.receiveProtocol || ""}:${flds.length}:${folderByRole(id, "archive")?.path || ""}:${folderByRole(id, "all")?.path || ""}:${folderByRole(id, "trash")?.path || ""}`;
+  }).join(",");
   const accountsSig = activeAccountIds.map((id) => {
     const a = account(id);
     const flds = S.folders[id] || [];
-    return `${id}:${a?.email || ""}:${a?.name || ""}:${a?.kind || ""}:${a?.receiveProtocol || ""}:${flds.length}:${folderByRole(id, "archive")?.path || ""}:${folderByRole(id, "all")?.path || ""}:${folderByRole(id, "trash")?.path || ""}`;
+    return `${id}:${a?.email || ""}:${a?.name || ""}:${a?.alias || ""}:${a?.kind || ""}:${a?.receiveProtocol || ""}:${flds.length}:${folderByRole(id, "archive")?.path || ""}:${folderByRole(id, "all")?.path || ""}:${folderByRole(id, "trash")?.path || ""}`;
   }).join(",");
   const unreadSummaryCount = S.folder === "INBOX" && !isSearchActive && !S.activeSavedView
     ? (S.acct === "all"
@@ -4869,7 +4912,7 @@ function renderList() {
     canMore ? 1 : 0,
     hasMoreSearch ? 1 : 0,
     hasMoreSaved ? 1 : 0,
-    accountsSig,
+    accountsStructSig,
     searchControlsHtml,
     searchNoticeHtml,
     singleAcctStatusHtml,
@@ -4877,6 +4920,7 @@ function renderList() {
   ].join("\x1d");
   const headSig = [
     structHeadSig,
+    accountsSig,
     unreadMeta,
     S.checking ? 1 : 0,
     loading ? 1 : 0,
@@ -8494,10 +8538,12 @@ function openSendRecords() {
   });
 }
 
+const SETTINGS_SUBFORM_SELECTOR = ".alias-form, .signature-form, .body-cache-form, .auto-download-form, .account-repair-form";
+
 function hasDirtySettingsForms() {
   const overlay = $("#overlay");
   if (!overlay || typeof overlay.querySelectorAll !== "function") return false;
-  return !![...overlay.querySelectorAll(".signature-form, .body-cache-form, .auto-download-form, .account-repair-form")]
+  return !![...overlay.querySelectorAll(SETTINGS_SUBFORM_SELECTOR)]
     .some((form) => form.dataset?.dirty === "true");
 }
 
@@ -8522,7 +8568,7 @@ function requestOverlayClose() {
         $('[data-action="settings-stay"]', confirmBox)?.focus();
       } else {
         confirmBox.hidden = true;
-        const dirtyForm = [...(overlay.querySelectorAll?.(".signature-form, .body-cache-form, .auto-download-form, .account-repair-form") || [])]
+        const dirtyForm = [...(overlay.querySelectorAll?.(SETTINGS_SUBFORM_SELECTOR) || [])]
           .find((form) => form.dataset?.dirty === "true");
         const restoreTarget = dirtyForm?.querySelector?.("textarea, input:not([type='hidden']):not(:disabled), select:not(:disabled), button:not(:disabled)")
           || overlay.querySelector?.('.sheet [data-action="overlay-close"]')
@@ -8580,7 +8626,12 @@ function showMenu(anchor, entries, point = null) {
     menu.id = `action-menu-${depth}`;
     menu.innerHTML = items.map((e, i) => {
       if (e === "-") return '<div class="sep" role="separator"></div>';
-      if (e.account !== undefined) return `<button role="menuitemradio" aria-checked="${!!e.check}" class="account-choice ${e.check ? "is-selected" : ""}" tabindex="-1" data-mi="${i}" title="${esc(e.account ? accountNavTitle(e.account) : e.label)}">${accountBadge(e.account, "sm")}<span class="account-choice-label">${esc(e.label)}</span>${e.account ? accountStatusIconHtml(e.account.id) : ""}<span class="check" aria-hidden="true">${e.check ? icon("check") : ""}</span></button>`;
+      if (e.account !== undefined) {
+        const textHtml = e.sublabel
+          ? `<span class="account-choice-text"><span class="account-choice-label">${esc(e.label)}</span><span class="account-choice-mail">${esc(e.sublabel)}</span></span>`
+          : `<span class="account-choice-label">${esc(e.label)}</span>`;
+        return `<button role="menuitemradio" aria-checked="${!!e.check}" class="account-choice ${e.check ? "is-selected" : ""}" tabindex="-1" data-mi="${i}" title="${esc(e.account ? accountNavTitle(e.account) : e.label)}">${accountBadge(e.account, "sm")}${textHtml}${e.account ? accountStatusIconHtml(e.account.id) : ""}<span class="check" aria-hidden="true">${e.check ? icon("check") : ""}</span></button>`;
+      }
       const children = !!e.children?.length;
       const image = safeAppIcon(e.image);
       const glyph = e.icon === "app" && !children
@@ -8932,7 +8983,10 @@ function rowSelection(row) {
 function accountMenu(anchor) {
   const entries = [];
   if (S.accounts.length > 1) entries.push({ label: "所有账户", account: null, check: S.acct === "all", run: () => go("INBOX", "all") });
-  for (const a of S.accounts) entries.push({ label: a.email, account: a, check: S.acct === a.id, run: () => go("INBOX", a.id) });
+  for (const a of S.accounts) {
+    const alias = accountAlias(a);
+    entries.push({ label: alias || a.email, sublabel: alias ? a.email : "", account: a, check: S.acct === a.id, run: () => go("INBOX", a.id) });
+  }
   entries.push("-", { label: "添加邮箱…", icon: "plus", run: () => openSettings(true) });
   showMenu(anchor, entries);
 }
@@ -8957,7 +9011,7 @@ function openCreateFolder(source = null, preferredAccount = null) {
     <div class="sheet-head"><h3 id="folder-title">${moving ? "新建文件夹并移动邮件" : "新建文件夹"}</h3><button class="icon-btn" data-action="overlay-close" aria-label="关闭">${icon("x")}</button></div>
     <form id="folder-form" class="folder-form">
       <label for="folder-account">邮箱</label>
-      <select id="folder-account" ${moving || imapAccounts.length === 1 ? "disabled" : ""}>${imapAccounts.map((a) => `<option value="${esc(a.id)}" ${a.id === selectedAccount ? "selected" : ""}>${esc(a.email)}</option>`).join("")}</select>
+      <select id="folder-account" ${moving || imapAccounts.length === 1 ? "disabled" : ""}>${imapAccounts.map((a) => `<option value="${esc(a.id)}" ${a.id === selectedAccount ? "selected" : ""}>${esc(accountOptionLabel(a))}</option>`).join("")}</select>
       <label for="folder-name">文件夹名称</label><input id="folder-name" placeholder="例如：工作资料" maxlength="255" required autocomplete="off">
       ${moving ? `<p class="hint">将移动「${esc(findMsg(moving)?.subject || "当前邮件")}」</p>` : ""}
       <p class="folder-error" role="alert" hidden></p>
@@ -9558,7 +9612,7 @@ function openCompose(d = {}) {
     <div class="sheet-head"><h3 id="compose-title">${esc(d.subject ? d.subject : "新邮件")}</h3><div class="compose-session-tools"><button class="secondary" data-action="compose-next" hidden>保存并开始另一封</button><button class="secondary" data-action="compose-expand" title="展开完整编辑器" hidden>展开</button><button class="icon-btn" data-action="compose-collapse" title="折叠写信" aria-label="折叠写信窗口">${icon("minus")}</button><button class="icon-btn" data-action="compose-close" title="关闭" aria-label="关闭写信窗口">${icon("x")}</button></div></div>
     <div class="compose-content">
     <div class="compose-inline-summary" hidden><span class="compose-inline-target"></span><button class="link" type="button" data-action="compose-toggle-headers">收件人 / 主题</button></div>
-    ${S.accounts.length > 1 ? `<div class="field"><label for="c-from">发件人</label><select id="c-from">${S.accounts.map((a) => `<option value="${esc(a.id)}" ${a.id === from ? "selected" : ""}>${esc(a.name)} &lt;${esc(a.email)}&gt;</option>`).join("")}</select></div>` : ""}
+    ${S.accounts.length > 1 ? `<div class="field"><label for="c-from">发件人</label><select id="c-from">${S.accounts.map((a) => composeFromOptionHtml(a, a.id === from)).join("")}</select></div>` : ""}
     <div class="field"><label>收件人</label><input id="c-to" value="${esc(d.to || "")}" spellcheck="false" autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="c-suggest" aria-expanded="false"><button class="link" data-action="pick-contacts" title="从通讯录选择">通讯录</button>${showCc ? "" : '<button class="link" data-action="show-cc">抄送 / 密送</button>'}</div>
     <div class="recipient-chips-box" data-recipient-chips="c-to" hidden></div>
     <div class="field cc-row" ${showCc ? "" : "hidden"}><label>抄送</label><input id="c-cc" value="${esc(d.cc || "")}" spellcheck="false" autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="c-suggest" aria-expanded="false"></div>
@@ -11627,11 +11681,12 @@ function openSettings(addOnly = false) {
       ${canReorder ? `<button class="account-drag-handle" type="button" data-account-drag="${esc(a.id)}" aria-label="${esc(dragAria)}" title="拖动调整顺序（聚焦后可用 ↑ ↓ 或 Home/End 移动）">${icon("grip")}</button>` : ""}
       <button class="settings-account-toggle" type="button" data-action="toggle-settings-account" aria-expanded="${expanded}" aria-controls="settings-account-details-${esc(a.id)}">
         ${accountBadge(a)}
-        <span class="meta"><span class="n">${esc(a.email)}</span><span class="s${statusInfo.cls ? ` ${statusInfo.cls}` : ""}">${esc(statusInfo.text)}</span><span class="account-proxy-summary"${proxySummary ? "" : " hidden"}>${proxySummary ? `代理 · ${esc(proxySummary)}` : ""}</span><span class="account-bulk-summary" hidden></span></span>
+        <span class="meta"><span class="n">${settingsAccountTitleHtml(a)}</span><span class="s${statusInfo.cls ? ` ${statusInfo.cls}` : ""}">${esc(statusInfo.text)}</span><span class="account-proxy-summary"${proxySummary ? "" : " hidden"}>${proxySummary ? `代理 · ${esc(proxySummary)}` : ""}</span><span class="account-bulk-summary" hidden></span></span>
         ${icon("right", "account-disclosure")}
       </button>
       <button class="danger-link" data-remove="${esc(a.id)}">移除</button></div>
       <div class="settings-account-details" id="settings-account-details-${esc(a.id)}" ${expanded ? "" : "hidden"}>
+      ${accountAliasForm(a)}
       ${accountConnectionForm(a)}
       ${accountNotifySection(a)}
       <form class="signature-form" data-signature-account="${esc(a.id)}">
@@ -11821,7 +11876,7 @@ function syncOpenAccountSelectors() {
     const fromSel = $("#c-from", composeSheet);
     if (fromSel) {
       const keepVal = fromSel.value;
-      fromSel.innerHTML = S.accounts.map((acc) => `<option value="${esc(acc.id)}"${acc.id === keepVal ? " selected" : ""}>${esc(acc.name)} &lt;${esc(acc.email)}&gt;</option>`).join("");
+      fromSel.innerHTML = S.accounts.map((acc) => composeFromOptionHtml(acc, acc.id === keepVal)).join("");
       if (keepVal && S.accounts.some((acc) => acc.id === keepVal)) fromSel.value = keepVal;
       window.MailBeaconDropdown?.refresh(fromSel);
     }
@@ -11831,7 +11886,7 @@ function syncOpenAccountSelectors() {
     const keepVal = attachSel.value;
     const scopedAccounts = S.acct === "all" ? S.accounts : S.accounts.filter((a) => a.id === S.acct);
     const imapAccounts = scopedAccounts.filter((a) => a.receiveProtocol !== "pop3");
-    attachSel.innerHTML = `<option value="">全部当前账户</option>${imapAccounts.map((a) => `<option value="${esc(a.id)}"${a.id === keepVal ? " selected" : ""}>${esc(a.email)}</option>`).join("")}`;
+    attachSel.innerHTML = `<option value="">全部当前账户</option>${imapAccounts.map((a) => `<option value="${esc(a.id)}"${a.id === keepVal ? " selected" : ""}>${esc(accountOptionLabel(a))}</option>`).join("")}`;
     attachSel.value = keepVal && imapAccounts.some((a) => a.id === keepVal) ? keepVal : "";
     window.MailBeaconDropdown?.refresh(attachSel);
   }
@@ -12281,7 +12336,7 @@ async function savePrefsChange(changes) {
 const R = () => window.MailBeaconRules;
 /** POP3 只有收件箱，规则移不了也标不了服务器上的状态。 */
 const rulesAccounts = () => S.accounts.filter((a) => a.receiveProtocol !== "pop3");
-const accountOptions = (selected) => rulesAccounts().map((a) => `<option value="${esc(a.id)}"${a.id === selected ? " selected" : ""}>${esc(a.email)}</option>`).join("");
+const accountOptions = (selected) => rulesAccounts().map((a) => `<option value="${esc(a.id)}"${a.id === selected ? " selected" : ""}>${esc(accountOptionLabel(a))}</option>`).join("");
 
 async function openRules({ draft = null } = {}) {
   setDrawerOpen(false);
@@ -12563,6 +12618,10 @@ function renderSettingsAccounts(accountId) {
     const expanded = S.settingsExpanded.get(id) === true;
     $(".settings-account-toggle", section).setAttribute("aria-expanded", String(expanded));
     $(".settings-account-details", section).hidden = !expanded;
+    const nameLine = $(".acct-row .meta .n", section);
+    if (nameLine && acct) {
+      nameLine.innerHTML = settingsAccountTitleHtml(acct);
+    }
     const statusLine = $(".acct-row .meta .s", section);
     if (statusLine && acct) {
       const statusInfo = formatSettingsAccountStatus(acct);
@@ -12735,6 +12794,82 @@ async function cancelBulkDownload(section) {
   } finally {
     S.bulkPending.delete(accountId);
     renderBulkDownloadStatus(accountId);
+  }
+}
+
+function accountAliasForm(a) {
+  const savedAlias = accountAlias(a);
+  const previewLabel = accountShortLabel(a);
+  const id = esc(a.id);
+  return `<form class="alias-form" data-alias-account="${id}" data-saved-alias="${esc(savedAlias)}">
+    <label for="alias-${id}">邮箱别名</label>
+    <div class="alias-input-row">
+      <input id="alias-${id}" name="alias" type="text" maxlength="${ACCOUNT_ALIAS_MAX}" placeholder="例如：北航、QQ、公司（留空自动显示）" value="${esc(savedAlias)}" autocomplete="off">
+      <span class="acct-tag alias-preview" aria-hidden="true"><span class="acct-dot" style="background:${accountColor(a)}"></span><span class="acct-tag-text">${esc(previewLabel)}</span></span>
+    </div>
+    <div class="alias-actions"><span class="hint">仅用于列表标签与侧栏展示，不影响发信人姓名；留空保存可恢复默认。</span><span class="unsaved-badge" hidden>更改尚未保存</span><button class="secondary" type="submit">保存别名</button></div>
+    <p class="alias-status" role="status" hidden></p>
+  </form>`;
+}
+
+function updateAliasFormPreviewAndDirty(form) {
+  if (!form) return;
+  const acct = account(form.dataset.aliasAccount);
+  const input = $('input[name="alias"]', form);
+  const normalized = normalizeAccountAlias(input?.value ?? "");
+  const saved = form.dataset.savedAlias ?? accountAlias(acct);
+  const previewText = $(".alias-preview .acct-tag-text", form);
+  if (previewText) {
+    previewText.textContent = acct ? accountShortLabel({ ...acct, alias: normalized }) : normalized;
+  }
+  markSettingsSubformDirty(form, normalized !== saved);
+}
+
+async function saveAccountAlias(form) {
+  const button = $('button[type="submit"]', form);
+  if (!button || button.disabled) return;
+  const status = $(".alias-status", form);
+  const input = $('input[name="alias"]', form);
+  const accountId = form.dataset.aliasAccount;
+  const rawValue = input?.value ?? "";
+  button.disabled = true;
+  button.textContent = "正在保存…";
+  if (status) status.hidden = true;
+  try {
+    const updated = await invoke("set_account_alias", { accountId, alias: rawValue });
+    const nextAlias = normalizeAccountAlias(updated?.alias ?? rawValue);
+    const targetId = updated?.id || accountId;
+    const old = account(targetId);
+    if (old) old.alias = nextAlias;
+    if (form.isConnected !== false) {
+      form.dataset.savedAlias = nextAlias;
+      if (input && input.value === rawValue) {
+        input.value = nextAlias;
+        const previewText = $(".alias-preview .acct-tag-text", form);
+        if (previewText && old) previewText.textContent = accountShortLabel(old);
+        markSettingsSubformDirty(form, false);
+      } else {
+        updateAliasFormPreviewAndDirty(form);
+      }
+    }
+    renderSettingsAccounts(targetId);
+    renderSidebar();
+    renderList();
+    syncOpenAccountSelectors();
+    renderReader();
+    if (status) {
+      status.textContent = nextAlias ? "别名已保存" : "已恢复默认显示";
+      status.classList.remove("err");
+    }
+  } catch (e) {
+    if (status) {
+      status.textContent = String(e);
+      status.classList.add("err");
+    }
+  } finally {
+    if (status) status.hidden = false;
+    button.disabled = false;
+    button.textContent = "保存别名";
   }
 }
 
@@ -13497,13 +13632,13 @@ document.addEventListener("click", async (e) => {
           if (!S.accounts.length || composeSheet._originalDraft?.accountId === a.id || composeSheet._quoteSource?.accountId === a.id) {
             closeComposeView(composeSheet);
           } else if (fromSel) {
-            fromSel.innerHTML = S.accounts.map((acc) => `<option value="${esc(acc.id)}">${esc(acc.name)} &lt;${esc(acc.email)}&gt;</option>`).join("");
+            fromSel.innerHTML = S.accounts.map((acc) => composeFromOptionHtml(acc, false)).join("");
             fromSel.value = S.accounts[0].id;
             composeChanged(composeSheet);
           }
         } else if (fromSel) {
           const keepVal = fromSel.value;
-          fromSel.innerHTML = S.accounts.map((acc) => `<option value="${esc(acc.id)}"${acc.id === keepVal ? " selected" : ""}>${esc(acc.name)} &lt;${esc(acc.email)}&gt;</option>`).join("");
+          fromSel.innerHTML = S.accounts.map((acc) => composeFromOptionHtml(acc, acc.id === keepVal)).join("");
         }
       }
       if (S.acct === a.id || S.accounts.length < 2) S.acct = S.accounts.length === 1 ? S.accounts[0].id : "all";
@@ -14271,6 +14406,9 @@ document.addEventListener("submit", (e) => {
   } else if (e.target.id === "folder-form") {
     e.preventDefault();
     submitFolder(e.target);
+  } else if (e.target.matches(".alias-form")) {
+    e.preventDefault();
+    saveAccountAlias(e.target);
   } else if (e.target.matches(".signature-form")) {
     e.preventDefault();
     saveSignature(e.target);
@@ -14340,6 +14478,11 @@ document.addEventListener("compositionend", (e) => {
 });
 
 document.addEventListener("input", (e) => {
+  const aliasForm = e.target.closest?.(".alias-form");
+  if (aliasForm) {
+    updateAliasFormPreviewAndDirty(aliasForm);
+    return;
+  }
   const sigForm = e.target.closest?.(".signature-form");
   if (sigForm) {
     const savedSig = account(sigForm.dataset.signatureAccount)?.signature || "";
@@ -15144,7 +15287,7 @@ async function previewAttachmentCenterMailNow(row, source) {
   if (seq === openSeq) renderReader();
 }
 function attachmentOptions(localOnly=false) {
-  return {invoke,localOnly,formatDate:fmtDate,formatSize:fmtSize,accountName:id=>account(id)?.email||id,onError:fail,onPreviewChange:()=>syncNativeMenu(),
+  return {invoke,localOnly,formatDate:fmtDate,formatSize:fmtSize,accountName:id=>accountOptionLabel(account(id))||id,onError:fail,onPreviewChange:()=>syncNativeMenu(),
     onSelectRow:row=>previewAttachmentCenterMail(row),
     onSource:source=>openFromNotification(source),
     onFileAction:async(action,item)=>{const path=await invoke('indexed_attachment_action',{item:{source:item.source,partId:item.partId,rawHash:item.rawHash,parserVersion:item.parserVersion},action,localOnly});if(action==='save')toast(`已保存到下载：${path}`);},
@@ -15191,7 +15334,7 @@ function renderProductivityList() {
   const remScope=`${S.acct}|${S.folder}`;
   const listEl=$('#list');
   const prevRemScroll=reminderListScope===remScope?(listEl?.querySelector?.('.reminder-items')?.scrollTop||0):0;
-  listEl.innerHTML=`<div class="list-head" data-tauri-drag-region>${mobileDrawerButtonHtml()}<h1>${esc(folderTitle())}</h1><button class="icon-btn" data-productivity-action="refresh" aria-label="刷新提醒">${icon('refresh')}</button></div>${S.folder==='__reminders'?'<div class="reminder-tools"><button class="secondary" data-productivity-action="check">立即核对回复</button><button class="link" data-productivity-action="cancel-scan">取消核对</button></div><p class="list-note">只核对本机已同步范围，未完成同步时保持“待核对”；应用退出期间不会执行提醒。</p>':''}<div class="reminder-items">${window.MailBeaconProductivity.reminderList(S.mailReminders,{kind:S.folder==='__snoozed'?'snoozed':'followup',accountId:S.acct==='all'?null:S.acct,formatDate:t=>fmtDate(t,true),lookup:r=>findMsg(r.source)||S.bufferRecords.find(s=>s.id===r.sendRecordId),accountName:id=>account(id)?.email||id})}</div>`;
+  listEl.innerHTML=`<div class="list-head" data-tauri-drag-region>${mobileDrawerButtonHtml()}<h1>${esc(folderTitle())}</h1><button class="icon-btn" data-productivity-action="refresh" aria-label="刷新提醒">${icon('refresh')}</button></div>${S.folder==='__reminders'?'<div class="reminder-tools"><button class="secondary" data-productivity-action="check">立即核对回复</button><button class="link" data-productivity-action="cancel-scan">取消核对</button></div><p class="list-note">只核对本机已同步范围，未完成同步时保持“待核对”；应用退出期间不会执行提醒。</p>':''}<div class="reminder-items">${window.MailBeaconProductivity.reminderList(S.mailReminders,{kind:S.folder==='__snoozed'?'snoozed':'followup',accountId:S.acct==='all'?null:S.acct,formatDate:t=>fmtDate(t,true),lookup:r=>findMsg(r.source)||S.bufferRecords.find(s=>s.id===r.sendRecordId),accountName:id=>accountOptionLabel(account(id))||id})}</div>`;
   reminderListScope=remScope;
   const remItems=listEl?.querySelector?.('.reminder-items');
   if(remItems&&prevRemScroll>0)remItems.scrollTop=prevRemScroll;

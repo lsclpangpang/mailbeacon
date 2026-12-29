@@ -710,6 +710,137 @@ try {
       scopes.values.every(v => v.value === expected && !v.invalid && v.reset === expected) && scopes.inbox === 'folder', scopes);
   }
 
+  // Account Alias end-to-end flow: Settings live preview, dirty guard, instant refresh across All-Accounts/Sidebar/Switcher/Card, mobile fit, and clear-to-default
+  await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  const aliasInitial = await run(`
+    closeOverlay();
+    resetProductivityNavigation();
+    S.acct = 'all'; S.folder = 'INBOX';
+    S.accounts.forEach(a => { a.alias = ''; });
+    render();
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    openSettings();
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const sec = document.querySelector('#overlay .settings-account[data-settings-account="a1"]');
+    const toggle = sec.querySelector('.settings-account-toggle');
+    if (toggle.getAttribute('aria-expanded') !== 'true') toggle.click();
+    const details = sec.querySelector('.settings-account-details');
+    const firstChildIsAliasForm = details.firstElementChild?.classList.contains('alias-form');
+    const form = sec.querySelector('.alias-form');
+    const input = form.querySelector('input[name="alias"]');
+    const beforePreview = form.querySelector('.alias-preview .acct-tag-text')?.textContent.trim();
+    input.value = '北航研究生';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    const livePreview = form.querySelector('.alias-preview .acct-tag-text')?.textContent.trim();
+    const dirtyVisible = !form.querySelector('.unsaved-badge').hidden && form.dataset.dirty === 'true';
+    return { firstChildIsAliasForm, beforePreview, livePreview, dirtyVisible };
+  `);
+  check('Settings .alias-form mounts first with live .alias-preview and unsaved dirty badge',
+    aliasInitial.firstChildIsAliasForm && aliasInitial.beforePreview === 'Gmail' && aliasInitial.livePreview === '北航研究生' && aliasInitial.dirtyVisible,
+    aliasInitial);
+
+  const aliasSaved = await run(`
+    const sec = document.querySelector('#overlay .settings-account[data-settings-account="a1"]');
+    const form = sec.querySelector('.alias-form');
+    form.querySelector('button[type="submit"]').click();
+    for (let i = 0; i < 40 && form.dataset.dirty === 'true'; i++) await new Promise(r => setTimeout(r, 20));
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const statusText = form.querySelector('.alias-status')?.textContent.trim();
+    const badgeHidden = form.querySelector('.unsaved-badge').hidden;
+    const rowTitleText = sec.querySelector('.acct-row .meta .n')?.textContent.trim();
+    const rowEmailText = sec.querySelector('.acct-row .meta .n .acct-row-email')?.textContent.trim();
+    const a1Row = [...document.querySelectorAll('#list [data-open]')].find(el => el.dataset.open.startsWith('a1|'));
+    const listTagText = a1Row?.querySelector('.acct-tag-text')?.textContent.trim();
+    const listTagTitle = a1Row?.querySelector('.acct-tag')?.getAttribute('title');
+    const listRowHeight = a1Row?.getBoundingClientRect().height;
+    const navLabel = document.querySelector('#sidebar .account-nav[data-switch="a1"] .label')?.textContent.trim();
+    const navTitle = document.querySelector('#sidebar .account-nav[data-switch="a1"]')?.getAttribute('title');
+    const smtpNameIntact = S.accounts.find(a => a.id === 'a1')?.name === 'Jarvis Li';
+    closeOverlay();
+    accountMenu(document.querySelector('#sidebar [data-action="account-menu"]'));
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const a1Choice = [...document.querySelectorAll('.menu .account-choice')].find(el => el.querySelector('.account-choice-label')?.textContent.trim() === '北航研究生');
+    const menuMail = a1Choice?.querySelector('.account-choice-mail')?.textContent.trim();
+    closeOverlay();
+    goNow('INBOX', 'a1');
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const cardName = document.querySelector('#sidebar .account-card .name')?.textContent.trim();
+    const cardMail = document.querySelector('#sidebar .account-card .mail')?.textContent.trim();
+    return { statusText, badgeHidden, rowTitleText, rowEmailText, listTagText, listTagTitle, listRowHeight, navLabel, navTitle, smtpNameIntact, menuMail, cardName, cardMail };
+  `);
+  check('saving account alias immediately updates All-Accounts .acct-tag, sidebar, switcher, account card, and Settings row without mutating SMTP name',
+    aliasSaved.statusText === '别名已保存'
+    && aliasSaved.badgeHidden
+    && aliasSaved.rowTitleText.includes('北航研究生')
+    && aliasSaved.rowEmailText === 'jarvis@gmail.com'
+    && aliasSaved.listTagText === '北航研究生'
+    && aliasSaved.listTagTitle === '北航研究生 · jarvis@gmail.com'
+    && Math.abs(aliasSaved.listRowHeight - 66) < 0.5
+    && aliasSaved.navLabel === '北航研究生'
+    && aliasSaved.navTitle === '北航研究生 · jarvis@gmail.com'
+    && aliasSaved.smtpNameIntact
+    && aliasSaved.menuMail === 'jarvis@gmail.com'
+    && aliasSaved.cardName === '北航研究生'
+    && aliasSaved.cardMail === 'jarvis@gmail.com',
+    aliasSaved);
+
+  // Mobile 390x844 overflow check for Settings .alias-form
+  await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+  const mobileAlias = await run(`
+    openSettings();
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const form = document.querySelector('#overlay .settings-account[data-settings-account="a1"] .alias-form');
+    const sheet = document.querySelector('#overlay .sheet');
+    const input = form.querySelector('input[name="alias"]');
+    const preview = form.querySelector('.alias-preview');
+    const formRect = form.getBoundingClientRect();
+    const sheetRect = sheet.getBoundingClientRect();
+    const inputRect = input.getBoundingClientRect();
+    const previewRect = preview.getBoundingClientRect();
+    return {
+      overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      formFitsSheet: formRect.right <= sheetRect.right + 1,
+      inputFitsForm: inputRect.right <= formRect.right + 1,
+      previewFitsForm: previewRect.right <= formRect.right + 1,
+    };
+  `);
+  check('Settings .alias-form fits cleanly on Mobile 390x844 with zero horizontal overflow',
+    !mobileAlias.overflowX && mobileAlias.formFitsSheet && mobileAlias.inputFitsForm && mobileAlias.previewFitsForm,
+    mobileAlias);
+
+  // Clear alias back to default and verify full UI restoration + clean mock state
+  await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  const aliasCleared = await run(`
+    const sec = document.querySelector('#overlay .settings-account[data-settings-account="a1"]');
+    const form = sec.querySelector('.alias-form');
+    const input = form.querySelector('input[name="alias"]');
+    input.value = '';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    const fallbackPreview = form.querySelector('.alias-preview .acct-tag-text')?.textContent.trim();
+    form.querySelector('button[type="submit"]').click();
+    for (let i = 0; i < 40 && form.dataset.dirty === 'true'; i++) await new Promise(r => setTimeout(r, 20));
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const statusText = form.querySelector('.alias-status')?.textContent.trim();
+    const rowTitleText = sec.querySelector('.acct-row .meta .n')?.textContent.trim();
+    const hasSecondaryEmail = !!sec.querySelector('.acct-row .meta .n .acct-row-email');
+    const cardName = document.querySelector('#sidebar .account-card .name')?.textContent.trim();
+    closeOverlay();
+    goNow('INBOX', 'all');
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const listTagText = [...document.querySelectorAll('#list [data-open]')].find(el => el.dataset.open.startsWith('a1|'))?.querySelector('.acct-tag-text')?.textContent.trim();
+    const navLabel = document.querySelector('#sidebar .account-nav[data-switch="a1"] .label')?.textContent.trim();
+    return { fallbackPreview, statusText, rowTitleText, hasSecondaryEmail, cardName, listTagText, navLabel };
+  `);
+  check('clearing account alias restores default automatic label across preview, list, sidebar, card, and Settings row',
+    aliasCleared.fallbackPreview === 'Gmail'
+    && aliasCleared.statusText === '已恢复默认显示'
+    && aliasCleared.rowTitleText === 'jarvis@gmail.com'
+    && !aliasCleared.hasSecondaryEmail
+    && aliasCleared.cardName === 'Jarvis Li'
+    && aliasCleared.listTagText === 'Gmail'
+    && aliasCleared.navLabel === 'jarvis@gmail.com',
+    aliasCleared);
+
 } catch (error) {
   check('browser test completes without an unexpected exception', false, error.stack || String(error));
 } finally {
