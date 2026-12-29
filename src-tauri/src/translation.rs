@@ -36,16 +36,46 @@ struct Pending {
     tx: oneshot::Sender<Reply>,
 }
 
-// The main window has a single reader. An old callback may arrive after a
-// cancel, timeout or switch. Never borrow Rust memory across the Swift task.
-static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+// Both admission and cancellation run on the main thread. Keep the latest
+// sequence even after completion: asynchronous IPC can deliver a start after
+// its cancellation, or after a newer translation has already finished.
+#[derive(Default)]
+struct ReaderRequests {
+    latest: u64,
+    active: Option<Pending>,
+}
+
+impl ReaderRequests {
+    fn start(&mut self, job: Pending) -> bool {
+        if job.id <= self.latest {
+            return false;
+        }
+        self.latest = job.id;
+        self.active = Some(job);
+        true
+    }
+
+    fn cancel(&mut self, id: u64) -> bool {
+        self.latest = self.latest.max(id);
+        self.take(id).is_some()
+    }
+
+    fn take(&mut self, id: u64) -> Option<Pending> {
+        self.active.take_if(|job| job.id == id)
+    }
+}
+
+static REQUESTS: Mutex<ReaderRequests> = Mutex::new(ReaderRequests {
+    latest: 0,
+    active: None,
+});
 
 extern "C" fn completed(id: u64, json: *const c_char) {
-    let Ok(mut slot) = PENDING.lock() else { return };
-    let Some(job) = slot.take_if(|job| job.id == id) else {
+    let Ok(mut requests) = REQUESTS.lock() else {
         return;
     };
-    drop(slot);
+    let Some(job) = requests.take(id) else { return };
+    drop(requests);
     let result = if json.is_null() {
         None
     } else {
@@ -110,7 +140,15 @@ pub mod apple {
             return Err("仅支持主窗口".into());
         }
         window
-            .run_on_main_thread(move || unsafe { mb_cancel_translation(request_id) })
+            .run_on_main_thread(move || {
+                let active = REQUESTS.lock().is_ok_and(|mut q| q.cancel(request_id));
+                // Swift can call completed synchronously. Never hold the lock across FFI.
+                if active {
+                    unsafe {
+                        mb_cancel_translation(request_id);
+                    }
+                }
+            })
             .map_err(|_| "无法取消翻译".into())
     }
 
@@ -137,13 +175,14 @@ pub mod apple {
                 if ptr.is_null() {
                     return;
                 }
-                let Ok(mut slot) = PENDING.lock() else { return };
-                *slot = Some(Pending {
+                let pending = Pending {
                     id: request_id,
                     count,
                     tx,
-                });
-                drop(slot);
+                };
+                if !REQUESTS.lock().is_ok_and(|mut q| q.start(pending)) {
+                    return;
+                }
                 // SAFETY: the live NSWindow is only accessed on its own main
                 // thread. Swift decodes the entire payload before returning.
                 unsafe {
@@ -176,6 +215,39 @@ mod tests {
         assert!(validate("en", &vec!["a".repeat(8192); 65]).is_err());
     }
 
+    fn pending(id: u64) -> Pending {
+        Pending {
+            id,
+            count: 1,
+            tx: oneshot::channel().0,
+        }
+    }
+
+    #[test]
+    fn cancellation_before_start_blocks_late_admission() {
+        let mut q = ReaderRequests::default();
+        assert!(!q.cancel(10));
+        assert!(!q.start(pending(10)));
+        assert!(q.start(pending(11)));
+        assert!(q.cancel(11));
+        assert!(!q.start(pending(11)));
+        assert!(q.active.is_none());
+    }
+
+    #[test]
+    fn reordered_starts_and_stale_cancels_never_displace_a_newer_job() {
+        let mut q = ReaderRequests::default();
+        assert!(q.start(pending(10)));
+        assert!(q.start(pending(12)));
+        assert!(!q.start(pending(11)));
+        assert!(!q.cancel(10));
+        assert!(q.take(10).is_none());
+        assert!(q.take(12).is_some());
+        assert!(!q.start(pending(11)));
+        assert!(!q.start(pending(12)));
+        assert!(q.start(pending(13)));
+    }
+
     #[test]
     fn ignore_late_duplicate_and_malformed_swift_responses() {
         for (data, ok) in [
@@ -185,7 +257,7 @@ mod tests {
             ("", false),
         ] {
             let (tx, mut rx) = oneshot::channel();
-            *PENDING.lock().unwrap() = Some(Pending {
+            REQUESTS.lock().unwrap().active = Some(Pending {
                 id: 42,
                 count: 1,
                 tx,

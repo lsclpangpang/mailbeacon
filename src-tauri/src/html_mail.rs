@@ -1380,6 +1380,8 @@ const READER_SAFE_GLOBAL_ATTRS: &[&str] = &[
     "role",
     "aria-label",
     "aria-hidden",
+    "hidden",
+    "translate",
     "sizes",
     "media",
 ];
@@ -1494,6 +1496,11 @@ fn clean_reader_attrs(node: &NodeRef, tag: &str, has_remote: &mut bool) {
     }
 }
 
+fn translation_disabled(node: &NodeRef) -> bool {
+    node.attr("translate")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("no"))
+}
+
 fn walk_reader<'a>(
     node: &NodeRef<'a>,
     depth: usize,
@@ -1581,6 +1588,11 @@ fn walk_reader<'a>(
         walk_reader(&child, depth + 1, has_remote, pixels_to_remove);
         if READER_KEEP.contains(&tag.as_str()) {
             clean_reader_attrs(&child, &tag, has_remote);
+        } else if child.has_attr("hidden") || translation_disabled(&child) {
+            // Unwrapping would turn hidden text into visible reader content
+            // or lose an explicit opt-out on a custom mail element.
+            child.rename("span");
+            clean_reader_attrs(&child, "span", has_remote);
         } else {
             for grandchild in child.children() {
                 child.insert_before(&grandchild);
@@ -1701,7 +1713,15 @@ pub fn sanitize_and_detect_remote_reader_html(html: &str) -> (String, bool) {
     }
     let inner = body.inner_html().to_string();
 
-    let needs_body_wrapper = body_bgcolor.is_some()
+    // The reader renders only the body's children, not the original html/body.
+    let html_node = body.parent();
+    let hidden =
+        body.has_attr("hidden") || html_node.as_ref().is_some_and(|n| n.has_attr("hidden"));
+    let no_translation =
+        translation_disabled(&body) || html_node.as_ref().is_some_and(translation_disabled);
+    let needs_body_wrapper = hidden
+        || no_translation
+        || body_bgcolor.is_some()
         || body_background.is_some()
         || !body_style.is_empty()
         || body_class.is_some()
@@ -1713,6 +1733,12 @@ pub fn sanitize_and_detect_remote_reader_html(html: &str) -> (String, bool) {
     }
     if needs_body_wrapper {
         out.push_str("<div");
+        if hidden {
+            out.push_str(" hidden");
+        }
+        if no_translation {
+            out.push_str(" translate=\"no\"");
+        }
         if let Some(cls) = &body_class {
             out.push_str(&format!(" class=\"{}\"", escape_html_attr(cls)));
         }

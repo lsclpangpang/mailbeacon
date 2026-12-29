@@ -2339,6 +2339,31 @@ mod tests {
     }
 
     #[test]
+    fn reader_keeps_visibility_and_translation_flags_from_mime() {
+        let parse_html = |body: &str| {
+            let raw = format!(
+                "From: a@example.com\r\nSubject: Mail\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{body}"
+            );
+            parse_message(raw.as_bytes(), 0).unwrap().html.unwrap()
+        };
+        let html = parse_html(
+            r#"<p hidden onclick="test()">private</p><div translate="no">Name</div><mail-part hidden>hidden part</mail-part><mail-part translate="no">Skip</mail-part><p>Read</p>"#,
+        );
+        let doc = dom_query::Document::from(html.as_str());
+        assert_eq!(
+            doc.select("[hidden]").text().to_string(),
+            "privatehidden part"
+        );
+        assert_eq!(doc.select("[translate=no]").text().to_string(), "NameSkip");
+        assert!(!html.contains("onclick"));
+        assert!(html.contains("<p>Read</p>"));
+        assert!(
+            parse_html("<html translate=NO><body>Skip</body></html>").contains("translate=\"no\"")
+        );
+        assert!(parse_html("<body hidden>Skip</body>").contains("<div hidden"));
+    }
+
+    #[test]
     fn reply_html_keeps_cid_while_reader_html_embeds_it() {
         let raw = b"From: sender@example.com\r\nSubject: inline\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=q\r\n\r\n--q\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p style=\"color:red\">hello<img src=\"cid:logo@example.com\"></p>\r\n--q\r\nContent-Type: image/png\r\nContent-ID: <logo@example.com>\r\nContent-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\naW1hZ2U=\r\n--q--\r\n";
         let view = parse_message(raw, 0).unwrap();

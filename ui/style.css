@@ -762,6 +762,7 @@ mark[data-mailbeacon-search-hit] { background: #fde047 !important; color: #1c191
 }
 .img-bar button:not(.link):hover:not(:disabled) { background: var(--btn-hover); border-color: var(--line-strong); }
 
+.translation-shortcut { flex: none; color: var(--accent-fg); }
 .translation-bar .img-bar-text { flex: 1 1 120px; overflow-wrap: anywhere; }
 .translation-bar .i { color: var(--accent-fg); flex: none; }
 .translation-bar .img-bar-actions { gap: 4px; }
@@ -1887,7 +1888,8 @@ body.drawer-open .drawer-scrim {
   .read-scroll { padding: 16px 16px 84px; }
   .subject-line { flex-wrap: wrap; gap: 8px; }
   .subject-line h2 { order: 1; font-size: 19px; flex: 1 1 calc(100% - 40px); }
-  .subject-line .star-btn { order: 2; }
+  .subject-line:has(.translation-shortcut) h2 { flex-basis: calc(100% - 80px); }
+  .subject-line .translation-shortcut, .subject-line .star-btn { order: 2; }
   .subject-line .flag-feedback { order: 3; }
   .subject-line .privacy-pill { order: 4; }
   .mail-head { align-items: flex-start; flex-wrap: wrap; gap: 6px 10px; }

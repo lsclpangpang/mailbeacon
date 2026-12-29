@@ -245,6 +245,8 @@ try {
       value.core.invoke = async (command, args = {}) => {
         if (command === 'apple_translation_available') return !!window.__appleMock;
         if (window.__appleMock && command === 'apple_translation_language') {
+          window.__appleMock.sample = args.sample;
+          if (window.__appleMock.detectionError) throw '识别语言失败';
           return args.sample.includes('Please confirm') ? 'en' : 'zh-Hans';
         }
         if (command === 'apple_translate') {
@@ -1078,9 +1080,12 @@ try {
       subject: 'Receipt', text: 'Please confirm', hasRemote: true,
       html: '<table><tr><td>Please confirm</td><td><a href="https://example.org">Open</a></td></tr></table>' +
         '<code>SECRET</code><p hidden>HIDDEN</p><p style="display:none">INVISIBLE</p>' +
+        '<p translate="NO"><b>NO_TRANSLATE</b></p><p aria-hidden="true">SHOULD_SKIP</p>' +
+        '<p id="otp">Your code is <code>AB1234</code></p><p id="literal">Press <kbd>Enter</kbd> on <span translate="no">MyApp</span></p>' +
+        '<p id="inline">Read <a href="https://example.org/help">more</a> here.<br>Thank you</p>' +
         '<div style="font-size:0"><p style="font-size:14px">Later part</p></div><img src="https://example.org/private.png">',
     });
-    Object.assign(__readerFixture.bodies[90], { subject: 'Follow up', text: 'Please confirm by Monday.' });
+    Object.assign(__readerFixture.bodies[90], { subject: 'Follow up', text: 'Please confirm by Monday.\\n\\nRead https://example.org/help now.\\nThank you' });
   `);
   await open(100);
   await waitFor(`document.querySelector('.translation-bar button') && document.querySelector('#mail-frame')?._fitDoc`, "Apple translation offer");
@@ -1092,7 +1097,9 @@ try {
     const doc = document.querySelector('#mail-frame').contentDocument;
     const request = __appleMock.calls[0];
     window.__translatedFrame = doc;
-    return request.source === 'en' && request.texts.join('|') === 'Receipt|Please confirm|Open|Later part' &&
+    return request.source === 'en' && request.texts.join('|') === 'Receipt|Please confirm|Open|Your code is|Press|on|Read|more|here.|Thank you|Later part' &&
+      !/SECRET|HIDDEN|INVISIBLE|NO_TRANSLATE|SHOULD_SKIP|AB1234|Enter|MyApp/.test(__appleMock.sample) &&
+      doc.querySelector('[translate]').textContent === 'NO_TRANSLATE' &&
       doc.querySelector('td').textContent === '译<Please confirm>' &&
       doc.querySelector('a').textContent === '译<Open>' && !doc.querySelector('a open') &&
       doc.querySelector('a').getAttribute('href') === 'https://example.org' &&
@@ -1101,6 +1108,32 @@ try {
       document.querySelector('.subject-line h2').textContent === '译<Receipt>' &&
       S.msg.subject === 'Receipt' && draftFor('reply').quote.html === __readerFixture.bodies[100].html &&
       draftFor('forward').quote.text === 'Please confirm';
+  `));
+  check("bilingual HTML groups inline links with their paragraph and respects line breaks", await run(`
+    const doc = document.querySelector('#mail-frame').contentDocument;
+    const p = doc.querySelector('#inline'), link = p.querySelector('a');
+    const modes = document.querySelectorAll('.translation-bar button');
+    modes[0].click();
+    const original = p.innerHTML;
+    modes[2].click();
+    const ok = p.textContent === 'Read more here.译<Read> 译<more> 译<here.>Thank you译<Thank you>'
+      && p.querySelectorAll('br').length === 3 && !link.querySelector('br')
+      && link.textContent === 'more' && p.querySelector('a') === link;
+    modes[0].click();
+    const restored = p.innerHTML === original;
+    modes[1].click();
+    return ok && restored;
+  `));
+  check("bilingual lines keep visible codes and translation opt-outs in their original positions", await run(`
+    const doc = document.querySelector('#mail-frame').contentDocument;
+    const modes = document.querySelectorAll('.translation-bar button');
+    modes[2].click();
+    const otp = doc.querySelector('#otp'), literal = doc.querySelector('#literal');
+    const ok = otp.textContent === 'Your code is AB1234译<Your code is> AB1234' &&
+      literal.textContent === 'Press Enter on MyApp译<Press> Enter 译<on> MyApp' &&
+      !doc.querySelector('#otp code br, #literal [translate] br, #literal kbd br');
+    modes[0].click();
+    return ok && otp.textContent === 'Your code is AB1234' && literal.textContent === 'Press Enter on MyApp';
   `));
   check("search highlights, reader redraw and bilingual toggle restore the exact original", await run(`
     S.query = 'confirm'; highlightReaderSearch();
@@ -1138,6 +1171,47 @@ try {
   await open(80);
   await sleep(280);
   check("Chinese mail has no automatic prompt", await run(`return !document.querySelector('.translation-bar');`));
+
+  await run(`
+    __appleMock.detectionError = true;
+    __appleMock.sample = null;
+    const row = __readerFixture.summaries.find(m => m.uid === 90);
+    await previewAttachmentCenterMailNow(row, window.MailBeaconSearch.source(row));
+  `);
+  await waitFor(`__appleMock.sample && document.querySelector('.translation-shortcut')`, "offline translation shortcut after detection error");
+  check("attachment preview translates without enabling server operations", await run(`
+    const disabled = document.querySelector('[data-action="msg-menu"]').disabled;
+    __appleMock.slow = true;
+    __appleMock.resolve = null;
+    document.querySelector('.translation-shortcut').click();
+    return disabled && S.msg.localOnly && __appleMock.calls.at(-1).source === 'und' && !!__appleMock.resolve;
+  `));
+  await run(`
+    onBodyCacheCleared({ accountId: 'a1', receiveEpoch: 1 });
+    __appleMock.slow = false;
+    __appleMock.resolve();
+  `);
+  await waitFor(`document.querySelector('.translation-bar [aria-pressed=true]')`, "current translation still displayed after cache clear");
+  check("plain bilingual pairs each line, with original URL nodes and blank lines preserved", await run(`
+    const plain = document.querySelector('.mail-body .plain');
+    const link = plain.querySelector('a');
+    const modes = document.querySelectorAll('.translation-bar button');
+    modes[0].click();
+    const original = plain.innerHTML;
+    modes[2].click();
+    const text = plain.textContent;
+    const ok = text === 'Please confirm by Monday.译<Please confirm by Monday.>\\n\\nRead https://example.org/help now.译<Read> https://example.org/help 译<now.>\\nThank you译<Thank you>'
+      && plain.querySelectorAll('br').length === 3 && plain.querySelector('a') === link;
+    modes[0].click();
+    return ok && plain.innerHTML === original && plain.textContent === S.msg.text && plain.querySelector('a') === link;
+  `));
+  check("a response arriving after a cache clear cannot repopulate its entry", await run(`
+    const before = __appleMock.calls.length;
+    const row = __readerFixture.summaries.find(m => m.uid === 90);
+    await previewAttachmentCenterMailNow(row, window.MailBeaconSearch.source(row));
+    document.querySelector('.translation-shortcut').click();
+    return __appleMock.calls.length === before + 1 && document.querySelector('[data-action="msg-menu"]').disabled;
+  `));
 
   console.log(`Screenshots: ${screenshots.join(", ")}`);
 } catch (error) {
