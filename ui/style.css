@@ -762,6 +762,14 @@ mark[data-mailbeacon-search-hit] { background: #fde047 !important; color: #1c191
 }
 .img-bar button:not(.link):hover:not(:disabled) { background: var(--btn-hover); border-color: var(--line-strong); }
 
+.translation-bar .img-bar-text { flex: 1 1 120px; overflow-wrap: anywhere; }
+.translation-bar .i { color: var(--accent-fg); flex: none; }
+.translation-bar .img-bar-actions { gap: 4px; }
+.translation-bar button[aria-pressed="true"]:not(.link) {
+  color: var(--accent-fg); border-color: var(--accent); background: var(--paper);
+}
+.translation-bar button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
 .atts {
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
   padding: 8px; margin: 0 0 16px;

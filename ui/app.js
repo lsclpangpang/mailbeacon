@@ -13,6 +13,7 @@ function primaryShortcut(key, options = {}) {
 // 图标（线条风格，24 网格）
 // ---------------------------------------------------------------------------
 const ICON = {
+  translate: '<path d="M3 5h12M9 2v3m3 0c-1 6-5 10-9 12M5 9c1 2 3 4 6 6m1 6 5-12 5 12m-8-4h6"/>',
   pen: '<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.4 2.6a1 1 0 0 1 3 3l-9 9a2 2 0 0 1-.85.5l-2.87.84a.5.5 0 0 1-.62-.62l.84-2.87a2 2 0 0 1 .5-.85z"/>',
   search: '<circle cx="11" cy="11" r="7.5"/><path d="m20.5 20.5-4-4"/>',
   sliders: '<path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4"/>',
@@ -533,6 +534,7 @@ function runHiddenIdleTrim() {
   if (!isWindowSuspended()) return;
   // 1. 释放前端正文视图缓存（Rust 本地缓存保留，重新打开仍瞬开）
   viewCache?.clear?.();
+  readerTranslation?.clearCache();
 
   // 2. 驱逐所有非保护文件夹（保留所有账户 INBOX、当前视图、选中邮件、活跃写信目标）
   const { retainedKeys, composeTargets } = collectRetainedFolders();
@@ -5543,6 +5545,27 @@ function updateReaderFloatNav() {
   if (nav.innerHTML !== html) nav.innerHTML = html;
 }
 
+let readerTranslation = null;
+
+function syncReaderTranslation(reader, m, view) {
+  if (!readerTranslation) return;
+  if (!view || S.msgError) return readerTranslation.close();
+  const key = JSON.stringify([m.accountId, m.receiveEpoch ?? view.receiveEpoch ?? 1,
+    m.folder, m.uidValidity ?? view.uidValidity, m.uid]);
+  readerTranslation.open(reader, key, openSeq, view);
+}
+
+async function initReaderTranslation() {
+  if (!window.MailBeaconPlatform?.isMac || !window.MailBeaconTranslation) return;
+  if (!await invoke("apple_translation_available").catch(() => false)) return;
+  readerTranslation = window.MailBeaconTranslation.create({
+    invoke, icon, fit: fitMailFrame,
+    highlight: (node, query = searchActive() ? S.query : "") => window.MailBeaconSearch.highlight(node, query),
+    isCurrent: seq => seq === openSeq && !!S.sel && !!S.msg && !S.msgError,
+  });
+  renderReader();
+}
+
 function renderReader() {
   if (isWindowSuspended()) {
     suspendDirty.render = true;
@@ -5555,6 +5578,7 @@ function renderReader() {
   const m = findMsg(S.sel);
   document.querySelector(".app")?.classList?.toggle("has-selection", !!(S.sel && m));
   if (!S.sel || !m) {
+    readerTranslation?.close();
     pendingStarPopKey = null;
     readerImageAbort?.abort();
     readerImageAbort = null;
@@ -5591,7 +5615,9 @@ function renderReader() {
   const extra = `${receiptHtml}${outboxHtml}`;
   const readerAcctAbnormal = ["error", "offline"].includes(S.live[m.accountId]?.state) ? S.live[m.accountId].state : "";
   const sig = `${extra}|${key(key(m.accountId, m.folder), m.uid)}|${v ? (v.partial ? "p" : "v") : ""}|${S.msgError}|${S.showImages.size}|${canShowRemoteImages(m, v) ? 1 : 0}|${m.flagged}|${idx}|${items.length}|${role}|${moving}|${strip}|${v?.localOnly}|${v?.syncing}|${v?.syncError}|${v?.downloadDeferred}|${v?.downloadError}|${pendingFlag?.action}|${pendingFlag?.value}|${readerAcctAbnormal}`;
-  if (r.dataset.sig === sig) {
+  if (r.dataset.sig === sig && (!readerTranslation || !v ||
+      (r._bodyView?.html === v.html && r._bodyView?.text === v.text && r._bodyView?.subject === v.subject))) {
+    syncReaderTranslation(r, m, v);
     // 文件夹可能在正文之后才加载完成；更新按钮状态时保留正文和滚动位置。
     const archiveButton = $('[data-action="archive"]', r);
     if (archiveButton) archiveButton.disabled = !canArchive;
@@ -5685,7 +5711,7 @@ function renderReader() {
       : `<span class="privacy-pill" title="零脚本沙箱隔离，并自动剥离已读追踪像素">${icon("shield")}<span>隐私沙箱保护</span></span>`)
     : "";
   const bodyView = v && !S.msgError
-    ? { source: window.MailBeaconSearch.source(m, v), html: v.html, text: v.text, partial: !!v.partial,
+    ? { source: window.MailBeaconSearch.source(m, v), subject: v.subject, html: v.html, text: v.text, partial: !!v.partial,
         remoteAllowed: canShowRemoteImages(m, v) } : null;
   const previousBody = r._bodyView;
   const markup = `${toolbar}<div class="read-scroll">
@@ -5751,6 +5777,7 @@ function renderReader() {
       starBtn._popTimer = timer;
     }
   }
+  syncReaderTranslation(r, m, v);
   highlightReaderSearch();
   renderReaderHint();
   updateReaderFloatNav();
@@ -7221,6 +7248,7 @@ function mountFrame(v, m) {
         }
       }
       fit();
+      readerTranslation?.refresh();
       observeMailDocumentResize(doc, fit, activeAbort.signal);
       for (const a of doc.querySelectorAll("a[href], area[href]")) a.target = "_blank";
       attachFrameLinkAndImageHandlers(frame, doc, m.accountId, { isReader: true, v });
@@ -8961,6 +8989,7 @@ function showMessageMenu(anchor, source, point = null) {
     { label: seen ? "标为未读" : "标为已读", icon: "unread", sub: "U", disabled: moving, run: () => setFlag(deleteSource, "seen", !seen) },
     { label: flagged ? "取消星标" : "加星标", icon: "star", sub: "S", disabled: moving, run: () => setFlag(deleteSource, "flagged", !flagged) },
     "-",
+    ...(readerTranslation && isSel(m) ? readerTranslation.menu() : []),
     { label: "稍后处理…", icon:"clock", disabled: moving || account(m.accountId)?.receiveProtocol === "pop3" || !window.MailBeaconSearch?.source(m), run: () => snoozeMessage(m) },
     { label: downloading ? "正在下载邮件…" : "下载邮件（.eml）", icon: "download", disabled: downloading || moving, run: () => downloadMessage(sel) },
     { label: "移动到…", icon: "folder", disabled: moving, run: () => showMoveMenu(anchor, sel, point) },
@@ -11435,6 +11464,7 @@ function adoptRepairedAccount(next) {
   S.accounts = S.accounts.map(a => a.id === next.id ? next : a);
   if ((next.receiveEpoch || 1) !== (old?.receiveEpoch || 1)) {
     viewCache.invalidateAccount(next.id, next.receiveEpoch || 1);
+    readerTranslation?.clearCache();
     window.MailBeaconAttachments?.closePreview();
     attachmentCenter?.dispose(); attachmentCenter=null;
     const belongs = k => k.startsWith(next.id + '|');
@@ -12910,6 +12940,7 @@ function onBodyCacheCleared(event) {
   const id = event?.accountId, acct = account(id);
   if (!acct || event.receiveEpoch !== (acct.receiveEpoch ?? 1)) return;
   viewCache.invalidateAccount(id);
+  readerTranslation?.clearCache();
   bodyCacheClearedSeq.set(id, (bodyCacheClearedSeq.get(id) || 0) + 1);
   bodyCacheSeq.set(id, (bodyCacheSeq.get(id) || 0) + 1);
   // S.msg is the actively displayed view, not a reusable multi-mail body cache.
@@ -13576,6 +13607,7 @@ document.addEventListener("click", async (e) => {
       await invoke("remove_account", { accountId: a.id });
       ++openSeq; ++S.threadSeq;
       viewCache.invalidateAccount(a.id);
+      readerTranslation?.clearCache();
       window.MailBeaconAttachments?.closePreview();
       attachmentCenter?.dispose(); attachmentCenter = null; attachmentCenterScope = "";
       S.attachmentPreviewMail = null;
@@ -15475,6 +15507,7 @@ document.addEventListener('visibilitychange', onDocumentVisibilityChange);
   }
   loadThreadPrefs();
   loadReceiptPrefs();
+  void initReaderTranslation();
   const notificationDelivery = window.MailBeaconNotificationOpen?.createDelivery({
     invoke, open: sel => openFromNotification(sel), onError: fail,
   });

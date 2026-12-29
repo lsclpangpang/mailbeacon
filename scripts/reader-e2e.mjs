@@ -243,6 +243,17 @@ try {
     Object.defineProperty(window, '__TAURI__', { configurable: true, get: () => tauri, set: (value) => {
       const original = value.core.invoke;
       value.core.invoke = async (command, args = {}) => {
+        if (command === 'apple_translation_available') return !!window.__appleMock;
+        if (window.__appleMock && command === 'apple_translation_language') {
+          return args.sample.includes('Please confirm') ? 'en' : 'zh-Hans';
+        }
+        if (command === 'apple_translate') {
+          window.__appleMock.calls.push(args);
+          if (window.__appleMock.slow) await new Promise(resolve => window.__appleMock.resolve = resolve);
+          if (window.__appleMock.fail) throw '模拟翻译失败';
+          return args.texts.map(t => '译<' + t + '>');
+        }
+        if (command === 'cancel_apple_translation') { window.__appleMock.cancelled = args.requestId; return; }
         const fixture = window.__readerFixture;
         if (!fixture) return original(command, args);
         window.__readerCalls.push({ command, args: structuredClone(args) });
@@ -1054,6 +1065,79 @@ try {
   `);
   check("virtual spacers follow conversation count when mail count and visible rows stay unchanged",
     regroup.map(r => r.count).join() === "200,150,200" && regroup.every(r => r.bottom === r.expected), regroup);
+
+  // Only replace the native IPC boundary. Use the actual frame, reader state,
+  // search, cache and reply/forward builders in the existing offline fixture.
+  await installFixture("short");
+  await run(`
+    window.__appleMock = { calls: [] };
+    window.MailBeaconPlatform.isMac = true;
+    await initReaderTranslation();
+    viewCache.clear();
+    Object.assign(__readerFixture.bodies[100], {
+      subject: 'Receipt', text: 'Please confirm', hasRemote: true,
+      html: '<table><tr><td>Please confirm</td><td><a href="https://example.org">Open</a></td></tr></table>' +
+        '<code>SECRET</code><p hidden>HIDDEN</p><p style="display:none">INVISIBLE</p>' +
+        '<div style="font-size:0"><p style="font-size:14px">Later part</p></div><img src="https://example.org/private.png">',
+    });
+    Object.assign(__readerFixture.bodies[90], { subject: 'Follow up', text: 'Please confirm by Monday.' });
+  `);
+  await open(100);
+  await waitFor(`document.querySelector('.translation-bar button') && document.querySelector('#mail-frame')?._fitDoc`, "Apple translation offer");
+  check("detection alone never translates", await run(`return !__appleMock.calls.length;`));
+  const translateButton = async () => run(`document.querySelector('.translation-bar button').click();`);
+  await translateButton();
+  await waitFor(`document.querySelector('.translation-bar [aria-pressed=true]')`, "translated controls");
+  check("translations keep original frame, links, blocked images and draft sources", await run(`
+    const doc = document.querySelector('#mail-frame').contentDocument;
+    const request = __appleMock.calls[0];
+    window.__translatedFrame = doc;
+    return request.source === 'en' && request.texts.join('|') === 'Receipt|Please confirm|Open|Later part' &&
+      doc.querySelector('td').textContent === '译<Please confirm>' &&
+      doc.querySelector('a').textContent === '译<Open>' && !doc.querySelector('a open') &&
+      doc.querySelector('a').getAttribute('href') === 'https://example.org' &&
+      doc.querySelector('img').getAttribute('src') === 'https://example.org/private.png' &&
+      !!document.querySelector('[data-remote-img-bar]') &&
+      document.querySelector('.subject-line h2').textContent === '译<Receipt>' &&
+      S.msg.subject === 'Receipt' && draftFor('reply').quote.html === __readerFixture.bodies[100].html &&
+      draftFor('forward').quote.text === 'Please confirm';
+  `));
+  check("search highlights, reader redraw and bilingual toggle restore the exact original", await run(`
+    S.query = 'confirm'; highlightReaderSearch();
+    document.querySelector('#reader').dataset.sig = '';
+    renderReader();
+    const doc = document.querySelector('#mail-frame').contentDocument;
+    const modes = () => document.querySelectorAll('.translation-bar button');
+    modes()[2].click();
+    const both = doc.querySelector('td').textContent === 'Please confirm译<Please confirm>';
+    modes()[0].click();
+    const ok = both && doc === __translatedFrame && doc.querySelector('td').textContent === 'Please confirm'
+      && !!doc.querySelector('td mark') && document.querySelector('.subject-line h2').textContent === 'Receipt';
+    S.query = ''; highlightReaderSearch();
+    return ok;
+  `));
+  await open(90);
+  await waitFor(`document.querySelector('.translation-bar button')`, "plain text translation");
+  await run(`__appleMock.fail = true;`);
+  await translateButton();
+  await waitFor(`document.querySelector('.translation-bar.is-error')`, "translation retry");
+  check("failed translation keeps readable original", await run(`return document.querySelector('.mail-body .plain').textContent === S.msg.text;`));
+  await run(`__appleMock.fail = false; __appleMock.slow = true;`);
+  await translateButton();
+  await open(100);
+  await run(`__appleMock.resolve(); __appleMock.slow = false;`);
+  await waitFor(`document.querySelector('.translation-bar button')`, "reopened HTML mail");
+  check("switching messages cancels the previous request and ignores its late result", await run(`
+    return __appleMock.cancelled === __appleMock.calls[2].requestId &&
+      document.querySelector('.subject-line h2').textContent === 'Receipt';
+  `));
+  await translateButton();
+  check("same message reuses bounded in-memory translations", await run(`
+    return __appleMock.calls.length === 3 && document.querySelector('.subject-line h2').textContent === '译<Receipt>';
+  `));
+  await open(80);
+  await sleep(280);
+  check("Chinese mail has no automatic prompt", await run(`return !document.querySelector('.translation-bar');`));
 
   console.log(`Screenshots: ${screenshots.join(", ")}`);
 } catch (error) {
