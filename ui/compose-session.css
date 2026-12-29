@@ -12,7 +12,13 @@
   background: var(--elevated); border: 1px solid var(--line-strong);
   border-radius: 12px; box-shadow: var(--shadow-lg); animation: none;
 }
-#compose-host .compose-sheet > .compose-body,
+/* Keep the title, confirmations and Send outside the scrolling fields. */
+.compose-content {
+  position: relative; display: flex; flex-direction: column;
+  flex: 1 1 auto; min-height: 0; overflow-y: auto;
+}
+.compose-content .compose-editor { min-height: 100px; }
+#compose-host .compose-content > .compose-body,
 #compose-host .compose-sheet .compose-editor { min-height: 100px; max-height: 210px; }
 #compose-host .compose-sheet .compose-editor .compose-body { min-height: 100px; max-height: none; }
 
@@ -21,10 +27,6 @@
   position: static; left: auto; right: auto; bottom: auto; z-index: 12;
   width: 100%; flex: none; padding: 0 32px 16px;
   background: linear-gradient(180deg, transparent, var(--panel) 10px);
-}
-#reader #compose-host .compose-sheet {
-  max-height: min(44vh, 380px);
-  box-shadow: var(--shadow-pop);
 }
 body > #compose-host.is-docked {
   position: fixed;
@@ -37,8 +39,9 @@ body > #compose-host.is-docked {
 body.rail-collapsed > #compose-host.is-docked {
   left: calc(var(--list-w, 400px) + 32px);
 }
+#reader #compose-host .compose-sheet,
 body > #compose-host.is-docked .compose-sheet {
-  max-height: min(44vh, 380px);
+  max-height: min(clamp(280px, 44vh, 380px), calc(100vh - 32px));
   box-shadow: var(--shadow-pop);
 }
 #reader #compose-host .compose-sheet:is(.inline-headers-open, :has(.contact-picker:not([hidden])), :has(.compose-confirm:not([hidden]))),
@@ -46,8 +49,6 @@ body > #compose-host.is-docked .compose-sheet:is(.inline-headers-open, :has(.con
   max-height: min(74vh, calc(100vh - 80px));
 }
 #compose-host .compose-sheet .contact-picker {
-  flex-shrink: 1;
-  min-height: 0;
   max-height: 180px;
 }
 #compose-host .compose-sheet .recipient-chips-box {
@@ -55,7 +56,7 @@ body > #compose-host.is-docked .compose-sheet:is(.inline-headers-open, :has(.con
   overflow-y: auto;
 }
 #compose-host .compose-sheet:is(.inline-headers-open, :has(.contact-picker:not([hidden])), :has(.compose-confirm:not([hidden]))) .compose-editor,
-#compose-host .compose-sheet:is(.inline-headers-open, :has(.contact-picker:not([hidden])), :has(.compose-confirm:not([hidden]))) > .compose-body {
+#compose-host .compose-sheet:is(.inline-headers-open, :has(.contact-picker:not([hidden])), :has(.compose-confirm:not([hidden]))) .compose-content > .compose-body {
   min-height: 72px;
 }
 #app.has-docked-reply .read-scroll,
@@ -76,20 +77,35 @@ body:has(> #compose-host.is-docked:not([hidden])) #reader .read-scroll {
 /* 完整弹窗态隐藏冗余的「展开」按钮（VIS-9） */
 .compose-sheet[data-mode="expanded"] [data-action="compose-expand"] { display: none; }
 
-.compose-sheet[data-mode="inline"]:not(.inline-headers-open) > .field,
-.compose-sheet[data-mode="inline"]:not(.inline-headers-open) > .recipient-chips-box:not(:has(.is-invalid)) { display: none; }
+.compose-sheet[data-mode="inline"]:not(.inline-headers-open) .compose-content > .field,
+.compose-sheet[data-mode="inline"]:not(.inline-headers-open) .compose-content > .recipient-chips-box:not(:has(.is-invalid)) { display: none; }
 .compose-sheet[data-mode="inline"] .compose-toolbar { padding: 4px 12px; gap: 2px; }
 .compose-sheet[data-mode="inline"] .compose-toolbar:not(.is-compact) :is([data-fmt="font"], [data-fmt="size"], .select-control, .tool.color, [data-cmd="strike"], [data-cmd="align-left"], [data-cmd="align-center"], [data-cmd="align-right"], [data-cmd="table"]),
 .compose-sheet[data-mode="inline"] .compose-toolbar:not(.is-compact) .tool-sep:first-of-type,
 .compose-sheet[data-mode="inline"] .compose-quote,
 .compose-sheet[data-mode="inline"] .receipt-toggle,
 .compose-sheet[data-mode="inline"] .followup-toggle { display: none; }
+.compose-sheet { container: compose / inline-size; }
 .compose-sheet .sheet-foot { flex-wrap: wrap; }
+@container compose (max-width: 760px) {
+  .sheet-foot .hint { order: 10; flex-basis: 100%; }
+  .sheet-foot [data-action="add-attachment"] { margin-right: auto; }
+}
+@container compose (max-width: 384px) {
+  .sheet-foot :is(.primary, .secondary) { padding-inline: 10px; }
+}
 .compose-sheet .sheet-head h3 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 .compose-sheet .compose-session-tools { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .compose-sheet .followup-toggle { display: inline-flex; gap: 5px; align-items: center; font-size: 12px; color: var(--text-2); }
 .compose-sheet .followup-toggle input { accent-color: var(--accent); }
 .compose-sheet .followup-toggle select, .compose-sheet .followup-toggle .select-trigger { --select-height: 28px; max-width: 96px; font-size: 12px; border-radius: 6px; }
+
+@media (max-height: 640px) {
+  .compose-sheet[data-mode="expanded"] { height: calc(100vh - 24px); max-height: calc(100vh - 24px); }
+  .compose-sheet .sheet-head { padding-block: 6px; }
+  .compose-inline-summary { padding-block: 4px; }
+  .compose-sheet .sheet-foot { gap: 6px; padding: 8px 12px; }
+}
 
 .compose-dock {
   position: fixed; right: 16px; bottom: 12px; z-index: 44;

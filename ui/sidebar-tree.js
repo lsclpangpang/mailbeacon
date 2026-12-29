@@ -88,10 +88,10 @@
     }
     let segments = delim ? decoded.split(delim).filter(Boolean) : [decoded || f.name || f.path];
     if (!segments.length) segments = [f.name || decoded || f.path];
-    if (segments.length > 1 && segments[0].toUpperCase() === "INBOX") {
-      segments = segments.slice(1);
-    }
-    return { delim, segments };
+    const namespace = segments.length > 1 && segments[0].toUpperCase() === "INBOX"
+      ? segments.shift() + delim
+      : "";
+    return { delim, segments, namespace };
   }
 
   /**
@@ -115,6 +115,17 @@
       }
     }
 
+    // Hide INBOX only when the displayed root is unambiguous. Keep the
+    // existing group:<displayPath> collapse keys for those folders.
+    const rootNamespaces = new Map();
+    const paths = list.map((f, i) => {
+      if (!f?.path || f.role === "important") return null;
+      const parts = splitFolderSegments(f, decodedList[i], fallbackDelimiter);
+      const root = parts.segments[0];
+      if (!rootNamespaces.has(root)) rootNamespaces.set(root, new Set());
+      rootNamespaces.get(root).add(parts.namespace);
+      return parts;
+    });
     const nodeBySegmentKey = new Map();
 
     for (let i = 0; i < list.length; i++) {
@@ -139,7 +150,8 @@
         continue;
       }
 
-      const { delim, segments } = splitFolderSegments(f, decoded, fallbackDelimiter);
+      const { delim, segments, namespace } = paths[i];
+      const displayPrefix = rootNamespaces.get(segments[0]).size > 1 ? namespace : "";
       const leafLabel = f.name && (!delim || !f.name.includes(delim))
         ? f.name
         : segments[segments.length - 1];
@@ -150,18 +162,19 @@
       for (let idx = 0; idx < segments.length; idx++) {
         const seg = segments[idx];
         prefixSegments.push(seg);
-        const segKey = prefixSegments.join("\u0000");
+        // Match real folders and virtual parents by path, never by display name.
+        const segKey = [namespace, ...prefixSegments].join("\u0000");
         const isLeaf = idx === segments.length - 1;
 
         if (!isLeaf) {
           let container = nodeBySegmentKey.get(segKey);
           if (!container) {
-            const displayPath = prefixSegments.join("/");
+            const displayPath = displayPrefix + prefixSegments.join("/");
             container = {
               virtual: true,
               path: null,
               nodeKey: "group:" + displayPath,
-              label: seg,
+              label: idx === 0 ? displayPath : seg,
               fullDisplayPath: displayPath,
               role: "other",
               depth: idx,
@@ -173,16 +186,17 @@
           }
           parentChildren = container.children;
         } else {
-          const displayPath = prefixSegments.length === 1
-            ? leafLabel
-            : [...prefixSegments.slice(0, -1), leafLabel].join("/");
+          const label = idx === 0 ? displayPrefix + leafLabel : leafLabel;
+          const displayPath = idx === 0
+            ? label
+            : displayPrefix + [...prefixSegments.slice(0, -1), label].join("/");
           const existing = nodeBySegmentKey.get(segKey);
           if (existing && existing.virtual) {
             // Upgrade virtual parent in place to a real selectable parent folder.
             existing.virtual = false;
             existing.path = f.path;
             existing.nodeKey = f.path;
-            existing.label = leafLabel;
+            existing.label = label;
             existing.fullDisplayPath = displayPath;
             existing.role = f.role || "other";
             existing.folder = f;
@@ -191,7 +205,7 @@
               virtual: false,
               path: f.path,
               nodeKey: f.path,
-              label: leafLabel,
+              label,
               fullDisplayPath: displayPath,
               role: f.role || "other",
               depth: idx,

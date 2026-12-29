@@ -87,6 +87,18 @@ body.rail-collapsed:has(> #compose-host.is-docked:not([hidden])) .send-buffer-st
 .send-buffer-item button:hover:not(:disabled) { background: rgba(255, 255, 255, 0.24); }
 .send-buffer-item button:disabled { opacity: .5; cursor: default; }
 
+/* Keep Undo available while composing the next message, outside its footer. */
+body:has(#overlay .compose-sheet) { --buffer-height: 52px; }
+body:has(> #send-buffer-stack > :nth-child(2)) { --buffer-height: min(104px, 22vh); }
+body:has(#overlay .compose-sheet) #send-buffer-stack:not(:empty) {
+  bottom: 8px; max-height: var(--buffer-height); overflow-y: auto; pointer-events: auto;
+}
+body:has(> #send-buffer-stack:not(:empty)) #overlay .scrim:has(.compose-sheet) {
+  grid-template-rows: minmax(0, 1fr);
+  padding: 12px 0 calc(var(--buffer-height) + 16px);
+}
+body:has(> #send-buffer-stack:not(:empty)) #overlay .compose-sheet { max-height: 100%; }
+
 .list-updates {
   display: block; width: 100%; border: 0; border-bottom: 1px solid var(--line);
   padding: 8px 12px; color: var(--accent-fg, var(--accent)); background: var(--accent-light);
@@ -162,7 +174,7 @@ body.rail-collapsed:has(> #compose-host.is-docked:not([hidden])) .send-buffer-st
   body.rail-collapsed:has(> #compose-host.is-docked:not([hidden])) .send-buffer-stack {
     left: 50%; transform: translateX(-50%);
     width: min(560px, calc(100vw - 32px)); max-width: calc(100vw - 32px);
-    bottom: min(50vh, 440px);
+    bottom: var(--docked-reply-offset, min(50vh, 440px));
   }
 }
 @media (max-width: 700px) {

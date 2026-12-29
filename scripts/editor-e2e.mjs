@@ -349,6 +349,68 @@ try {
   `);
   check("contacts manager creates a contact", manager.after === manager.before + 1 && manager.text.includes("赵敏"), JSON.stringify(manager).slice(0, 160));
   await send("Page.captureScreenshot", { format: "png" }).then((r) => writeFileSync(OUT.replace(/\.png$/, "-contacts.png"), Buffer.from(r.result.data, "base64")));
+
+  await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+  await run(`
+    closeOverlay();
+    S.bufferRecords = [{ id: 'pending', subject: '上一封邮件', status: 'buffered', version: 1, deadline: Date.now() + 30000 }];
+    renderSendBuffer();
+    openCompose();
+  `);
+  const checkComposeSize = async (width, height, mode) => {
+    await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+    const layout = await run(`
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const sheet = activeCompose(), editor = sheet.querySelector('#c-body');
+      const send = sheet.querySelector('[data-action="send"]');
+      const visible = () => {
+        const r = send.getBoundingClientRect();
+        return [r.top + 2, r.bottom - 2].every(y => document.elementFromPoint(r.left + r.width / 2, y)?.closest('[data-action="send"]') === send);
+      };
+      const initial = visible();
+      const undo = document.querySelector('[data-buffer-action="cancel"]').getBoundingClientRect();
+      const separate = undo.bottom <= sheet.getBoundingClientRect().top || undo.top >= sheet.getBoundingClientRect().bottom;
+      const sameRow = Math.abs(send.getBoundingClientRect().top - sheet.querySelector('[data-action="compose-schedule"]').getBoundingClientRect().top) < 3;
+      editor.focus();
+      editor.scrollIntoView({ block: 'nearest' });
+      const r = editor.getBoundingClientRect();
+      const editable = editor.isContentEditable && Array.from({ length: 10 }, (_, i) =>
+        document.elementFromPoint(r.left + 24, r.top + (i + 0.5) * r.height / 10)).some(el => editor.contains(el));
+      return { initial, afterFocus: visible(), editable, separate, sameRow, mode: sheet.dataset.mode };
+    `);
+    check(`${mode} at ${width}×${height} keeps Send visible and the editor reachable`,
+      layout.initial && layout.afterFocus && layout.editable && layout.separate && layout.sameRow &&
+        layout.mode === (mode === 'reply' ? 'inline' : 'expanded'), JSON.stringify(layout));
+  };
+  await checkComposeSize(720, 480, 'new mail');
+  await run(`document.querySelector('[data-action="show-cc"]').click();`);
+  await checkComposeSize(720, 480, 'new mail with CC');
+  const quoted = await run(`
+    closeComposeView(activeCompose());
+    S.sel = selectionOf(currentList()[0]);
+    const content = '<p class="amount">123.45</p>';
+    const print = '<style media="print">.amount{padding:10px}</style>';
+    const raw = '<style media="(prefers-color-scheme: dark)">.amount{color:#fff}</style>' +
+      '<style media="(prefers-color-scheme: dark), print">.amount{padding:10px}</style>';
+    S.msg = { from: { addr: 'sender@example.invalid' }, to: [], cc: [], subject: 'test',
+      date: Date.now(), html: print + content, replyHtml: raw + content, text: '123.45' };
+    render();
+    openCompose({ ...draftFor('reply'), mode: 'inline' });
+    const sheet = activeCompose();
+    const styles = html => {
+      const template = document.createElement('template');
+      template.innerHTML = html;
+      return [...template.content.querySelectorAll('style')].filter(s => s.textContent.includes('.amount'))
+        .map(s => [s.media, s.textContent]);
+    };
+    const sent = buildDraft(sheet).htmlBody;
+    return { preview: styles(window.MailPulseQuote.previewDocument(sheet._quotePreview)), sent: styles(sent), amount: sent.includes('123.45') };
+  `);
+  check("reply preserves print restrictions and drops dark-only styles in both preview and outgoing HTML",
+    quoted.amount && quoted.sent.length === 1 && quoted.sent[0][0] === 'print' && quoted.sent[0][1].includes('10px')
+      && JSON.stringify(quoted.sent) === JSON.stringify(quoted.preview), JSON.stringify(quoted));
+  await checkComposeSize(960, 600, 'reply');
+  await checkComposeSize(720, 480, 'reply');
 } catch (e) {
   check("script error", false, String(e).slice(0, 400));
 } finally {

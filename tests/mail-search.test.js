@@ -11,6 +11,18 @@ test('virtual folders preserve their exact view and retain account boundary', ()
   const input=search.request({acct:'a',folder:'__unread',query:'报告',searchScope:'folder',searchFilters:{}});
   assert.equal(input.scope,'folder'); assert.equal(input.folder,'__unread'); assert.equal(input.accountId,'a'); assert.equal(input.unreadOnly,true);
 });
+test('attachment and reminder panels search a real account scope, including saved searches', () => {
+  for (const folder of ['__attachments', '__snoozed', '__reminders']) {
+    const state = { acct: 'a', folder, query: '报告', searchScope: 'folder' };
+    const account = search.request(state);
+    assert.equal(account.scope, 'account');
+    assert.equal(account.accountId, 'a');
+    assert.equal(search.request({ ...state, acct: 'all' }).scope, 'all');
+    assert.equal(search.request({ ...state, searchScope: 'all' }).scope, 'all');
+    const saved = search.captureSpec(state, [{ id: 'a' }], { a: [{ path: 'INBOX' }, { path: 'Trash', role: 'trash' }] });
+    assert.deepEqual(saved.targets.map(t => t.folder), ['INBOX']);
+  }
+});
 test('message references require a known mailbox generation and keep receive endpoint identity', () => {
   assert.equal(search.source({accountId:'a',folder:'INBOX',uid:1,receiveEpoch:2}),null);
   assert.deepEqual(search.source({accountId:'a',folder:'INBOX',uid:1,receiveEpoch:2,uidValidity:7}),{accountId:'a',folder:'INBOX',uid:1,receiveEpoch:2,uidValidity:7});

@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createQuote, composeBody, previewDocument, sanitizeCss, safeUrl } = require('../ui/compose-quote.js');
+const { createQuote, composeBody, previewDocument, sanitizeCss, sanitizeStyleBlock, safeUrl } = require('../ui/compose-quote.js');
 
 test('a plain-text reply preserves the original text with quoted lines', () => {
   const quote = createQuote({ text: '原文第一行\r\n\r\n第二行', header: '小李写道：' });
@@ -54,6 +54,26 @@ test('safe CSS keeps table layout, text formatting and media queries', () => {
   assert.match(result, /border-collapse: collapse/);
   assert.match(result, /font-weight: bold/);
   assert.match(result, /@media \(max-width: 600px\)/);
+});
+
+test('quoted styles drop dark-only conditions and preserve the remaining media restriction', () => {
+  const css = '.amount{color:#fff}';
+  assert.equal(sanitizeStyleBlock(css, 'only screen and (prefers-color-scheme: dark)'), null);
+  assert.deepEqual(sanitizeStyleBlock(css, '(prefers-color-scheme: dark), screen and\n\t(max-width: 600px)'), {
+    css: '.mailpulse-original .amount {color:#fff}', media: 'screen and (max-width: 600px)',
+  });
+  for (const media of ['print', '(prefers-color-scheme: light)', 'not all and (prefers-color-scheme: dark)', '']) {
+    assert.deepEqual(sanitizeStyleBlock(css, media), { css: '.mailpulse-original .amount {color:#fff}', media });
+  }
+  assert.equal(sanitizeStyleBlock(css, 'screen\x07and (min-width: 10px)'), null);
+});
+
+test('quoted style media never bypasses CSS scoping, nested dark filtering or declaration sanitization', () => {
+  const dark = '@media (prefers-color-scheme: dark){p{color:#fff}}';
+  assert.equal(sanitizeStyleBlock(dark, 'screen'), null);
+  assert.deepEqual(sanitizeStyleBlock(dark + 'p{color:red;background:url(javascript:bad())}', 'print'), {
+    css: '.mailpulse-original p {color:red}', media: 'print',
+  });
 });
 
 test('CSS removes imports, executable legacy properties and unsafe URL schemes including escapes', () => {

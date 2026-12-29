@@ -652,6 +652,18 @@
     return out;
   }
 
+  // A media restriction belongs to the whole stylesheet. Losing it during
+  // attribute cleanup would apply conditional rules to every recipient.
+  function sanitizeStyleBlock(source, media) {
+    const raw = String(media || "");
+    if (raw.length > MAX_CSS_LENGTH || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(raw)) return null;
+    const filtered = filterDarkMediaQueryList(raw);
+    if (filtered.kind === "drop") return null;
+    const css = sanitizeCss(source);
+    if (!css) return null;
+    return { css, media: (filtered.value ?? raw).trim().replace(/\s+/g, " ") };
+  }
+
   function cidFromUrl(value) {
     if (!/^cid:/i.test(value) || !safeUrl(value, true)) return null;
     try { return decodeURIComponent(value.slice(4)); } catch (_) { return value.slice(4); }
@@ -749,8 +761,16 @@
       if (remove.has(element.localName) || element.namespaceURI !== "http://www.w3.org/1999/xhtml") { element.remove(); continue; }
       if (element.localName === "img" && isRemoteTrackingPixelImg(element)) { pixelsToRemove.push(element); continue; }
       if (!allowed.has(element.localName) && element.localName !== "mailpulse-body") { unwrap(element); continue; }
-      sanitizeElement(element);
-      if (element.localName === "style") element.textContent = sanitizeCss(element.textContent);
+      if (element.localName === "style") {
+        const block = sanitizeStyleBlock(element.textContent, element.getAttribute("media"));
+        if (!block) { element.remove(); continue; }
+        // Match the reader: only media is needed on a sanitized stylesheet.
+        for (const attr of [...element.attributes]) element.removeAttribute(attr.name);
+        if (block.media) element.setAttribute("media", block.media);
+        element.textContent = block.css;
+      } else {
+        sanitizeElement(element);
+      }
     }
     for (const pixel of pixelsToRemove) pixel.remove();
     const originalBody = fragment.querySelector("mailpulse-body");
@@ -1165,6 +1185,7 @@
     previewDocument,
     sanitizeHtml,
     sanitizeCss,
+    sanitizeStyleBlock,
     safeUrl,
     normalizeUrl,
     cssCids,

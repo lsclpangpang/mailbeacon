@@ -180,6 +180,8 @@ test('responsive drawer manages inert state, aria-expanded, focus restoration, E
   ctx.setDrawerOpen(true);
   assert.equal(ctx.isDrawerOpen(), true);
   assert.equal(ctx.sidebar.inert, false);
+  assert.equal(ctx.list.inert, true);
+  assert.equal(ctx.reader.inert, true);
   assert.equal(ctx.drawerTrigger.getAttribute('aria-expanded'), 'true');
   assert.equal(ctx.sideToggle.getAttribute('aria-label'), '关闭导航菜单');
   assert.equal(ctx.sideToggle.focused, 1, 'opening drawer moves focus into drawer');
@@ -196,6 +198,8 @@ test('responsive drawer manages inert state, aria-expanded, focus restoration, E
   assert.equal(prevented, true);
   assert.equal(ctx.isDrawerOpen(), false);
   assert.equal(ctx.sidebar.inert, true);
+  assert.equal(ctx.list.inert, false);
+  assert.equal(ctx.reader.inert, false);
   assert.equal(ctx.drawerTrigger.focused, 1, 'closing drawer via Escape restores focus to trigger');
 
   // Resizing back to desktop clears drawer-open and un-inerts sidebar.
@@ -204,7 +208,34 @@ test('responsive drawer manages inert state, aria-expanded, focus restoration, E
   ctx.applyLayout();
   assert.equal(ctx.isDrawerOpen(), false);
   assert.equal(ctx.sidebar.inert, false);
+  assert.equal(ctx.list.inert, false);
+  assert.equal(ctx.reader.inert, false);
   assert.equal(ctx.sideToggle.getAttribute('aria-label'), '收起侧栏');
+});
+
+test('drawer blocks mail shortcuts and native actions until closed', async () => {
+  const ctx = loadAppContext({ innerWidth: 800 });
+  const m = { accountId: 'a', folder: 'INBOX', uid: 9, receiveEpoch: 1, uidValidity: 7 };
+  ctx.S.accounts = [{ id: 'a', email: 'a@example.test' }];
+  ctx.S.acct = 'a';
+  ctx.S.folders.a = [{ path: 'INBOX', role: 'inbox' }, { path: 'Trash', role: 'trash' }];
+  ctx.S.lists.set('a|INBOX', [m]);
+  ctx.S.sel = { ...m };
+  const ops = [];
+  ctx.setRunMailOperation(action => ops.push(action));
+  const trashEnabled = () => ctx.nativeMenuStates().find(item => item.id === 'trash').enabled;
+  assert.equal(trashEnabled(), true);
+  ctx.setDrawerOpen(true);
+  for (const key of ['s', 'u', 'Delete', 'e']) {
+    ctx.onKey({ key, target: ctx.sideToggle, preventDefault() {} });
+  }
+  await ctx.runNativeMenuAction('trash');
+  assert.deepEqual(ops, []);
+  assert.equal(trashEnabled(), false);
+  ctx.setDrawerOpen(false);
+  assert.equal(trashEnabled(), true);
+  ctx.onKey({ key: 's', target: ctx.drawerTrigger, preventDefault() {} });
+  assert.deepEqual(ops, ['flagged']);
 });
 
 test('welcome screen toggles is-welcome guard, clears drawer, and CSS preserves mobile reader visibility', () => {
@@ -320,7 +351,7 @@ test('settings-nav uses static flow without negative margins and responsive inse
 
 test('docked quick-reply expands height when headers/picker/confirm open and scopes 210px cap away from nested compose-body', () => {
   const composeCss = readUi('compose-session.css');
-  assert.match(composeCss, /#compose-host\s+\.compose-sheet\s*>\s*\.compose-body,\s*[\r\n]+#compose-host\s+\.compose-sheet\s+\.compose-editor\s*\{[^}]*max-height:\s*210px;/);
+  assert.match(composeCss, /#compose-host\s+\.compose-content\s*>\s*\.compose-body,\s*[\r\n]+#compose-host\s+\.compose-sheet\s+\.compose-editor\s*\{[^}]*max-height:\s*210px;/);
   assert.match(composeCss, /#compose-host\s+\.compose-sheet\s+\.compose-editor\s+\.compose-body\s*\{[^}]*max-height:\s*none;/);
   assert.match(composeCss, /\.inline-headers-open[\s\S]*max-height:\s*min\(74vh,\s*calc\(100vh\s*-\s*80px\)\)/);
 });

@@ -87,6 +87,40 @@ test('build infers /, ., and \\ delimiters, explicit delimiter, and never falsel
   assert.equal(explicit.roots[0].children[0].children[0].label, 'Core');
 });
 
+test('INBOX and top-level folders with the same name keep their own children in either listing order', () => {
+  for (const d of ['/', '.', '\\', ':']) {
+    const inbox = 'INBOX' + d + 'Work';
+    const paths = ['Work', inbox, inbox + d + 'A', 'Work' + d + 'B'];
+    const folders = paths.map(path => ({ path, name: path.split(d).at(-1), role: 'other' }));
+    for (const list of [folders, folders.slice().reverse()]) {
+      const tree = treeMod.build(list);
+      assert.equal(tree.roots.length, 2);
+      for (const [parent, child] of [['Work', paths[3]], [inbox, paths[2]]]) {
+        const root = tree.roots.find(node => node.path === parent);
+        assert.deepEqual(root.children.map(node => node.path), [child]);
+        assert.deepEqual(tree.ancestorMap.get(child), [parent]);
+        assert.equal(root.label, parent);
+        assert.equal(root.children[0].fullDisplayPath, parent + '/' + child.split(d).at(-1));
+      }
+    }
+  }
+});
+
+test('same-named virtual parents in separate namespaces have independent, stable collapse keys', () => {
+  const paths = ['INBOX/Work/Team/A', 'Work/Team/B'];
+  const folders = paths.map(path => ({ path, name: path, role: 'other' }));
+  for (const list of [folders, folders.slice().reverse()]) {
+    const tree = treeMod.build(list);
+    assert.equal(tree.roots.length, 2);
+    assert.deepEqual(tree.ancestorMap.get(paths[0]), ['group:INBOX/Work', 'group:INBOX/Work/Team']);
+    assert.deepEqual(tree.ancestorMap.get(paths[1]), ['group:Work', 'group:Work/Team']);
+  }
+  const mixed = treeMod.build([folders[0], { path: 'Work', name: 'Work', role: 'other' }]);
+  assert.equal(mixed.roots.length, 2);
+  assert.equal(mixed.roots[0].virtual, true);
+  assert.equal(mixed.roots[1].children.length, 0);
+});
+
 test('build keeps [Gmail]/Important at root, synthesizes & upgrades virtual parents, and populates ancestorMap', () => {
   const mutf7Nested = '&W1hoYw-/&UXZO1mV2-A/&m47g1g-';
   const mutf7Leaf = treeMod.decodeMutf7('&m47g1g-');
