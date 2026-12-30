@@ -271,7 +271,7 @@ test('open_inline_image backend materializes into private inline-images cache an
   assert.match(cleanup, /INLINE_IMAGES_DIR:\s*&str\s*=\s*"inline-images"/, 'private inline image cache lives under inline-images/');
   assert.match(cleanup, /private_fs::create_private_dir/, 'inline-images directory must enforce private permissions');
   assert.match(cleanup, /private_fs::protect_file/, 'materialized inline image files must enforce private permissions');
-  const handlers = lib.match(/generate_handler!\[([\s\S]*?)\]/);
+  const handlers = lib.match(/generate_handler!\[([\s\S]*?)\]\)/);
   assert.ok(handlers, 'generate_handler! list missing');
   for (const cmd of ['open_inline_image', 'fetch_mail_image', 'save_inline_image']) {
     assert.match(handlers[1], new RegExp(`\\b${cmd}\\b`), `${cmd} must be registered in generate_handler!`);

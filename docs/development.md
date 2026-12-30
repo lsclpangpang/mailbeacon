@@ -19,6 +19,8 @@ npx tauri dev              # 在本机运行
 npx tauri build --target universal-apple-darwin --bundles dmg
 ```
 
+macOS 构建需要包含 macOS 15 或更新 SDK 的 Xcode 或命令行工具，以及 Swift 6 或更新编译器。构建脚本为目标架构编译 `src-tauri/native/MailTranslation.swift`，弱链接 Translation 框架，保留 macOS 11 最低系统要求。Windows 和 Linux 构建不调用 Swift。
+
 Windows 本地开发需安装 MSVC 的 C++ 桌面构建工具、Rust MSVC 工具链、Node.js 和 WebView2，参照 [Tauri Windows 环境要求](https://v2.tauri.app/start/prerequisites/#windows)。在 Windows 执行：
 
 ```sh
@@ -139,6 +141,10 @@ GITHUB_REPOSITORY=lsclpangpang/mailbeacon RELEASE_VERSION=0.18.1 RELEASE_KEEP_CO
 Windows 安装包暂未签名；公开分发可配置 [Windows 代码签名](https://v2.tauri.app/distribute/sign/windows/)。签名与本地授权码的加密存储无关。
 
 Windows 差异：PDF 交给默认应用，图片仍在应用内预览；附件「打开方式」调用系统选择器，文件管理器入口显示资源管理器。保留原生标题栏，将菜单收进左上角入口；仅隐藏菜单栏，不移除注册，继续保留 Ctrl 快捷键。macOS 菜单栏、红绿灯布局和 About 打开路径不变。Windows 安装验证检查实际菜单句柄和标题栏样式，并操作菜单展开、Esc 关闭、Ctrl+N 写信及重启恢复。通知通过本机随机票据链接激活应用，启动完成后才定位邮件，账户接收身份不符或票据过期时不打开旧邮件。验收清单见 [Windows 适配记录](plans/2026-10-22-windows-support.md)。
+
+## 邮件翻译验证
+
+macOS 上的 Rust 测试会调用原生桥识别英文。在 macOS 15 或更新版本上，还应使用模拟英文邮件实测一次语言包下载、取消、翻译和断网重试。验证时可用一封包含链接、表格和图片的 HTML 邮件，检查原文切换、图片拦截和回复引用。早期 macOS 应能正常启动且不显示翻译入口。跨平台的 `npm run test:reader-e2e` 会模拟原生接口，覆盖阅读器交互，不下载语言包。
 
 ## 实现导航
 
