@@ -3268,12 +3268,7 @@ async fn remove_account(state: State<'_, AppState>, account_id: String) -> CmdRe
 async fn list_folders(state: State<'_, AppState>, account_id: String) -> CmdResult<Vec<Folder>> {
     let mut folders = state.folders(&account_id).await.map_err(err)?;
     // 有本地草稿时才显示这个虚拟文件夹
-    if !state
-        .local_drafts
-        .list(&account_id)
-        .unwrap_or_default()
-        .is_empty()
-    {
+    if state.local_drafts.count(&account_id).unwrap_or_default() > 0 {
         folders.push(Folder {
             path: drafts::LOCAL_DRAFTS.into(),
             name: "本地草稿".into(),
@@ -3389,9 +3384,10 @@ async fn list_messages(
         if before.is_some() || flagged_only || unread_only {
             return Ok(MessagePage::whole(Vec::new()));
         }
+        let acct = state.configured_account(&account_id).map_err(err)?;
         return state
             .local_drafts
-            .list(&account_id)
+            .list(&account_id, acct.receive_epoch)
             .map(MessagePage::whole)
             .map_err(err);
     }
@@ -3399,7 +3395,7 @@ async fn list_messages(
         if before.is_some() || flagged_only || unread_only {
             return Ok(MessagePage::whole(Vec::new()));
         }
-        let (acct, _) = state.account(&account_id).map_err(err)?;
+        let acct = state.configured_account(&account_id).map_err(err)?;
         let sent = state.outbox_sent.lock().unwrap().clone();
         return Ok(MessagePage::whole(
             state
@@ -3408,7 +3404,7 @@ async fn list_messages(
                 .map_err(err)?
                 .iter()
                 .filter(|i| !sent.contains(&(i.account_id.clone(), i.id)))
-                .map(|i| i.summary(&acct.name, &acct.email))
+                .map(|i| i.summary(&acct.name, &acct.email, acct.receive_epoch))
                 .collect(),
         ));
     }

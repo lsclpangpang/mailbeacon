@@ -29,6 +29,86 @@ fn meta(id: &str) -> BufferInput {
 const RAW: &[u8] = b"From: me@example.com\r\nTo: you@example.com\r\nSubject: hi\r\n\r\nsent";
 const DRAFT:&[u8]=b"From: me@example.com\r\nBcc: hidden@example.com\r\nDisposition-Notification-To: me@example.com\r\n\r\ndraft";
 #[test]
+fn send_buffer_draft_refs_are_atomic_with_publication() {
+    let d = tempfile::tempdir().unwrap();
+    let store = Store::open(d.path()).unwrap();
+    let db = Connection::open(d.path().join("local.db")).unwrap();
+    let refs = vec![crate::drafts::DraftRef {
+        account_id: "a".into(),
+        receive_epoch: 1,
+        folder: "Drafts".into(),
+        uid: Some(42),
+        uid_validity: Some(7),
+        message_id: "<draft@example.com>".into(),
+        superseded: vec![],
+    }];
+    let publish =
+        || store.enqueue_buffer_with_drafts(input("b1"), RAW, DRAFT, meta("r1"), refs.clone());
+    // Simulate failure precisely when the draft references are persisted.
+    db.execute_batch("
+        CREATE TRIGGER fail_insert BEFORE INSERT ON send_records
+        WHEN json_extract(NEW.record,'$.draftRefs') IS NOT NULL BEGIN SELECT RAISE(ABORT,'full'); END;
+        CREATE TRIGGER fail_update BEFORE UPDATE ON send_records
+        WHEN json_extract(NEW.record,'$.draftRefs') IS NOT NULL BEGIN SELECT RAISE(ABORT,'full'); END;
+    ").unwrap();
+    assert!(publish().is_err());
+    assert!(store.pending_buffers().unwrap().is_empty());
+    assert!(!store.owns_compose_session("session").unwrap());
+    db.execute_batch("DROP TRIGGER fail_insert; DROP TRIGGER fail_update;")
+        .unwrap();
+    let record = publish().unwrap();
+    assert_eq!(record.version, 1);
+    assert_eq!(publish().unwrap().version, record.version);
+    let claim = store
+        .claim_buffered("b1", 2000, false, "smtp-a", None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.record.draft_refs, refs);
+    assert!(!claim.record.drafts_cleaned);
+}
+
+#[test]
+fn send_buffer_unreadable_raw_pauses_without_retrying_or_losing_the_draft() {
+    for missing in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open(d.path()).unwrap();
+        let record = store
+            .enqueue_buffer(input("b1"), RAW, DRAFT, meta("r1"))
+            .unwrap();
+        let path = d.path().join("send-records/b1.eml");
+        if missing {
+            std::fs::remove_file(&path).unwrap();
+        } else {
+            std::fs::write(&path, b"truncated").unwrap();
+        }
+        assert!(
+            store
+                .claim_buffered("b1", 2000, false, "smtp-a", None)
+                .is_err()
+        );
+        let paused = store.get("b1").unwrap().unwrap();
+        assert_eq!(paused.status, Status::Paused);
+        assert!(paused.version > record.version);
+        assert!(paused.error.is_some());
+        assert!(store.pending_buffers().unwrap().is_empty());
+        assert_eq!(store.buffer_draft("b1").unwrap(), DRAFT);
+        std::fs::write(&path, RAW).unwrap();
+        assert!(
+            store
+                .claim_buffered("b1", 3000, false, "smtp-a", None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .claim_buffered("b1", 3000, true, "smtp-a", Some(paused.version))
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+#[test]
 fn send_buffer_deadline_cancel_and_old_begin_have_one_authority() {
     let d = tempfile::tempdir().unwrap();
     let s = Store::open(d.path()).unwrap();

@@ -71,13 +71,25 @@ impl Store {
         }
         Ok(None)
     }
-    /// Publish immutable raw/draft files and queue metadata as one database transaction.
+    #[cfg(test)]
     pub fn enqueue_buffer(
         &self,
         input: NewRecord,
         raw: &[u8],
         draft: &[u8],
         meta: BufferInput,
+    ) -> Result<Record> {
+        self.enqueue_buffer_with_drafts(input, raw, draft, meta, vec![])
+    }
+    /// Publish the queue entry and its draft references together. A zero-delay
+    /// worker can claim it as soon as this transaction commits.
+    pub fn enqueue_buffer_with_drafts(
+        &self,
+        input: NewRecord,
+        raw: &[u8],
+        draft: &[u8],
+        meta: BufferInput,
+        draft_refs: Vec<crate::drafts::DraftRef>,
     ) -> Result<Record> {
         valid_id(&input.id)?;
         valid_id(&meta.request_id)?;
@@ -153,8 +165,8 @@ impl Store {
             deadline: Some(meta.deadline),
             copy_attempts: 0,
             next_copy_at: 0,
-            draft_refs: Vec::new(),
-            drafts_cleaned: true,
+            drafts_cleaned: draft_refs.is_empty(),
+            draft_refs,
         };
         tx.execute("INSERT INTO send_records(id,account_id,created_at,previous_id,record) VALUES(?1,?2,?3,NULL,?4)",params![record.id,record.account_id,record.created_at,serde_json::to_string(&record)?])?;
         let m = Metadata {
@@ -226,7 +238,9 @@ impl Store {
         sender: &str,
         expected: Option<u64>,
     ) -> Result<Option<Claimed>> {
-        let raw = self.raw(id)?;
+        // Keep file I/O outside the transaction. Check cancellation and version
+        // before publishing even a read failure, so a late worker cannot undo either.
+        let raw = self.raw(id);
         let mut conn = self.conn.lock().map_err(|_| anyhow!("发送记录锁不可用"))?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut r = read_record(&tx, id)?.ok_or_else(|| anyhow!("发送记录不存在"))?;
@@ -251,6 +265,18 @@ impl Store {
         if !force && at < m.input.deadline {
             return Ok(None);
         }
+        let raw = match raw {
+            Ok(raw) => raw,
+            Err(error) => {
+                r.status = Status::Paused;
+                r.error = Some(format!("发送已暂停，请恢复草稿后重试。{error:#}"));
+                r.updated_at = at;
+                r.version += 1;
+                write_record(&tx, &r)?;
+                tx.commit()?;
+                return Err(error);
+            }
+        };
         r.status = Status::Submitting;
         r.error = None;
         r.updated_at = at;
@@ -388,6 +414,33 @@ impl Store {
         {
             bail!("原发送状态或身份已改变");
         }
+        // 旧版手动重发没有保存 scheduledId，沿原记录找回定时任务。
+        let mut scheduled_id = parent.scheduled_id;
+        if scheduled_id.is_none() && parent.previous_id.is_some() {
+            scheduled_id = tx
+                .query_row(
+                    "WITH RECURSIVE parents(id) AS (
+                    SELECT ?1 UNION
+                    SELECT r.previous_id FROM send_records r JOIN parents p ON r.id=p.id
+                    WHERE r.account_id=?2 AND r.previous_id IS NOT NULL
+                )
+                SELECT json_extract(record,'$.scheduledId') FROM send_records
+                WHERE id IN (SELECT id FROM parents) AND account_id=?2
+                AND json_extract(record,'$.scheduledId') IS NOT NULL LIMIT 1",
+                    params![previous, parent.account_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+        }
+        if let Some(id) = scheduled_id {
+            let attempts = Self::scheduled_records_in(&tx, &parent.account_id, id, None)?;
+            if attempts
+                .iter()
+                .any(|r| matches!(r.status, Status::Accepted | Status::Submitting))
+            {
+                bail!("这封定时邮件已发送或正在发送，请刷新发送记录");
+            }
+        }
         let mut inherited = metadata(&tx, previous)?;
         self.persist_file(&input.id, "eml", raw)?;
         if let (Some(m), Some(draft)) = (inherited.as_mut(), draft.as_ref()) {
@@ -405,7 +458,7 @@ impl Store {
             recipients: input.recipients,
             message_id: input.message_id,
             endpoint: input.endpoint,
-            scheduled_id: None,
+            scheduled_id,
             previous_id: Some(previous.into()),
             created_at: now(),
             updated_at: now(),

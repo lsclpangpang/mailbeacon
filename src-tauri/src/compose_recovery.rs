@@ -150,23 +150,24 @@ impl ComposeRecovery {
             return;
         };
         let mut referenced = std::collections::HashSet::new();
-        if let Ok(entries) = std::fs::read_dir(&self.dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".json")) else {
-                    continue;
-                };
-                match self.read(id) {
-                    Ok(Some(record)) if !record.deleted => {
-                        for att in record.attachments {
-                            if let Some(h) = att.blob_hash {
-                                referenced.insert(h);
-                            }
-                        }
+        // 必须完整扫描所有快照才能判断附件未被引用。任何读取失败都留待下次清理。
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { return };
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".json")) else {
+                continue;
+            };
+            let Ok(Some(record)) = self.read(id) else {
+                return;
+            };
+            if !record.deleted {
+                for att in record.attachments {
+                    if let Some(h) = att.blob_hash {
+                        referenced.insert(h);
                     }
-                    Ok(_) => {}
-                    // 存在暂时不可读/损坏快照时保守中止 GC，绝不误删潜在引用。
-                    Err(_) => return,
                 }
             }
         }
@@ -823,6 +824,34 @@ mod tests {
         assert_eq!(record.editor["followupSeconds"], 86400);
     }
     #[test]
+    #[cfg(unix)]
+    fn recovery_gc_keeps_live_attachments_when_snapshot_directory_cannot_be_listed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = ComposeRecovery::new(dir.path().to_owned());
+        store
+            .save(
+                "live",
+                1,
+                json!({"accountId":"a"}),
+                json!({}),
+                vec![OutgoingAttachment {
+                    name: "report.txt".into(),
+                    content_type: "text/plain".into(),
+                    data: b"report".to_vec(),
+                }],
+            )
+            .unwrap();
+        let attachment = store.restore("live").unwrap().attachments.remove(0);
+        let previous = std::fs::metadata(dir.path()).unwrap().permissions();
+        // Existing files and blobs/ are accessible, but listing the parent can fail.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o300)).unwrap();
+        store.gc_unreferenced_blobs_unlocked();
+        std::fs::set_permissions(dir.path(), previous).unwrap();
+        assert_eq!(store.attachment_bytes(&attachment).unwrap(), b"report");
+    }
+
+    #[test]
     fn sidecar_blobs_keep_session_json_tiny_support_legacy_base64_and_gc_on_remove() {
         let dir = tempfile::tempdir().unwrap();
         let store = ComposeRecovery::new(dir.path().to_owned());
@@ -867,6 +896,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(updated.revision, 2);
+        // 重启后只靠已落盘的快照和附件即可恢复到最后一版。
+        drop(store);
+        let store = ComposeRecovery::new(dir.path().to_owned());
+        assert_eq!(store.restore("big-session").unwrap().revision, 2);
         assert_eq!(
             store
                 .attachment_bytes(&store.restore("big-session").unwrap().attachments[0])

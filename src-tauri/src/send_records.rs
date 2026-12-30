@@ -387,10 +387,25 @@ impl Store {
         legacy_key: &str,
     ) -> Result<Vec<Record>> {
         let conn = self.conn.lock().map_err(|_| anyhow!("发送记录锁不可用"))?;
+        Self::scheduled_records_in(&conn, account, scheduled_id, Some(legacy_key))
+    }
+    fn scheduled_records_in(
+        conn: &Connection,
+        account: &str,
+        scheduled_id: u32,
+        legacy_key: Option<&str>,
+    ) -> Result<Vec<Record>> {
+        // Older manual retries kept only previous_id. Follow their entire chain,
+        // including after an upgrade with an interrupted submission.
         let mut stmt = conn.prepare(
-            "SELECT record FROM send_records
-             WHERE account_id=?1
-               AND (id=?2 OR json_extract(record, '$.scheduledId')=?3)
+            "WITH RECURSIVE attempts(id) AS (
+                 SELECT id FROM send_records
+                 WHERE account_id=?1 AND (id=?2 OR json_extract(record, '$.scheduledId')=?3)
+                 UNION
+                 SELECT child.id FROM send_records child JOIN attempts a ON child.previous_id=a.id
+                 WHERE child.account_id=?1
+             )
+             SELECT record FROM send_records WHERE id IN (SELECT id FROM attempts)
              ORDER BY created_at DESC, id DESC",
         )?;
         let rows = stmt.query_map(params![account, legacy_key, scheduled_id], |r| {

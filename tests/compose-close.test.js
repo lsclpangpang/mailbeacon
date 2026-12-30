@@ -551,6 +551,70 @@ test('closing a changed message offers to save it as a draft', async () => {
   assert.ok(app.notices.some((n) => String(n).includes('草稿')));
 });
 
+test('saving a recovered compose without editing writes the latest content before clearing recovery', async () => {
+  const older = { accountId: 'a', folder: 'Drafts', uid: 8, uidValidity: 1, messageId: '<old@x>' };
+  for (const serverDraft of [null, older]) {
+    const app = setup(async (cmd, input) => {
+      if (cmd === 'compose_recovery_restore') return {
+        sessionId: 'recovered', revision: 7, draft: { accountId: 'a', subject: '计划' },
+        editor: { html: '<div>重启前最后一行</div>', serverDraft },
+        attachments: [{ token: 'restored', name: 'plan.pdf', size: 42 }],
+      };
+      if (cmd === 'clean_html') return input.html;
+      if (cmd === 'save_draft') return { ...older, uid: 9, messageId: '<new@x>' };
+    }, { sessions: true });
+    await app.api.restoreComposeRecovery('recovered');
+    await app.click('compose-close');
+    await app.click('compose-save-draft');
+    const writes = app.calls.filter(c => c.cmd === 'save_draft');
+    assert.equal(writes.length, 1);
+    assert.deepEqual(plain(writes[0].input.previous), serverDraft);
+    assert.match(writes[0].input.draft.body, /重启前最后一行/);
+    assert.equal(writes[0].input.draft.attachments[0].token, 'restored');
+    assert.ok(app.calls.findIndex(c => c.cmd === 'compose_recovery_remove') > app.calls.indexOf(writes[0]));
+    assert.equal(app.$('.compose-sheet'), null);
+  }
+});
+
+test('a failed save after recovery keeps the only copy and permits retry', async () => {
+  let attempts = 0;
+  const app = setup(async cmd => {
+    if (cmd === 'save_draft') {
+      if (++attempts === 1) throw Error('disk full');
+      return { accountId: 'a', folder: 'Drafts', uid: 5 };
+    }
+  }, { sessions: true });
+  app.open({ ...reply, body: '尚未同步', recovery: { sessionId: 'only-copy', revision: 1, editor: {} } });
+  await app.click('compose-close');
+  await app.click('compose-save-draft');
+  assert.match(app.body(), /尚未同步/);
+  assert.equal(app.calls.some(c => c.cmd === 'compose_recovery_remove'), false);
+  await app.click('compose-close');
+  await app.click('compose-save-draft');
+  assert.equal(attempts, 2);
+  assert.equal(app.$('.compose-sheet'), null);
+});
+
+test('save and start another compose stores the prefilled first draft even without keystrokes', async () => {
+  const app = setup(async cmd => cmd === 'save_draft' ? { accountId: 'a', folder: 'Drafts', uid: 7 } : undefined, { sessions: true });
+  app.open(reply);
+  app.open({ accountId: 'b', subject: '下一封' });
+  await app.click('compose-next');
+  assert.equal(app.calls.find(c => c.cmd === 'save_draft')?.input.draft.subject, reply.subject);
+  assert.equal(app.$('#c-subject').value, '下一封');
+  await app.click('compose-close');
+});
+
+test('a missing save acknowledgement never discards the restored changes or the original', async () => {
+  const originalDraft = { accountId: 'a', folder: 'Drafts', uid: 2 };
+  const app = setup(async cmd => cmd === 'save_draft' ? null : undefined, { sessions: true });
+  app.open({ ...reply, body: '恢复的修改', recovery: { sessionId: 'no-ack', revision: 1, editor: { originalDraft } } });
+  await app.click('compose-close');
+  await app.click('compose-save-draft');
+  assert.match(app.body(), /恢复的修改/);
+  assert.equal(app.calls.some(c => ['delete_draft', 'compose_recovery_remove'].includes(c.cmd)), false);
+});
+
 test('a failed draft save keeps the compose sheet open', async () => {
   const app = setup(async (cmd) => { if (cmd === 'save_draft') throw new Error('offline'); });
   app.open({ to: 'x@example.com', subject: '计划' });

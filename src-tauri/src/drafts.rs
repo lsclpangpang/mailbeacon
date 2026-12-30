@@ -386,19 +386,42 @@ impl LocalDrafts {
 
     fn ids(&self, account_id: &str) -> Result<Vec<u32>> {
         let dir = self.account_dir(account_id)?;
-        let mut ids: Vec<u32> = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries
-                .flatten()
-                .filter_map(|e| {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    name.strip_suffix(".eml")?.parse().ok()
-                })
-                .collect(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e.into()),
         };
+        let mut ids = Vec::new();
+        for entry in entries {
+            let name = entry?.file_name();
+            if let Some(id) = name
+                .to_string_lossy()
+                .strip_suffix(".eml")
+                .and_then(|id| id.parse::<u32>().ok())
+            {
+                ids.push(id);
+            }
+        }
         ids.sort_unstable();
         Ok(ids)
+    }
+
+    /// 持有 LOCAL_DRAFT_WRITE 时调用。先持久化新编号，写入中断也不复用旧编号。
+    fn reserve_id(&self, account_id: &str) -> Result<u32> {
+        let counter = self.account_dir(account_id)?.join("next_id");
+        let recorded = match std::fs::read_to_string(&counter) {
+            Ok(text) => text.trim().parse::<u32>().unwrap_or(1),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 1,
+            Err(e) => return Err(e.into()),
+        };
+        let last = self.ids(account_id)?.last().copied().unwrap_or(0);
+        let id = recorded.max(
+            last.checked_add(1)
+                .ok_or_else(|| anyhow!("草稿编号已耗尽"))?,
+        );
+        let next = id.checked_add(1).ok_or_else(|| anyhow!("草稿编号已耗尽"))?;
+        crate::durable_fs::atomic_write(&counter, next.to_string().as_bytes())?;
+        Ok(id)
     }
 
     /// 保存新版本并删除被替换的旧版本，返回新 id。
@@ -407,19 +430,9 @@ impl LocalDrafts {
             .lock()
             .map_err(|_| anyhow!("草稿写入锁不可用"))?;
         let dir = self.account_dir(account_id)?;
-        std::fs::create_dir_all(&dir)?;
-        // 编号只增不减（记在 next_id 里），删掉最新草稿后也不会被新草稿复用。
-        let counter = dir.join("next_id");
-        let recorded: u32 = std::fs::read_to_string(&counter)
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(1);
-        let id = recorded.max(self.ids(account_id)?.last().copied().unwrap_or(0) + 1);
-        std::fs::write(&counter, (id + 1).to_string())?;
-        let path = dir.join(format!("{id}.eml"));
-        let tmp = dir.join(format!("{id}.eml.tmp"));
-        std::fs::write(&tmp, raw)?;
-        std::fs::rename(&tmp, &path)?;
+        crate::private_fs::create_private_dir(&dir)?;
+        let id = self.reserve_id(account_id)?;
+        crate::durable_fs::atomic_create(&dir.join(format!("{id}.eml")), raw)?;
         if let Some(old) = replace.filter(|old| *old != id) {
             let _ = std::fs::remove_file(dir.join(format!("{old}.eml")));
         }
@@ -431,40 +444,19 @@ impl LocalDrafts {
     /// Recover a cancelled send into one ordinary local draft, even across a crash.
     /// A durable reservation precedes the .eml; completed reservations never resurrect deleted drafts.
     pub fn restore_once(&self, account_id: &str, key: &str, raw: &[u8]) -> Result<u32> {
-        use std::io::Write;
+        use crate::durable_fs::atomic_write as write;
         let _guard = LOCAL_DRAFT_WRITE
             .lock()
             .map_err(|_| anyhow!("草稿写入锁不可用"))?;
         let dir = self.account_dir(account_id)?;
-        std::fs::create_dir_all(&dir)?;
+        crate::private_fs::create_private_dir(&dir)?;
         let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
         let key: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
         let reservation = dir.join(format!("{key}.restore"));
-        let write = |path: &std::path::Path, bytes: &[u8]| -> Result<()> {
-            let mut f = tempfile::NamedTempFile::new_in(&dir)?;
-            f.write_all(bytes)?;
-            f.as_file().sync_all()?;
-            f.persist(path).map_err(|e| e.error)?;
-            #[cfg(unix)]
-            std::fs::File::open(&dir)?.sync_all()?;
-            Ok(())
-        };
         let (id, complete): (u32, bool) = if reservation.exists() {
             serde_json::from_slice(&std::fs::read(&reservation)?)?
         } else {
-            let counter = dir.join("next_id");
-            let recorded = std::fs::read_to_string(&counter)
-                .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .unwrap_or(1);
-            let existing = self.ids(account_id)?.last().copied().unwrap_or(0);
-            let id = recorded.max(
-                existing
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow!("草稿编号已耗尽"))?,
-            );
-            let next = id.checked_add(1).ok_or_else(|| anyhow!("草稿编号已耗尽"))?;
-            write(&counter, next.to_string().as_bytes())?;
+            let id = self.reserve_id(account_id)?;
             write(&reservation, &serde_json::to_vec(&(id, false))?)?;
             (id, false)
         };
@@ -526,7 +518,7 @@ impl LocalDrafts {
     }
 
     /// 从新到旧列出本地草稿。
-    pub fn list(&self, account_id: &str) -> Result<Vec<Summary>> {
+    pub fn list(&self, account_id: &str, receive_epoch: u64) -> Result<Vec<Summary>> {
         let mut out = Vec::new();
         for id in self.ids(account_id)?.into_iter().rev() {
             let Ok(raw) = self.read(account_id, id) else {
@@ -534,6 +526,7 @@ impl LocalDrafts {
             };
             if let Ok(mut summary) = crate::pop3::summary_from_raw(&raw, account_id, id, 0) {
                 summary.folder = LOCAL_DRAFTS.into();
+                summary.receive_epoch = receive_epoch;
                 summary.seen = true;
                 out.push(summary);
             }
@@ -884,15 +877,19 @@ mod tests {
             .unwrap();
         assert_ne!(first, second);
         assert!(store.read("acct", first).is_err(), "替换后旧版本要删除");
-        let list = store.list("acct").unwrap();
+        let list = store.list("acct", 2).unwrap();
         assert_eq!(list.len(), 1);
+        assert_eq!(list[0].receive_epoch, 2, "修复收信配置后仍能打开本地草稿");
         assert_eq!(list[0].subject, "第二版");
         assert_eq!(list[0].folder, LOCAL_DRAFTS);
         assert_eq!(list[0].uid, second);
-        assert!(store.list("other").unwrap().is_empty(), "账号之间互不可见");
+        assert!(
+            store.list("other", 1).unwrap().is_empty(),
+            "账号之间互不可见"
+        );
         assert!(store.read("other", second).is_err());
         store.delete("acct", second).unwrap();
-        assert!(store.list("acct").unwrap().is_empty());
+        assert!(store.list("acct", 2).unwrap().is_empty());
         // 账号 id 不能借路径穿越到配置目录之外
         assert!(store.save("../evil", &eml("x", "<c@x>"), None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1137,6 +1134,22 @@ mod tests {
         assert_eq!(file.data, b"%PDF");
         registry.forget(&[picked.token.clone()]);
         assert!(registry.read(&picked.token).is_err());
+    }
+
+    #[test]
+    fn failed_local_draft_replacement_keeps_previous_mail_and_other_accounts_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalDrafts::new(dir.path().to_owned());
+        let first = store.save("a", b"old", None).unwrap();
+        let counter = dir.path().join("a/next_id");
+        std::fs::write(&counter, u32::MAX.to_string()).unwrap();
+        assert!(store.save("a", b"new", Some(first)).is_err());
+        assert_eq!(store.read("a", first).unwrap(), b"old");
+        assert_eq!(store.count("a").unwrap(), 1);
+        assert_eq!(store.save("b", b"other", None).unwrap(), 1);
+        std::fs::write(&counter, "2").unwrap();
+        assert_eq!(store.save("a", b"new", Some(first)).unwrap(), 2);
+        assert!(store.read("a", first).is_err());
     }
 
     #[test]

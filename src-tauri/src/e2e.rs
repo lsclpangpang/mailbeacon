@@ -992,6 +992,8 @@ async fn e2e_full_flow() {
     assert!(flags[0].seen, "打开后应为已读");
 
     // ---- 星标 / 未读 ----
+    let mut flagged = s.uid_search("FLAGGED").await.unwrap();
+    assert!(flagged.insert(m.uid));
     let _: Vec<_> = s
         .uid_store(m.uid.to_string(), "+FLAGS.SILENT (\\Flagged)")
         .await
@@ -999,8 +1001,7 @@ async fn e2e_full_flow() {
         .try_collect()
         .await
         .unwrap();
-    let flagged: Vec<u32> = s.uid_search("FLAGGED").await.unwrap().into_iter().collect();
-    assert_eq!(flagged, vec![m.uid]);
+    assert_eq!(s.uid_search("FLAGGED").await.unwrap(), flagged);
     let _: Vec<_> = s
         .uid_store(html_uid.to_string(), "-FLAGS.SILENT (\\Seen)")
         .await
@@ -1052,7 +1053,14 @@ async fn e2e_full_flow() {
             .unwrap(),
         "第二次应发现已存在"
     );
-    let sent = imap::page_uids(&mut s, None).await.unwrap();
+    // 同一隔离账号可能已跑过其他用例，只核对此次提交的副本数。
+    let sent: Vec<_> = s
+        .uid_search(format!("HEADER Message-ID \"{mid}\""))
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(sent.len(), 1);
     let sums = imap::fetch_summaries(&mut s, &imap::uid_set(&sent), "me", "Sent")
         .await
         .unwrap();
@@ -1076,21 +1084,27 @@ async fn e2e_full_flow() {
         attachments: vec![],
         request_receipt: false,
     };
-    let (msg, _) = smtp::build(&me, &reply).unwrap();
+    let (msg, reply_id) = smtp::build(&me, &reply).unwrap();
     smtp::send(&me, "pw", msg).await.unwrap();
     let mut b = imap::login(&bob, "pw").await.unwrap();
     b.select("INBOX").await.unwrap();
     let mut got = Vec::new();
     for _ in 0..20 {
-        got = imap::page_uids(&mut b, None).await.unwrap();
+        got = b
+            .uid_search(format!("HEADER Message-ID \"{reply_id}\""))
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
         if !got.is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
         b.noop().await.unwrap();
     }
+    assert_eq!(got.len(), 1);
     let f: Vec<_> = b
-        .uid_fetch(got.last().unwrap().to_string(), "BODY.PEEK[]")
+        .uid_fetch(got[0].to_string(), "BODY.PEEK[]")
         .await
         .unwrap()
         .try_collect()
@@ -1108,14 +1122,11 @@ async fn e2e_full_flow() {
     let _ = timeout(OP_TIMEOUT, b.logout()).await;
 }
 
-/// 在符合 RFC 的服务器（如 Dovecot）上验证摘要、文件夹识别和 IDLE。
 /// MAILPULSE_E2E_IMAP=host:端口，账号 me@localhost / pass。
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore]
-async fn e2e_imap_previews() {
+fn imap_fixture_account() -> Account {
     let spec = std::env::var("MAILPULSE_E2E_IMAP").expect("需要 MAILPULSE_E2E_IMAP=host:port");
     let (host, port) = spec.split_once(':').unwrap();
-    let acct = Account {
+    Account {
         receive_epoch: 1,
         connection_revision: 1,
         previous_archive_dirs: Vec::new(),
@@ -1137,7 +1148,14 @@ async fn e2e_imap_previews() {
         smtp_host: String::new(),
         smtp_port: 465,
         proxy: Default::default(),
-    };
+    }
+}
+
+/// 在符合 RFC 的服务器（如 Dovecot）上验证摘要、文件夹识别和 IDLE。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn e2e_imap_previews() {
+    let acct = imap_fixture_account();
     let mut s = imap::login(&acct, "pass").await.unwrap();
     // 中文文件夹名走修改版 UTF-7
     for f in ["Sent", "Trash", "&UXZO1mWHTvZZOQ-"] {
@@ -1204,6 +1222,129 @@ async fn e2e_imap_previews() {
     assert!(sums.iter().all(|m| !m.seen), "取摘要不应把邮件标为已读");
 }
 
+/// 只在隔离邮箱运行。断开连接和重建缓存后，逐字节核对大邮件并反复翻页。
+#[tokio::test]
+#[ignore]
+async fn e2e_imap_reconnect_and_resume() {
+    use crate::{BodyCache, body_download, body_store::BodyStore};
+    use std::sync::Mutex;
+    let acct = imap_fixture_account();
+    let mut s = imap::login(&acct, "pass").await.unwrap();
+    let folder = format!(
+        "resume-{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    );
+    s.create(&folder).await.unwrap();
+    for i in 0..1000 {
+        let small = format!("From: me@localhost\r\nSubject: sample-{i}\r\n\r\nbody-{i}\r\n");
+        s.append(&folder, None, None, small.as_bytes())
+            .await
+            .unwrap();
+    }
+    let data = ("QUJD".repeat(19) + "\r\n").repeat(120_000);
+    let large = HTML_WITH_ATTACHMENT.replace("JVBERi0xLjQKJcfsj6IK", &data);
+    drop(data);
+    s.append(&folder, None, None, large.as_bytes())
+        .await
+        .unwrap();
+    let validity = s.select(&folder).await.unwrap().uid_validity.unwrap();
+    let uid = *imap::page_uids(&mut s, None).await.unwrap().last().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let disk = BodyStore::new(dir.path().join("cache"), 64 * 1024 * 1024);
+    let stop = body_download::fetch_controlled(
+        &mut s,
+        uid,
+        true,
+        None,
+        None,
+        |total, date, offset, chunk| {
+            disk.append_resume(
+                &acct.id, &folder, validity, uid, total, date, offset, &chunk,
+            )
+            .unwrap();
+            async move {
+                anyhow::ensure!(offset == 0, "test interrupt");
+                Ok(())
+            }
+        },
+    )
+    .await;
+    assert_eq!(stop.unwrap_err().to_string(), "test interrupt");
+    drop(s);
+    drop(disk);
+    let disk = BodyStore::new(dir.path().join("cache"), 64 * 1024 * 1024);
+    let resume = disk.load_resume(&acct.id, &folder, validity, uid).unwrap();
+    let offset = resume.raw.len();
+    assert!(offset > 0 && offset < large.len());
+    assert!(disk.load_resume("other", &folder, validity, uid).is_none());
+    let mut s = imap::login(&acct, "pass").await.unwrap();
+    assert_eq!(
+        s.select(&folder).await.unwrap().uid_validity,
+        Some(validity)
+    );
+    let mut first = None;
+    let (raw, _) = body_download::fetch(&mut s, uid, true, Some(resume), |_, _, pos, _| {
+        first.get_or_insert(pos);
+        async {}
+    })
+    .await
+    .unwrap();
+    assert_eq!(first, Some(offset));
+    assert!(
+        raw == large.as_bytes(),
+        "续传后的原文必须与上传字节完全一致"
+    );
+    let size = raw.len();
+    drop(raw);
+    drop(large);
+    let cache = Mutex::new(BodyCache::default());
+    const ROUNDS: usize = 10_000;
+    const PAGES: usize = 1000 / imap::PAGE;
+    let mut before = uid;
+    for round in 0..ROUNDS {
+        if round % 100 == 0 {
+            drop(s);
+            s = imap::login(&acct, "pass").await.unwrap();
+            assert_eq!(
+                s.select(&folder).await.unwrap().uid_validity,
+                Some(validity)
+            );
+        }
+        if round % PAGES == 0 {
+            before = uid;
+        }
+        let page = imap::page_uids(&mut s, Some(before)).await.unwrap();
+        assert_eq!(page.len(), imap::PAGE);
+        assert!(page.iter().all(|u| *u < before));
+        before = page[0];
+        let summaries = imap::fetch_summaries(&mut s, &imap::uid_set(&page), &acct.id, &folder)
+            .await
+            .unwrap();
+        assert_eq!(summaries.len(), page.len());
+        let item = &summaries[round / PAGES % page.len()];
+        let (body, _, _) = crate::read_raw(
+            &mut s,
+            &cache,
+            &acct.id,
+            &folder,
+            item.uid,
+            true,
+            Some(validity),
+        )
+        .await
+        .unwrap();
+        assert_eq!(imap::parse_message(&body, 0).unwrap().subject, item.subject);
+        let guard = cache.lock().unwrap();
+        assert!(guard.entries.len() <= crate::BODY_CACHE_MAX_ENTRIES);
+        assert!(guard.bytes <= crate::BODY_CACHE_BYTES);
+    }
+    assert_eq!(s.uid_search("UNSEEN").await.unwrap().len(), 1001);
+    s.select("INBOX").await.unwrap();
+    s.delete(&folder).await.unwrap();
+    s.logout().await.unwrap();
+    println!("{ROUNDS} 轮列表和读信完成，{size} 字节大邮件从 {offset} 字节处续传，1001 封仍未读");
+}
+
 /// 独立测试账号上的中文文件夹、完整原文下载与移动；不接触系统钥匙串。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore]
@@ -1240,9 +1381,12 @@ async fn e2e_folder_create_move_export() {
     .unwrap();
     s.select(&source.path).await.unwrap();
     let uids = imap::page_uids(&mut s, None).await.unwrap();
-    assert_eq!(uids.len(), 2);
+    // 列表只显示 UNDELETED。单独查询服务器，确认另一封仍带有删除标记。
+    assert_eq!(uids.len(), 1);
     let uid = uids[0];
-    let unrelated = uids[1];
+    let unrelated = s.uid_search("DELETED").await.unwrap();
+    assert_eq!(unrelated.len(), 1);
+    assert!(!unrelated.contains(&uid));
     assert!(!imap::fetch_flags(&mut s, &uid.to_string()).await.unwrap()[0].seen);
     let fetched: Vec<_> = s
         .uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")
@@ -1263,10 +1407,10 @@ async fn e2e_folder_create_move_export() {
     imap::move_uids(&mut s, &uid.to_string(), Some(&target.path))
         .await
         .expect("移动到新文件夹");
-    let remaining = imap::page_uids(&mut s, None).await.unwrap();
+    assert!(imap::page_uids(&mut s, None).await.unwrap().is_empty());
     assert_eq!(
-        remaining,
-        vec![unrelated],
+        s.uid_search("ALL").await.unwrap(),
+        unrelated,
         "不能清除其他已标记 Deleted 的邮件"
     );
     s.select(&target.path).await.unwrap();

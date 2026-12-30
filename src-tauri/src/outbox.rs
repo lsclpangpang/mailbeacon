@@ -77,9 +77,10 @@ impl Item {
     }
 
     /// 在列表里显示成一封邮件；日期是计划发送的时间。
-    pub fn summary(&self, from_name: &str, from_addr: &str) -> Summary {
+    pub fn summary(&self, from_name: &str, from_addr: &str, receive_epoch: u64) -> Summary {
         Summary {
             account_id: self.account_id.clone(),
+            receive_epoch,
             folder: OUTBOX.into(),
             uid: self.id,
             from_name: from_name.into(),
@@ -159,20 +160,26 @@ impl Outbox {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(1);
-        let existing = std::fs::read_dir(&dir)?
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                name.split('.').next()?.parse::<u32>().ok()
-            })
-            .max()
-            .unwrap_or(0);
-        let next = recorded.max(existing + 1);
+        let mut existing = 0;
+        for entry in std::fs::read_dir(&dir)? {
+            let name = entry?.file_name();
+            if let Some(id) = name
+                .to_string_lossy()
+                .split('.')
+                .next()
+                .and_then(|v| v.parse::<u32>().ok())
+            {
+                existing = existing.max(id);
+            }
+        }
+        let exhausted = || anyhow!("定时邮件编号已耗尽");
+        let next = recorded.max(existing.checked_add(1).ok_or_else(exhausted)?);
+        let following = next.checked_add(1).ok_or_else(exhausted)?;
         item.id = next;
         if item.created == 0 {
             item.created = chrono::Utc::now().timestamp_millis();
         }
-        write(&counter, (next + 1).to_string().as_bytes())?;
+        write(&counter, following.to_string().as_bytes())?;
         write(&dir.join(format!("{next}.eml")), send_raw)?;
         write(&dir.join(format!("{next}.draft")), draft_raw)?;
         write(
@@ -478,11 +485,16 @@ mod tests {
         let c = o.add(item("a", 3), b"three", b"d").unwrap();
         assert_eq!(c.id, 3);
         assert_eq!(o.raw("a", 1).unwrap(), b"one");
+        std::fs::write(dir.path().join("a/next_id"), u32::MAX.to_string()).unwrap();
+        assert!(o.add(item("a", 4), b"four", b"d").is_err());
+        assert_eq!(o.raw("a", 3).unwrap(), b"three");
+        assert_eq!(o.add(item("b", 4), b"other", b"d").unwrap().id, 1);
     }
 
     #[test]
     fn shown_as_a_mail_in_the_scheduled_folder() {
-        let s = item("a", 1234).summary("我", "me@x.com");
+        let s = item("a", 1234).summary("我", "me@x.com", 2);
+        assert_eq!(s.receive_epoch, 2);
         assert_eq!(s.folder, OUTBOX);
         assert_eq!(s.date, 1234);
         assert_eq!(s.to, "老板");

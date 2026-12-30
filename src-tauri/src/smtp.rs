@@ -937,14 +937,10 @@ async fn send_raw_once(
             let _ = tokio::time::timeout(Duration::from_secs(5), conn.quit()).await;
             Ok(())
         }
-        Ok(Err(e)) => {
-            conn.abort().await;
-            Err(send_error(e))
-        }
-        Err(_) => {
-            conn.abort().await;
-            Err(anyhow!("发送结果尚未确认：等待 SMTP 响应超时"))
-        }
+        // 此连接不复用，失败后直接释放。lettre 的 abort 可能再次发送
+        // QUIT 并等待应答，导致已超时的提交永远无法记为待确认。
+        Ok(Err(e)) => Err(send_error(e)),
+        Err(_) => Err(anyhow!("发送结果尚未确认：等待 SMTP 响应超时")),
     }
 }
 

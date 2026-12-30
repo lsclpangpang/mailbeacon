@@ -450,7 +450,7 @@ function createHarness(customInvoke = null, extraWindow = {}) {
      const _origToast = toast;
      toast = function(msg, isErr) { recordToast(msg, !!isErr); _origToast(msg, isErr); };
      globalThis.api = {
-       S, render, renderSidebar, renderList, renderReader, openSettings, openCompose, openContacts, openShortcuts,
+       S, render, renderSidebar, renderList, renderReader, openSettings, openCompose, openContacts, openShortcuts, offerBufferedDraft,
        onMailEvent, onAttachmentsDropped, hydrateRemoteImages, attachFrameLinkAndImageHandlers,
        bindLinkPreviewEvents, inComposeSheet, attachmentOptions, saveImagePrefs, loadImagePrefs,
        getOpenSeq: () => openSeq,
@@ -685,7 +685,7 @@ test('BUG-8: remove_account increments openSeq and purges all account caches, se
   h.S.sidebarCounts.set('a1', { unread: 2 });
   h.S.results.set('__search', { query: 'S1', items: [m1] });
   h.S.outbox = [{ id: 9, accountId: 'a1', sendAt: 99999 }];
-  h.S.bufferDrafts = [{ draftRef: { accountId: 'a1', folder: 'Drafts', uid: 3 }, subject: 'Undo' }];
+  h.offerBufferedDraft({ accountId: 'a1', folder: '__local_drafts', uid: 3 }, 'Undo', { silentToast: true });
   h.S.composeRecoveries = [{ sessionId: 'rec-1', accountId: 'a1', subject: 'Crash draft' }];
   h.S.sel = { accountId: 'a1', folder: 'INBOX', uid: 1 };
   h.S.msg = { subject: 'S1', from: { name: 'X', addr: 'x@y.com' }, to: [], cc: [], text: 'body' };
@@ -712,6 +712,40 @@ test('BUG-8: remove_account increments openSeq and purges all account caches, se
   assert.equal(h.S.sel, null);
   assert.equal(h.S.msg, null);
   assert.equal(h.$('#compose-host .compose-sheet'), null, 'compose tied to removed account quoteSource is closed');
+});
+
+test('deleting a local draft during restore keeps the new selection and releases unneeded tokens', async () => {
+  let finishDelete, finishRestore;
+  const deletion = new Promise(resolve => { finishDelete = resolve; });
+  const restore = new Promise(resolve => { finishRestore = resolve; });
+  const h = createHarness(async cmd => {
+    if (cmd === 'delete_draft') return deletion;
+    if (cmd === 'get_message') return restore;
+    if (cmd === 'draft_attachments') return [{ token: 'late-file', name: 'test.txt', size: 10 }];
+  });
+  const local = { accountId: 'a1', folder: '__local_drafts', uid: 11, subject: '草稿' };
+  h.S.folder = local.folder;
+  h.S.folders.a1.push({ path: local.folder, name: '本地草稿', role: 'local-drafts' });
+  h.S.lists.set('a1|__local_drafts', [local]);
+  h.S.sel = local;
+  h.S.msg = { subject: local.subject, from: { addr: 'alice@example.com' }, to: [], cc: [], text: 'draft' };
+  h.renderReader();
+  h.offerBufferedDraft(local, local.subject, { silentToast: true });
+  const opening = h.$('[data-buffer-draft]').click();
+  const deleting = h.$('[data-action="delete-local-draft"]', h.reader).click();
+  const selected = { accountId: 'a1', folder: 'INBOX', uid: 12, subject: '新邮件' };
+  h.S.lists.set('a1|INBOX', [selected]);
+  h.S.folder = 'INBOX';
+  h.S.sel = selected;
+  h.S.msg = { ...h.S.msg, subject: selected.subject };
+  finishDelete(null);
+  await deleting;
+  finishRestore({ text: 'old draft', attachments: [{ index: 0 }] });
+  await opening;
+  assert.equal(h.S.sel?.uid, 12);
+  assert.equal(h.S.msg?.subject, '新邮件');
+  assert.equal(h.$('.compose-sheet'), null);
+  assert.ok(h.calls.some(c => c.cmd === 'release_attachments' && c.args.tokens.includes('late-file')));
 });
 
 test('BUG-9 & BUG-10: flags sync updates __search and prunes __unread/__starred; delete-local-draft falls back to INBOX', async () => {
@@ -746,6 +780,8 @@ test('BUG-9 & BUG-10: flags sync updates __search and prunes __unread/__starred;
 
   // BUG-10: deleting the last local draft exits __local_drafts to INBOX and increments openSeq
   const localDraft = { accountId: 'a1', receiveEpoch: 1, folder: '__local_drafts', uid: 1, subject: 'Local' };
+  h.offerBufferedDraft({ ...localDraft, messageId: 'restored@example.test' }, 'Local', { silentToast: true });
+  h.offerBufferedDraft({ ...localDraft, accountId: 'a2' }, 'Other', { silentToast: true });
   h.S.folder = '__local_drafts';
   h.S.folders.a1 = [{ path: 'INBOX', name: '收件箱', role: 'inbox' }, { path: '__local_drafts', name: '本地草稿', role: 'local-drafts' }];
   h.S.lists.set('a1|__local_drafts', [localDraft]);
@@ -758,6 +794,7 @@ test('BUG-9 & BUG-10: flags sync updates __search and prunes __unread/__starred;
   assert.ok(h.getOpenSeq() > seqBefore);
   assert.equal(h.S.folder, 'INBOX', 'automatically falls back to INBOX when __local_drafts disappears');
   assert.equal(h.S.sel, null);
+  assert.deepEqual(Array.from(h.S.bufferDrafts, item => item.ref.accountId), ['a2']);
 });
 
 test('IMG-1, IMG-2, IMG-6, IMG-9, IMG-10: strict zero-script CSP without upgrade-insecure-requests, proxy/HTTP hydration, partial CID placeholder, and empty sender guard', async () => {
