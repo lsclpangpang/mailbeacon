@@ -386,6 +386,116 @@ fn copy_backoff_not_applicable_deferred_drafts_and_unknown_reconciliation_work_e
 }
 
 #[test]
+fn scheduled_manual_resend_stops_auto_retry_even_after_restart() {
+    for accepted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let outbox = crate::outbox::Outbox::new(dir.path().join("outbox"));
+        let item = outbox
+            .add(
+                crate::outbox::Item {
+                    account_id: "a".into(),
+                    send_at: 1000,
+                    ..Default::default()
+                },
+                RAW,
+                RAW,
+            )
+            .unwrap();
+        let mut first = input("scheduled-t1");
+        first.scheduled_id = Some(item.id);
+        store.prepare(first, RAW).unwrap();
+        assert!(store.begin("scheduled-t1").unwrap());
+        store
+            .finish_submission(
+                "scheduled-t1",
+                Err(SendError::Transient("offline".into())),
+                1100,
+            )
+            .unwrap();
+        outbox
+            .modify("a", item.id, |i| {
+                i.failed_transient_with_wake_grace("offline", 1100)
+            })
+            .unwrap();
+        store
+            .prepare_resend("scheduled-t1", input("manual"), RAW, "smtp-a", 1)
+            .unwrap();
+        assert!(store.begin("manual").unwrap());
+        if accepted {
+            store.finish_submission("manual", Ok(()), 1200).unwrap();
+        }
+        // Crash during SMTP or after acceptance, before removing the scheduled file.
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        assert!(crate::sending::ensure_reschedulable(&store, &item).is_err());
+        crate::sending::recover_outbox(&store, &outbox, &[]).unwrap();
+        assert!(outbox.due(9000).unwrap().is_empty());
+        assert_eq!(outbox.list(None).unwrap().is_empty(), accepted);
+    }
+}
+
+#[test]
+fn scheduled_legacy_manual_retry_chain_stays_linked_and_scoped_to_its_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    for (id, previous, schedule) in [
+        ("first", None, Some(6)),
+        ("legacy", Some("first"), None),
+        ("legacy2", Some("legacy"), None),
+    ] {
+        let mut attempt = input(id);
+        attempt.previous_id = previous.map(String::from);
+        attempt.scheduled_id = schedule;
+        store.prepare(attempt, RAW).unwrap();
+        assert!(store.begin(id).unwrap());
+        store
+            .finish_submission(id, Err(SendError::Unknown("interrupted".into())), 1000)
+            .unwrap();
+    }
+    let mut unrelated = input("other");
+    unrelated.account_id = "b".into();
+    unrelated.scheduled_id = Some(6);
+    store.prepare(unrelated, RAW).unwrap();
+    assert!(store.begin("other").unwrap());
+    store.finish_submission("other", Ok(()), 1000).unwrap();
+    assert_eq!(
+        store.scheduled_records("a", 6, "legacy-key").unwrap().len(),
+        3
+    );
+    let retry = store
+        .prepare_resend("legacy2", input("new"), RAW, "smtp-a", 1)
+        .unwrap();
+    assert_eq!(retry.scheduled_id, Some(6));
+    assert_eq!(
+        store.scheduled_records("a", 6, "legacy-key").unwrap().len(),
+        4
+    );
+}
+
+#[test]
+fn scheduled_stale_attempt_cannot_resend_after_another_attempt_was_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    for (id, outcome) in [
+        ("first", Err(SendError::Transient("offline".into()))),
+        ("second", Ok(())),
+    ] {
+        let mut attempt = input(id);
+        attempt.scheduled_id = Some(42);
+        store.prepare(attempt, RAW).unwrap();
+        assert!(store.begin(id).unwrap());
+        store.finish_submission(id, outcome, 1000).unwrap();
+    }
+    assert!(
+        store
+            .prepare_resend("first", input("manual"), RAW, "smtp-a", 1)
+            .is_err()
+    );
+    assert!(store.get("manual").unwrap().is_none());
+}
+
+#[test]
 fn scheduled_per_attempt_transient_failures_allow_reschedule_and_retry_until_accepted_or_unknown() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();

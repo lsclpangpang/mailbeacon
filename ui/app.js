@@ -9241,7 +9241,8 @@ function initializeComposeSession(sheet, recovery) {
     sheet._recovered = true;
     sheet._originalDraft = recovery.editor?.originalDraft || null;
     sheet._signatureBlock = recovery.editor?.signatureBlock ?? null;
-    sheet._autosave.reset(composeSnapshot(sheet), recovery.editor?.serverDraft || null);
+    // 恢复快照可能比上次自动保存的草稿新。保留替换目标，不能把当前内容当作已写入。
+    sheet._autosave.reset(null, recovery.editor?.serverDraft || null);
     sheet._sessionFocus = recovery.editor?.focus || null;
     const scrollTarget = $('.compose-editor', sheet) || $('#c-body', sheet);
     if (scrollTarget) scrollTarget.scrollTop = recovery.editor?.scrollTop || 0;
@@ -9424,7 +9425,7 @@ function renderComposeDock() {
 
 /** A cancelled/rejected send is already a durable local draft. Never replace active compose. */
 function offerBufferedDraft(ref, subject = '', options = {}) {
-  if (!ref || ref.folder !== '__local_drafts') return -1;
+  if (!ref || ref.folder !== '__local_drafts' || !account(ref.accountId)) return -1;
   S.bufferDrafts ||= [];
   let idx = S.bufferDrafts.findIndex(item => sameDraft(item.ref, ref));
   if (idx < 0) {
@@ -9459,10 +9460,11 @@ async function continueBufferedDraft(index) {
     draft.requestReceipt = item.options?.requestReceipt ?? !!view.receiptTo;
     draft.followupSeconds = item.options?.followupSeconds ?? null;
     if (view.html) draft.html = window.MailPulseEditor.unwrapOuterDiv(await invoke('clean_html', { html: view.html, blockRemote: true }));
-    if (activeCompose() || $('#overlay').innerHTML) return;
+    const currentIndex = S.bufferDrafts.indexOf(item);
+    if (currentIndex < 0 || activeCompose() || $('#overlay').innerHTML) return;
     openCompose(draft);
     adopted = true;
-    S.bufferDrafts.splice(index, 1);
+    S.bufferDrafts.splice(currentIndex, 1);
     renderComposeDock();
   } catch (error) { fail(error); }
   finally { if (!adopted && picked.length) invoke('release_attachments', { tokens: picked.map(a => a.token) }).catch(() => {}); }
@@ -9756,11 +9758,16 @@ function openCompose(d = {}) {
       },
       clearTimeout: (id) => clearTimeout(id),
     },
-    save: (_snapshot, previous) => invoke("save_draft", { draft: buildDraft(sheet), previous }),
+    save: async (_snapshot, previous) => {
+      const ref = await invoke("save_draft", { draft: buildDraft(sheet), previous });
+      if (!ref?.folder || !ref.accountId) throw new Error("草稿保存未确认，请重试");
+      return ref;
+    },
     onSaved: (ref) => { draftSaved(ref); setComposeHint(sheet, `草稿已保存 ${fmtDate(Date.now())}`); if (sheet.isConnected) persistComposeSession(sheet).catch(() => {}); },
     onError: (e) => setComposeHint(sheet, `草稿保存失败：${e}`),
   });
-  sheet._autosave.reset(sheet._initialDraft, null);
+  // 只有从草稿箱打开的原稿有已保存的初始版本。预填的回复也可能直接点「保存并开始另一封」。
+  if (sheet._originalDraft) sheet._autosave.reset(sheet._initialDraft, null);
   initializeComposeSession(sheet, d.recovery);
   refreshAllRecipientChips(sheet);
   if (d.mode === 'inline' && $('#compose-host')) setComposeMode(sheet, 'inline');
@@ -10685,7 +10692,11 @@ function releaseComposeAttachments(sheet) {
 /** 旧服务器或重建前草稿箱的引用不能隐藏恰好同 UID 的邮件。 */
 function dropDraftFromList(ref) {
   if (!ref.uid) return;
-  if (ref.folder !== "__local_drafts") {
+  if (ref.folder === "__local_drafts") {
+    // 本地草稿编号在同一个账号内不复用，列表删除时不一定有 Message-ID。
+    S.bufferDrafts = (S.bufferDrafts || []).filter(item => !sameMsg(item.ref, ref.accountId, ref.folder, ref.uid));
+    renderComposeDock();
+  } else {
     if ((account(ref.accountId)?.receiveEpoch ?? 1) !== (ref.receiveEpoch ?? 1)) return;
     // dropMsg 会同步移除普通列表、搜索和会话里的副本，任一已知版本冲突都不能盲删。
     const rebuilt = allLists().some(list => list.some(m => sameMsg(m, ref.accountId, ref.folder, ref.uid)
@@ -10717,11 +10728,11 @@ async function saveDraftAndClose(sheet) {
   try {
     await persistComposeSession(sheet);
     sheet._autosave.change(composeSnapshot(sheet));
-    const ref = await sheet._autosave.flush();
     const original = sheet._originalDraft;
-    if (original && ref && !sameDraft(original, ref)) await deleteDraft(original);
+    const ref = await sheet._autosave.flush() ?? original;
+    if (original && !sameDraft(original, ref)) await deleteDraft(original);
     sheet.dataset.busy = "false";
-    toast(ref?.folder === "__local_drafts" ? "已保存到本地草稿" : "已保存到草稿箱");
+    toast(ref.folder === "__local_drafts" ? "已保存到本地草稿" : "已保存到草稿箱");
     if (sheet.isConnected) closeComposeView(sheet);
   } catch (e) { fail(e); }
   finally {
@@ -13661,7 +13672,7 @@ document.addEventListener("click", async (e) => {
       S.mailReminders = S.mailReminders.filter((r) => r.accountId !== a.id);
       S.outbox = S.outbox.filter((i) => i.accountId !== a.id);
       S.bufferRecords = (S.bufferRecords || []).filter((r) => r.accountId !== a.id);
-      S.bufferDrafts = (S.bufferDrafts || []).filter((d) => d.draftRef?.accountId !== a.id);
+      S.bufferDrafts = (S.bufferDrafts || []).filter((d) => d.ref.accountId !== a.id);
       S.composeRecoveries = (S.composeRecoveries || []).filter((r) => r.accountId !== a.id);
       S.accounts = S.accounts.filter((x) => x.id !== a.id);
       ++S.accountOrderSeq;
@@ -13951,11 +13962,12 @@ document.addEventListener("click", async (e) => {
       const ref = { accountId: m.accountId, receiveEpoch: m.receiveEpoch ?? 1, folder: m.folder, uid: m.uid, uidValidity: null, messageId: "" };
       try {
         await invoke("delete_draft", { draft: ref });
-        ++openSeq;
-        dropMsg(m.accountId, m.folder, m.uid);
-        S.bufferDrafts = (S.bufferDrafts || []).filter((item) => !sameDraft(item.draftRef, ref));
-        S.sel = null;
-        S.msg = null;
+        dropDraftFromList(ref);
+        if (isSel(m)) {
+          ++openSeq;
+          S.sel = null;
+          S.msg = null;
+        }
         draftSaved(ref);
         await loadFolders(m.accountId);
         if (S.folder === "__local_drafts") {

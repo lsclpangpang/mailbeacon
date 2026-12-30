@@ -761,10 +761,10 @@ impl Mailbox {
         self.uidls.get(&id).and_then(|uidl| self.meta.get(uidl))
     }
 
-    fn summary(&self, account_id: &str, id: u32) -> Option<Summary> {
+    fn summary(&self, account: &Account, id: u32) -> Option<Summary> {
         self.meta(id).map(|meta| Summary {
-            account_id: account_id.into(),
-            receive_epoch: 1,
+            account_id: account.id.clone(),
+            receive_epoch: account.receive_epoch,
             uid_validity: 0,
             folder: "INBOX".into(),
             uid: id,
@@ -1101,7 +1101,7 @@ impl Session {
         let mailbox = self.mailbox();
         Ok(ids
             .iter()
-            .filter_map(|id| mailbox.summary(&self.account.id, *id))
+            .filter_map(|id| mailbox.summary(&self.account, *id))
             .collect())
     }
 
@@ -1148,7 +1148,7 @@ impl Session {
                             .any(|field| field.to_lowercase().contains(&needle))
                         })
                     })
-                    .filter_map(|id| mailbox.summary(&self.account.id, *id)),
+                    .filter_map(|id| mailbox.summary(&self.account, *id)),
             );
             if fetched {
                 self.yield_turn().await?;
@@ -1383,8 +1383,10 @@ mod tests {
         let id_of = |uidl: &str| *current.keys().find(|id| mailbox.uidls[id] == uidl).unwrap();
         assert!(mailbox.is_read(id_of("u3")));
         assert!(!mailbox.is_read(id_of("u2")));
+        let mut account = mock_account(0);
+        account.id = "acct/1".into();
         assert_eq!(
-            mailbox.summary("acct/1", id_of("u2")).unwrap().subject,
+            mailbox.summary(&account, id_of("u2")).unwrap().subject,
             "合同"
         );
         drop(mailbox);
@@ -1552,6 +1554,24 @@ mod tests {
         // 列表阶段一律走轻量 TOP（不触发整封 RETR）；缓存命中后二次打开不再重拉。
         assert_eq!(server.retr.load(Ordering::SeqCst), 0);
         assert_eq!(server.top.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn list_and_search_keep_the_repaired_pop3_receive_epoch() {
+        let server = mock_server(vec![("u1".into(), mail(1), 100)], Duration::ZERO).await;
+        let mut account = mock_account(server.port);
+        account.receive_epoch = 2;
+        let handle = Arc::new(Handle::new(Mailbox::default()));
+        let generation = handle.begin_search();
+        let mut session = Session::open(handle, &account, "pw", false).await.unwrap();
+        let ids = session.ids();
+        let list = session.summaries(&ids).await.unwrap();
+        let results = session.search("subject 1", generation).await.unwrap();
+        for rows in [list, results] {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].account_id, account.id);
+            assert_eq!(rows[0].receive_epoch, account.receive_epoch);
+        }
     }
 
     #[tokio::test]

@@ -39,6 +39,28 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 const msgs = (n) => Array.from({ length: n }, (_, i) => ({ uid: i + 1 }));
 const sel = { accountId: 'a', folder: 'INBOX', uid: 7, receiveEpoch: 1, uidValidity: 1 };
 
+test('local folders and POP3 open after account repair and ignore bodies from an earlier connection', async () => {
+  for (const folder of ['__local_drafts', '__outbox', 'INBOX']) {
+    const pending = deferred();
+    const mail = app(async cmd => cmd === 'get_message' ? pending.promise : null);
+    const acct = mail.S.accounts[0];
+    acct.receiveEpoch = 2;
+    if (folder === 'INBOX') acct.receiveProtocol = 'pop3';
+    const row = { accountId: 'a', folder, uid: 7, receiveEpoch: 2, uidValidity: 0, seen: true };
+    mail.S.lists.set('a|' + folder, [row]);
+    const selection = { accountId: 'a', folder, uid: 7 };
+    const opening = mail.openMessage(selection);
+    await tick();
+    acct.receiveEpoch = 3;
+    pending.resolve({ subject: '正文' });
+    await opening;
+    assert.equal(mail.S.msg, null, folder);
+    mail.S.lists.set('a|' + folder, [{ ...row, receiveEpoch: 3 }]);
+    await mail.openMessage(selection);
+    assert.equal(mail.S.msg?.subject, '正文', folder);
+  }
+});
+
 test('previews are fetched in batches of 20', async () => {
   const mail = app(async (cmd, { uids }) => (cmd === 'get_previews' ? uids.map((uid) => ({ uid, text: `p${uid}` })) : null));
   await mail.loadPreviews('a', 'INBOX', msgs(50));

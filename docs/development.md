@@ -59,6 +59,9 @@ MAILPULSE_E2E=localhost:3993:3465 MAILPULSE_EXTRA_CA=ca.pem \
   cargo test -p mailbeacon-app e2e_full_flow -- --ignored --nocapture
 MAILPULSE_E2E_IMAP=localhost:4993 MAILPULSE_EXTRA_CA=ca.pem \
   cargo test -p mailbeacon-app e2e_imap_previews -- --ignored --nocapture
+# 仅用隔离的 Dovecot 测试邮箱。新建文件夹，写入 1001 封合成邮件，验证中断续传与反复重连，完成后删除测试文件夹。
+MAILPULSE_E2E_IMAP=localhost:4993 MAILPULSE_EXTRA_CA=ca.pem \
+  cargo test -p mailbeacon-app e2e_imap_reconnect_and_resume -- --ignored --nocapture
 MAILPULSE_E2E=localhost:3993:3465 MAILPULSE_EXTRA_CA=ca.pem \
   cargo test -p mailbeacon-app e2e_folder_create_move_export -- --ignored --nocapture
 MAILPULSE_E2E=localhost:3993:3465 MAILPULSE_EXTRA_CA=ca.pem \
@@ -80,7 +83,7 @@ MAILPULSE_E2E=localhost:3993:3465 MAILPULSE_EXTRA_CA=ca.pem \
   cargo test -p mailbeacon-app e2e_rich_reply_preserves_format_and_inline_image -- --ignored --nocapture
 ```
 
-`MAILPULSE_EXTRA_CA` 对 IMAP 和 SMTP 均生效，也可用于自建服务器。GreenMail 的部分 FETCH 回包不合 RFC，摘要测试需使用 Dovecot；应用遇到该情况会停用该账号的摘要。
+`MAILPULSE_EXTRA_CA` 对 IMAP 和 SMTP 均生效，也可用于自建服务器。GreenMail 2.1.3 的分段 FETCH 回包会导致富文本回复测试失败，以上 GreenMail 用例已在 2.1.19 验证。摘要和中断续传测试使用 Dovecot。
 
 </details>
 

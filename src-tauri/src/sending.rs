@@ -580,8 +580,13 @@ async fn copy_one(app: &AppHandle, id: &str) -> Result<Record> {
                 record = store.copy_not_applicable(id, None)?;
             }
             Some(_) => {
-                let raw = store.raw(id)?;
-                let res = save_to_sent(&state, &record.account_id, &record.message_id, raw).await;
+                // 本地原文读取失败也要记入副本退避，避免每 200 毫秒重读损坏的大文件。
+                let res = match store.raw(id) {
+                    Ok(raw) => {
+                        save_to_sent(&state, &record.account_id, &record.message_id, raw).await
+                    }
+                    Err(error) => Err(error),
+                };
                 record = store.copy_result_at(id, res.map_err(|e| format!("{e:#}")), now_ms())?;
             }
         }
@@ -770,9 +775,10 @@ pub(crate) async fn resend_record(
     let record = submit(&app, &state, &acct, &secrets, &id)
         .await
         .map_err(err)?;
-    if record.status == Status::Accepted {
-        if let Some(scheduled_id) = previous.scheduled_id {
+    if let Some(scheduled_id) = record.scheduled_id {
+        if record.status == Status::Accepted {
             let _ = state.outbox.remove(&record.account_id, scheduled_id);
+            state.mark_outbox_sent(record.account_id.clone(), scheduled_id);
             outbox_changed(
                 &app,
                 &record.account_id,
@@ -780,6 +786,19 @@ pub(crate) async fn resend_record(
                 "sent",
                 &record.subject,
             );
+        } else if record.status == Status::Unknown {
+            let detail = "手动重发结果待确认，已停止定时重试，请查看发送记录";
+            if state
+                .outbox
+                .modify(&record.account_id, scheduled_id, |item| {
+                    item.sending = false;
+                    item.attempts = outbox::MAX_ATTEMPTS;
+                    item.last_error = Some(detail.into());
+                })
+                .is_ok()
+            {
+                outbox_changed(&app, &record.account_id, scheduled_id, "failed", detail);
+            }
         }
     }
     Ok(record)
@@ -862,7 +881,7 @@ pub(crate) async fn enqueue_send(
             .collect::<String>()
     );
     let record = store
-        .enqueue_buffer(
+        .enqueue_buffer_with_drafts(
             NewRecord {
                 id,
                 account_id: acct.id.clone(),
@@ -887,13 +906,9 @@ pub(crate) async fn enqueue_send(
                 followup_seconds,
                 request_receipt: draft.request_receipt,
             },
+            draft_refs.unwrap_or_default(),
         )
         .map_err(err)?;
-    let record = if let Some(refs) = draft_refs.filter(|r| !r.is_empty()) {
-        store.attach_draft_refs(&record.id, refs).map_err(err)?
-    } else {
-        record
-    };
     let tokens = draft
         .attachments
         .iter()
@@ -1857,6 +1872,104 @@ mod account_removal_tests;
 #[cfg(test)]
 mod endpoint_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn missing_smtp_ack_finishes_as_unknown_and_never_resubmits_after_restart() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::time::{advance, pause, resume, timeout};
+        for disconnect in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let acct: Account = serde_json::from_value(serde_json::json!({
+                "id":"a","kind":"custom","email":"me@example.test","name":"Me",
+                "imapHost":"127.0.0.1","imapPort":993,
+                "smtpHost":"127.0.0.1","smtpPort":listener.local_addr().unwrap().port()
+            }))
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(send_records::Store::open(dir.path()).unwrap());
+            let raw = b"Subject: test\r\n\r\nbody\r\n";
+            let recipients = vec!["you@example.test".to_string()];
+            store
+                .prepare(
+                    NewRecord {
+                        id: "ack".into(),
+                        account_id: acct.id.clone(),
+                        from: acct.email.clone(),
+                        recipients: recipients.clone(),
+                        subject: "test".into(),
+                        message_id: "<ack@example.test>".into(),
+                        endpoint: endpoint(&acct),
+                        scheduled_id: None,
+                        previous_id: None,
+                    },
+                    raw,
+                )
+                .unwrap();
+            let worker = tokio::spawn(async move {
+                send_records::execute(&store, "ack", |bytes| async move {
+                    smtp::send_raw(&acct, "", &recipients, &bytes)
+                        .await
+                        .map_err(|e| classify_smtp_error(&e).1)
+                })
+                .await
+                .unwrap()
+            });
+            // Both servers receive the final dot. One drops the connection, the
+            // other keeps it open forever without answering DATA or QUIT.
+            let server = timeout(Duration::from_secs(5), async {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let tls = crate::proxy::test_tls::acceptor()
+                    .accept(tcp)
+                    .await
+                    .unwrap();
+                let mut io = BufReader::new(tls);
+                io.get_mut()
+                    .write_all(b"220 localhost ready\r\n")
+                    .await
+                    .unwrap();
+                let mut line = String::new();
+                for command in ["EHLO ", "MAIL FROM:", "RCPT TO:", "DATA"] {
+                    line.clear();
+                    io.read_line(&mut line).await.unwrap();
+                    assert!(line.starts_with(command), "{line}");
+                    let reply: &[u8] = if command == "DATA" {
+                        b"354 send\r\n"
+                    } else {
+                        b"250 OK\r\n"
+                    };
+                    io.get_mut().write_all(reply).await.unwrap();
+                }
+                loop {
+                    line.clear();
+                    assert_ne!(io.read_line(&mut line).await.unwrap(), 0);
+                    if line == ".\r\n" {
+                        break;
+                    }
+                }
+                io
+            })
+            .await
+            .unwrap();
+            if disconnect {
+                drop(server);
+            } else {
+                pause();
+                advance(smtp::transfer_timeout(raw.len()) + Duration::from_secs(1)).await;
+                resume();
+            }
+            let record = timeout(Duration::from_secs(2), worker)
+                .await
+                .expect("超时后不能继续等待 SMTP 服务器回应 QUIT")
+                .unwrap();
+            assert_eq!(record.status, Status::Unknown);
+            let reopened = send_records::Store::open(dir.path()).unwrap();
+            assert_eq!(
+                reopened.get("ack").unwrap().unwrap().status,
+                Status::Unknown
+            );
+            assert!(!reopened.begin("ack").unwrap());
+        }
+    }
 
     #[test]
     fn endpoint_normalizes_host_and_email_casing() {
