@@ -10,7 +10,7 @@
 #compose-host .compose-sheet {
   width: 100%; height: auto; max-height: min(58vh, 520px);
   background: var(--elevated); border: 1px solid var(--line-strong);
-  border-radius: 12px; box-shadow: var(--shadow-lg); animation: none;
+  border-radius: var(--r-lg); box-shadow: var(--shadow-lg); animation: none;
 }
 /* Keep the title, confirmations and Send outside the scrolling fields. */
 .compose-content {
@@ -67,7 +67,7 @@ body:has(> #compose-host.is-docked:not([hidden])) #reader .read-scroll {
 .compose-inline-summary {
   display: flex; align-items: center; gap: 8px; min-width: 0; flex-shrink: 0;
   padding: 8px 16px; border-bottom: 1px solid var(--line);
-  background: var(--surface-subtle, var(--panel)); color: var(--text-2); font-size: 12px;
+  background: var(--column, var(--panel)); color: var(--text-2); font-size: 12px;
 }
 .compose-inline-summary strong, .compose-inline-target {
   flex: 1; min-width: 0; color: var(--text); font-weight: 500;
@@ -98,7 +98,7 @@ body:has(> #compose-host.is-docked:not([hidden])) #reader .read-scroll {
 .compose-sheet .compose-session-tools { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .compose-sheet .followup-toggle { display: inline-flex; gap: 5px; align-items: center; font-size: 12px; color: var(--text-2); }
 .compose-sheet .followup-toggle input { accent-color: var(--accent); }
-.compose-sheet .followup-toggle select, .compose-sheet .followup-toggle .select-trigger { --select-height: 28px; max-width: 96px; font-size: 12px; border-radius: 6px; }
+.compose-sheet .followup-toggle select, .compose-sheet .followup-toggle .select-trigger { --select-height: 28px; max-width: 96px; font-size: 12px; border-radius: var(--r-sm); }
 
 @media (max-height: 640px) {
   .compose-sheet[data-mode="expanded"] { height: calc(100vh - 24px); max-height: calc(100vh - 24px); }
@@ -112,11 +112,11 @@ body:has(> #compose-host.is-docked:not([hidden])) #reader .read-scroll {
   display: flex; flex-wrap: wrap; gap: 6px;
   max-width: min(640px, calc(100vw - 32px)); max-height: 140px; overflow-y: auto;
   background: var(--elevated); padding: 8px; border: 1px solid var(--line-strong);
-  border-radius: 10px; box-shadow: var(--shadow-pop);
+  border-radius: var(--r-card); box-shadow: var(--shadow-pop);
 }
 .compose-dock button {
   max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  padding: 7px 11px; border-radius: 7px; background: var(--chip); color: var(--text);
+  padding: 7px 11px; border-radius: var(--r-sm); background: var(--chip); color: var(--text);
   font-size: 12.5px; cursor: pointer; transition: background-color 100ms ease;
 }
 .compose-dock button:hover { background: var(--chip-hover); }
