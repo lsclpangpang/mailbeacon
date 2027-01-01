@@ -230,6 +230,7 @@
     cleanupDays,
     cleanupChoice,
     cleanupSize,
+    size,
     statusText,
     bar,
     canRefresh,

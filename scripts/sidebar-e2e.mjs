@@ -285,10 +285,10 @@ try {
     const sr = document.querySelector('#sidebar').getBoundingClientRect();
     const tr = status.getBoundingClientRect();
     const text = status.querySelector('.sync-text');
-    return { outside: !scroll.contains(settings), shared: !!bottom && bottom.contains(settings) && bottom.contains(status), scroll: scroll.scrollTop, topBefore: before.top, topAfter: after.top, visible: after.top >= 0 && after.bottom <= innerHeight && after.left >= sr.left && after.right <= sr.right, noOverlap: after.right <= tr.left && tr.right <= sr.right, settingsWidth: after.width, syncText: text?.textContent?.trim() || '', fitsWithoutClipping: !!text && text.scrollWidth <= text.clientWidth + 1, noSidebarOverflow: document.querySelector('#sidebar').scrollWidth <= document.querySelector('#sidebar').clientWidth };
+    return { outside: !scroll.contains(settings), shared: !!bottom && bottom.contains(settings) && bottom.contains(status), scroll: scroll.scrollTop, topBefore: before.top, topAfter: after.top, visible: after.top >= 0 && after.bottom <= innerHeight && after.left >= sr.left && after.right <= sr.right, noOverlap: (after.right <= tr.left || after.bottom <= tr.top) && tr.right <= sr.right, settingsWidth: after.width, settingsFits: settings.scrollWidth <= settings.clientWidth + 1 && after.width >= 32, syncText: text?.textContent?.trim() || '', fitsWithoutClipping: !!text && text.scrollWidth <= text.clientWidth + 1, noSidebarOverflow: document.querySelector('#sidebar').scrollWidth <= document.querySelector('#sidebar').clientWidth };
   `);
   check("settings and status share the fixed area outside overflowing folders", fixed.outside && fixed.shared && fixed.scroll > 0 && Math.abs(fixed.topBefore - fixed.topAfter) < 1 && fixed.visible, fixed);
-  check("long failing account keeps compact status readable without squeezing settings or overflowing the narrow sidebar", fixed.settingsWidth >= 60 && fixed.noOverlap && fixed.syncText === '1 个邮箱登录失败' && fixed.fitsWithoutClipping && fixed.noSidebarOverflow, fixed);
+  check("long failing account keeps compact status readable without squeezing settings or overflowing the narrow sidebar", fixed.settingsFits && fixed.noOverlap && fixed.syncText === '1 个邮箱登录失败' && fixed.fitsWithoutClipping && fixed.noSidebarOverflow, fixed);
   await click('#sidebar [data-action="settings"]');
   await waitFor("document.querySelector('.sheet .settings-body')", "settings opened from fixed bottom button");
   check("fixed settings button still opens settings after navigation scrolls", await run(`return !!document.querySelector('.sheet .settings-body');`));
@@ -448,13 +448,13 @@ try {
     });
     const anySub = document.querySelectorAll('#sidebar .is-sub').length;
     const anySubSep = document.querySelectorAll('#sidebar .side-sub-sep').length;
-    const foldersStatic = !!document.querySelector('#sidebar [data-side-section="folders"] .side-section-static');
-    return { rects, anySub, anySubSep, foldersStatic };
+    const foldersAbsent = !document.querySelector('#sidebar [data-side-section="folders"]');
+    return { rects, anySub, anySubSep, foldersAbsent };
   `);
   const allLeft0 = peerAll.rects[0]?.left;
-  check('all-accounts mail peers align identically with zero .is-sub and static folders heading',
+  check('all-accounts mail peers align identically with zero .is-sub and no orphaned folders section',
     peerAll.rects.every(r => r && !r.isSub && Math.abs(r.left - allLeft0) < 0.5)
-      && peerAll.anySub === 0 && peerAll.anySubSep === 0 && peerAll.foldersStatic, peerAll);
+      && peerAll.anySub === 0 && peerAll.anySubSep === 0 && peerAll.foldersAbsent, peerAll);
 
   const peerSingle = await run(`
     S.acct = 'a2'; S.folder = 'INBOX'; S.activeSavedView = null;

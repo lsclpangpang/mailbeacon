@@ -594,7 +594,7 @@ test('sidebar peer hierarchy removes .is-sub completely and renders .side-sub-se
     { path: 'Trash', name: '已删除', role: 'trash' },
   ];
 
-  // All-Accounts mode: zero .is-sub, zero .side-sub-sep, folders section is static non-toggle
+  // All-Accounts mode: zero .is-sub, zero .side-sub-sep, omits orphaned empty folders section
   ctx.S.acct = 'all';
   ctx.S.folder = 'INBOX';
   ctx.renderSidebar();
@@ -602,13 +602,14 @@ test('sidebar peer hierarchy removes .is-sub completely and renders .side-sub-se
   assert.doesNotMatch(allHtml, /\bis-sub\b/);
   assert.doesNotMatch(allHtml, /side-sub-sep/);
   assert.match(allHtml, /data-side-section="accounts"/);
-  assert.match(allHtml, /data-side-section="folders"[\s\S]*side-section-static/);
+  assert.doesNotMatch(allHtml, /data-side-section="folders"/);
 
-  // Single-Account mode with secondary system folders: zero .is-sub, one .side-sub-sep between primary & secondary
+  // Single-Account mode with secondary system folders: zero .is-sub, folders section present, one .side-sub-sep between primary & secondary
   ctx.S.acct = 'a1';
   ctx.renderSidebar();
   const singleHtml = ctx.sidebar.innerHTML;
   assert.doesNotMatch(singleHtml, /\bis-sub\b/);
+  assert.match(singleHtml, /data-side-section="folders"/);
   const sepMatches = singleHtml.match(/class="side-sub-sep"/g) || [];
   assert.equal(sepMatches.length, 1);
   assert.ok(singleHtml.indexOf('data-go="Sent"') < singleHtml.indexOf('side-sub-sep'));

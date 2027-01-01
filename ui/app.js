@@ -69,6 +69,7 @@ const ICON = {
   userPlus: '<path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><path d="M20 8v6M23 11h-6"/>',
   grip: '<circle cx="9" cy="6" r="1.15" fill="currentColor" stroke="none"/><circle cx="15" cy="6" r="1.15" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="9" cy="18" r="1.15" fill="currentColor" stroke="none"/><circle cx="15" cy="18" r="1.15" fill="currentColor" stroke="none"/>',
   alert: '<path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/>',
+  bell: '<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
 };
 const icon = (name, cls = "") => `<svg class="i ${cls}" viewBox="0 0 24 24">${ICON[name]}</svg>`;
 
@@ -174,6 +175,7 @@ const S = {
   showImages: new Set(),
   remoteImageStates: new Map(), // messageKey → { state: 'loading'|'loaded'|'error', failed, pending }
   attachmentPreviewMail: null,  // 附件中心联动预览的只读邮件摘要（不改动原列表未读状态）
+  attachmentPreviewItem: null,  // 当前附件中心选中附件条目（用于源预览条与快捷操作）
   searching: false,
   searchComposing: false, // 中文/日文输入法组字期间不要重建输入框
   searchSeq: 0,
@@ -2359,7 +2361,8 @@ function searchControls() {
     </select>
     ${[["unreadOnly","未读"],["flaggedOnly","星标"],["attachmentOnly","有附件"]].map(([name,label])=>`<label><input type="checkbox" data-search-filter="${name}" ${f[name] ? "checked" : ""}>${label}</label>`).join("")}
     <details><summary>更多条件</summary><div class="search-advanced"><input aria-label="发件人" placeholder="发件人" data-search-filter="sender" value="${esc(f.sender || "")}"><label>从 <input type="date" aria-label="开始日期" data-search-filter="after" value="${esc(f.after || "")}"></label><label>至 <input type="date" aria-label="结束日期" data-search-filter="before" value="${esc(f.before || "")}"></label><label><input id="search-include-excluded" type="checkbox" ${S.searchIncludeExcluded ? "checked" : ""}>跨文件夹时包含垃圾邮件和垃圾篓</label></div></details>
-  </div>${chipBar}<div class="saved-search-name">${S.activeSavedView ? `<strong>${esc(S.savedViews.find(v=>v.id===S.activeSavedView)?.name||'智能文件夹')}</strong><span>临时修改条件不会覆盖保存定义</span>` : ''}<button class="link search-save" data-action="save-search">${S.activeSavedView?'编辑保存的条件':'保存为智能文件夹'}</button></div>`;
+    ${S.activeSavedView ? "" : '<button class="link search-save" data-action="save-search">保存为智能文件夹</button>'}
+  </div>${chipBar}${S.activeSavedView ? `<div class="saved-search-name"><strong>${esc(S.savedViews.find(v=>v.id===S.activeSavedView)?.name||'智能文件夹')}</strong><span>临时修改条件不会覆盖保存定义</span><button class="link search-save" data-action="save-search">编辑保存的条件</button></div>` : ""}`;
 }
 
 function localReadOnly(m) { return !!m && (!!m.localOnly || (isSel(m) && !!S.msg?.localOnly)); }
@@ -2499,7 +2502,7 @@ function searchNotice() {
     const times = (page.coverage || []).map(c => c.snapshotAt).filter(Boolean);
     const stamp = times.length ? `最近同步 ${fmtDate(Math.min(...times), true)}` : "尚无同步记录";
     const hasCoverageErr = (page.coverage || []).some(c => c.error) || (page.catalogIncomplete || []).length > 0;
-    return `<div class="list-note search-coverage${hasCoverageErr ? " err" : ""}" role="status">${esc(window.MailBeaconSearch.coverageText(page.coverage, page.catalogIncomplete))}<br>${esc(stamp)}</div>` + (S.searchErrors || []).map(e => `<div class="list-note err">${esc(e.message)} <button class="link" data-action="search-refresh">刷新搜索</button></div>`).join("");
+    return `<div class="list-note search-coverage${hasCoverageErr ? " err" : ""}" role="status">${esc(window.MailBeaconSearch.coverageText(page.coverage, page.catalogIncomplete))} · ${esc(stamp)}</div>` + (S.searchErrors || []).map(e => `<div class="list-note err">${esc(e.message)} <button class="link" data-action="search-refresh">刷新搜索</button></div>`).join("");
   }
   const ids = S.acct === "all" ? S.accounts.map((a) => a.id) : [S.acct];
   const failed = [];
@@ -3639,12 +3642,15 @@ function createFolderTargetAccount() {
   return candidates.find((a) => a.receiveProtocol !== "pop3" && !["offline", "error", "connecting"].includes(S.live[a.id]?.state)) || null;
 }
 
-function navItem(label, iconName, active, attrs, count, extraClass = "") {
+function navItem(label, iconName, active, attrs, count, extraClass = "", tileVariant = "") {
   const badge = count && typeof count === 'object' ? window.MailBeaconSidebarCounts?.badge(count, attrs.match(/data-go="([^"]+)"/)?.[1] || attrs.match(/data-action="([^"]+)"/)?.[1])
     : count !== undefined && count !== null && count !== '' ? { text: String(count) } : null;
   const isZero = !!badge && (badge.text === '0' || badge.text === '—');
+  const leadIcon = tileVariant
+    ? `<span class="nav-tile nav-tile--${esc(tileVariant)}" aria-hidden="true">${icon(iconName)}</span>`
+    : icon(iconName);
   return `<button class="nav-item${active ? " active" : ""}${extraClass ? ` ${extraClass}` : ""}" ${attrs}>
-    ${icon(iconName)}<span class="label">${esc(label)}</span>${badge ? `<span class="count${badge.partial ? ' partial' : ''}${isZero ? ' is-zero' : ''}"${badge.title ? ` title="${esc(badge.title)}" aria-label="${esc(badge.ariaLabel)}"` : ''}>${esc(badge.text)}</span>` : ""}
+    ${leadIcon}<span class="label">${esc(label)}</span>${badge ? `<span class="count${badge.partial ? ' partial' : ''}${isZero ? ' is-zero' : ''}"${badge.title ? ` title="${esc(badge.title)}" aria-label="${esc(badge.ariaLabel)}"` : ''}>${esc(badge.text)}</span>` : ""}
   </button>`;
 }
 
@@ -3831,7 +3837,7 @@ function buildSidebarHtml() {
   let mailActiveLabel = "";
   const inboxActive = isNavActive("INBOX");
   if (inboxActive) mailActiveLabel = "收件箱";
-  let mailNav = navItem("收件箱", "inbox", inboxActive, 'data-go="INBOX" title="未读数包含稍后处理的邮件"', countFor("INBOX", unread || ""));
+  let mailNav = navItem("收件箱", "inbox", inboxActive, 'data-go="INBOX" title="未读数包含稍后处理的邮件"', countFor("INBOX", unread || ""), "", "dark");
   for (const v of window.MailBeaconViews.VIEWS) {
     if (!all && (v.key === "__drafts" || v.key === "__sent")) continue;
     if (!all && v.key === "__starred" && a?.receiveProtocol === "pop3") continue;
@@ -3883,13 +3889,13 @@ function buildSidebarHtml() {
   }
   const snoozedActive = isNavActive("__snoozed");
   if (snoozedActive) prodActiveLabel = "稍后处理";
-  prodNav += navItem("稍后处理", "clock", snoozedActive, 'data-go="__snoozed"', countFor("__snoozed"));
+  prodNav += navItem("稍后处理", "clock", snoozedActive, 'data-go="__snoozed"', countFor("__snoozed"), "", "orange");
   const remindersActive = isNavActive("__reminders");
   if (remindersActive) prodActiveLabel = "跟进提醒";
   prodNav += navItem("跟进提醒", "checkAll", remindersActive, 'data-go="__reminders"', countFor("__reminders"));
   const attachmentsActive = isNavActive("__attachments");
   if (attachmentsActive) prodActiveLabel = "附件";
-  prodNav += navItem("附件", "clip", attachmentsActive, 'data-go="__attachments"', countFor("__attachments"));
+  prodNav += navItem("附件", "clip", attachmentsActive, 'data-go="__attachments"', countFor("__attachments"), "", "blue");
   prodNav += navItem("发送记录", "sent", false, 'data-action="send-records"', countFor("send-records"));
   const prodSectionHtml = renderSideSection({
     key: "productivity",
@@ -3934,7 +3940,7 @@ function buildSidebarHtml() {
     }
   }
 
-  const foldersSectionHtml = renderSideSection({
+  const foldersSectionHtml = all ? "" : renderSideSection({
     key: "folders",
     title: "文件夹",
     bodyHtml: foldersBodyHtml,
@@ -3957,14 +3963,14 @@ function buildSidebarHtml() {
       ${accountsSectionHtml}
       ${foldersSectionHtml}
     </div>
-    <div class="side-utility">
-      ${navItem("通讯录", "users", false, 'data-action="contacts"')}
-      ${navItem("收信规则", "filter", false, 'data-action="rules"')}
-    </div>
     <div class="side-bottom">
-      ${navItem("设置", "sliders", false, 'data-action="settings"')}
-      <button class="icon-btn side-shortcuts-btn" type="button" data-action="shortcuts" title="键盘快捷键 (?)" aria-label="键盘快捷键 (?)">${icon("help")}</button>
-      <div class="side-foot" ${["error", "offline", "partial"].includes(sync.cls) ? 'role="button" tabindex="0" data-action="repair-account" aria-label="修复账户连接"' : ''} title="${esc(syncTooltipText(sync))}">
+      <div class="side-footer-links" role="toolbar" aria-label="快捷入口">
+        <button class="side-footer-btn" type="button" data-action="contacts">通讯录</button>
+        <button class="side-footer-btn" type="button" data-action="rules">收信规则</button>
+        <button class="side-footer-btn" type="button" data-action="settings">设置</button>
+        <button class="icon-btn side-shortcuts-btn" type="button" data-action="shortcuts" title="键盘快捷键 (?)" aria-label="键盘快捷键 (?)">${icon("help")}</button>
+      </div>
+      <div class="side-foot" data-sync-state="${esc(sync.cls || "ok")}" ${["error", "offline", "partial"].includes(sync.cls) ? 'role="button" tabindex="0" data-action="repair-account" aria-label="修复账户连接"' : ''} title="${esc(syncTooltipText(sync))}">
         <span class="dot ${sync.cls}"></span><span class="sync-text">${esc(sync.text)}</span>
       </div>
     </div>`;
@@ -5661,7 +5667,13 @@ function renderReader() {
   const outboxHtml = v ? outboxBar(m, role) : "";
   const extra = `${receiptHtml}${outboxHtml}`;
   const readerAcctAbnormal = ["error", "offline"].includes(S.live[m.accountId]?.state) ? S.live[m.accountId].state : "";
-  const sig = `${extra}|${key(key(m.accountId, m.folder), m.uid)}|${v ? (v.partial ? "p" : "v") : ""}|${S.msgError}|${S.showImages.size}|${canShowRemoteImages(m, v) ? 1 : 0}|${m.flagged}|${idx}|${items.length}|${role}|${moving}|${strip}|${v?.localOnly}|${v?.syncing}|${v?.syncError}|${v?.downloadDeferred}|${v?.downloadError}|${pendingFlag?.action}|${pendingFlag?.value}|${readerAcctAbnormal}`;
+  const attPreviewItem = S.attachmentPreviewItem;
+  const attPreviewSource = attPreviewItem?.source || null;
+  const readerMsgSource = v ? window.MailBeaconSearch?.source(m, v) : null;
+  const isAttachmentLinkedPreview = S.folder === "__attachments"
+    && !!S.attachmentPreviewMail
+    && (!attPreviewSource || !readerMsgSource || sameMailSource(readerMsgSource, attPreviewSource));
+  const sig = `${extra}|${key(key(m.accountId, m.folder), m.uid)}|${v ? (v.partial ? "p" : "v") : ""}|${S.msgError}|${S.showImages.size}|${canShowRemoteImages(m, v) ? 1 : 0}|${m.flagged}|${idx}|${items.length}|${role}|${moving}|${strip}|${v?.localOnly}|${v?.syncing}|${v?.syncError}|${v?.downloadDeferred}|${v?.downloadError}|${pendingFlag?.action}|${pendingFlag?.value}|${readerAcctAbnormal}|${isAttachmentLinkedPreview ? 1 : 0}|${attPreviewItem?.filename || ""}|${attPreviewItem?.partId ?? ""}`;
   if (r.dataset.sig === sig && (!readerTranslation || !v ||
       (r._bodyView?.html === v.html && r._bodyView?.text === v.text && r._bodyView?.subject === v.subject))) {
     syncReaderTranslation(r, m, v);
@@ -5717,8 +5729,15 @@ function renderReader() {
       v.bcc?.length ? `密送：${recipientChips(v.bcc, me)}` : "",
     ].filter(Boolean).join("　");
     const showImg = canShowRemoteImages(m, v);
-    const imgBar = remoteImageBarMarkup(v, m, showImg)
-      + (v.localOnly && !v.syncing ? `<div class="img-bar offline-bar" role="status" title="${esc(v.syncError || "连接邮箱后可同步邮件状态")}；删除、移动暂不可用，仍可尝试同步标记、回复并保存草稿"><span>邮件状态未同步</span><span class="img-bar-actions">${readerAcctAbnormal ? `<button class="link" type="button" data-action="repair-account" data-account-id="${esc(m.accountId)}">连接设置</button>` : ""}<button data-action="retry">重新连接</button></span></div>` : "")
+    const genuineOffline = !!v.syncError || !!readerAcctAbnormal;
+    const attachmentSourceBar = v.localOnly && !v.syncing && isAttachmentLinkedPreview && !genuineOffline
+      ? `<div class="attachment-source-bar" role="region" aria-label="来自附件中心预览"><div class="attachment-source-meta">${attPreviewItem?.filename ? `<strong>${esc(attPreviewItem.filename)}</strong>${Number.isFinite(attPreviewItem.size) ? `<span class="attachment-source-size">${esc(fmtSize(attPreviewItem.size))}</span>` : ""}` : ""}<span class="status-pill status-pill--neutral is-neutral">来自附件中心预览（未改变已读状态）</span></div><div class="attachment-source-actions"><button class="ghost-btn" type="button" data-action="open-attachment-source-mail">前往原邮件</button>${attPreviewItem ? '<button class="ghost-btn" type="button" data-action="attachment-preview-save">下载</button><button class="secondary" type="button" data-action="attachment-preview-open">快速预览</button>' : ""}</div></div>`
+      : "";
+    const offlineBar = v.localOnly && !v.syncing && (!isAttachmentLinkedPreview || genuineOffline)
+      ? `<div class="img-bar offline-bar" role="status" title="${esc(v.syncError || "连接邮箱后可同步邮件状态")}；删除、移动暂不可用，仍可尝试同步标记、回复并保存草稿"><span>邮件状态未同步</span><span class="img-bar-actions">${readerAcctAbnormal ? `<button class="link" type="button" data-action="repair-account" data-account-id="${esc(m.accountId)}">连接设置</button>` : ""}<button data-action="retry">重新连接</button></span></div>`
+      : "";
+    const imgBar = attachmentSourceBar + remoteImageBarMarkup(v, m, showImg)
+      + offlineBar
       + receiptHtml + outboxHtml
       + (v.partial ? `<div class="partial-bar" role="status"${v.downloadError ? ` title="${esc(v.downloadError)}"` : ""}>${icon("clock")}${v.downloadError
         ? '<span>图片和附件下载失败，正文仍可阅读</span><button class="secondary" data-action="download-full">重试下载</button>'
@@ -5727,7 +5746,7 @@ function renderReader() {
           : `<span>图片和附件还在下载</span><span class="dl-progress">${esc(progressText(S.msgProgress, S.msgTotal ?? v.size, S.msgResumed))}</span>`}</div>` : "");
     const attList = v.attachments || [];
     const atts = attList.length
-      ? `<div class="atts">${attList.map((x) => `<button class="att" data-att="${x.index}" data-attachment-source="${esc(JSON.stringify({ ...selectionOf(m), receiveEpoch: m.receiveEpoch ?? v.receiveEpoch ?? 1, uidValidity: v.uidValidity, localOnly: !!v.localOnly, index: x.index }))}" title="单击预览，双击打开，右键显示更多">${icon("file")}<span class="n">${esc(x.name)}</span><span class="s">${fmtSize(x.size)}</span></button>`).join("")}${attList.length >= 2 ? `<button class="secondary att-save-all" type="button" data-action="save-all-attachments" title="将全部附件保存到下载文件夹">${icon("download")}<span>全部保存</span></button>` : ""}</div>` : "";
+      ? `<div class="atts">${attList.map((x) => `<button class="att" data-att="${x.index}" data-attachment-source="${esc(JSON.stringify({ ...selectionOf(m), receiveEpoch: m.receiveEpoch ?? v.receiveEpoch ?? 1, uidValidity: v.uidValidity, localOnly: !!v.localOnly, index: x.index }))}" title="单击预览，双击打开，右键显示更多">${icon("file")}<span class="n">${esc(x.name)}</span><span class="s">${fmtSize(x.size)}</span></button>`).join("")}${attList.length >= 2 ? `<button class="att-save-all" type="button" data-action="save-all-attachments" title="将全部附件保存到下载文件夹">${icon("download")}<span>全部保存</span></button>` : ""}</div>` : "";
     const body = v.html
       ? `<iframe id="mail-frame" sandbox="allow-same-origin allow-popups allow-scripts" referrerpolicy="no-referrer"></iframe>`
       : `<div class="plain">${linkify(v.text)}</div>`;
@@ -5744,12 +5763,14 @@ function renderReader() {
       </div>${imgBar}${atts}
       <div class="mail-body">${body}</div>
     </div>
-    ${role === "outbox" ? "" : `<div class="reply-bar">
-      <button class="pill" data-action="reply"${wait}>${icon("reply")}回复</button>
-      <button class="pill" data-action="reply-all"${wait}>${icon("replyAll")}全部回复</button>
-      <button class="pill" data-action="forward"${wait}>${icon("forward")}转发</button>
-    </div>
-    <button class="quick-reply-teaser" type="button" data-action="reply"${wait}><span>快速回复 ${esc(fromName || fromAddr || "发件人")}…</span><kbd aria-hidden="true">R</kbd></button>`}`;
+    ${role === "outbox" ? "" : `<div class="quick-reply-dock" role="region" aria-label="快速回复">
+      <div class="quick-reply-modes" role="group" aria-label="回复方式">
+        <button class="quick-reply-mode is-primary" type="button" data-action="reply"${wait}>${icon("reply")}<span>回复</span></button>
+        <button class="quick-reply-mode" type="button" data-action="reply-all"${wait}>${icon("replyAll")}<span>全部回复</span></button>
+        <button class="quick-reply-mode" type="button" data-action="forward"${wait}>${icon("forward")}<span>转发</span></button>
+      </div>
+      <button class="quick-reply-teaser" type="button" data-action="reply"${wait}><span>快速回复 ${esc(fromName || fromAddr || "发件人")}…</span><kbd aria-hidden="true">R</kbd></button>
+    </div>`}`;
   }
 
   const privacyBadge = v?.html && !S.msgError
@@ -7480,6 +7501,7 @@ async function openMessageNow(sel, { forceOnline = false, focusRow = false, alig
   clearTimeout(stepRepeatTimer); stepRepeatTimer = 0;
   clearBatch();
   S.attachmentPreviewMail = null;
+  S.attachmentPreviewItem = null;
   const current = findMsg(sel);
   // A refreshed list is authoritative about offline availability. An old
   // selection must not pin a reconnected message to the local-only path.
@@ -11500,7 +11522,7 @@ function accountConnectionForm(a) {
   const localSug = (!a.proxy?.enabled && live?.state === 'offline')
     ? findLocalAccountProxySuggestion({ kind: a.kind, email: a.email, targetHost: currentHost, excludeAccountId: a.id })
     : null;
-  return `<details class="account-connection"><summary>连接设置与授权码</summary>
+  return `<details class="account-connection settings-section"><summary>连接设置与授权码</summary>
     <form class="form-grid account-repair-form" data-account-repair="${esc(a.id)}" autocomplete="off">
       <div class="proxy-repair-banner"${localSug ? ` data-proxy-suggest="${esc(JSON.stringify(localSug))}"` : " hidden"}>${localSug ? `<span>${esc(formatRepairProxyBannerText(a, localSug))}</span><button type="button" class="secondary" data-action="apply-repair-proxy">启用该代理并重连</button>` : ""}</div>
       <label>显示名称</label><input name="name" value="${esc(a.name)}">
@@ -11701,6 +11723,7 @@ function openAccountRepair(id) {
     S.settingsExpanded.set(id, true);
   }
   openSettings();
+  syncSettingsNavActive($("#overlay"), `settings-sec-account-${id}`);
   const form = [...(document.querySelectorAll?.('.account-repair-form') || [])].find(f => f.dataset.accountRepair === id);
   if (form) {
     const details = form.closest?.('details');
@@ -11765,7 +11788,7 @@ function openSettings(addOnly = false) {
     const expanded = S.settingsExpanded.get(a.id);
     const proxySummary = formatProxySummary(a.proxy);
     const dragAria = accountDragAriaLabel(a.email, index, S.accounts.length);
-    return `<section class="settings-account" data-settings-account="${esc(a.id)}"><div class="acct-row${canReorder ? " is-draggable" : ""}">
+    return `<section class="settings-account" data-settings-account="${esc(a.id)}"><div class="acct-row${canReorder ? " is-draggable" : ""}" id="settings-sec-account-${esc(a.id)}">
       ${canReorder ? `<button class="account-drag-handle" type="button" data-account-drag="${esc(a.id)}" aria-label="${esc(dragAria)}" title="拖动调整顺序（聚焦后可用 ↑ ↓ 或 Home/End 移动）">${icon("grip")}</button>` : ""}
       <button class="settings-account-toggle" type="button" data-action="toggle-settings-account" aria-expanded="${expanded}" aria-controls="settings-account-details-${esc(a.id)}">
         ${accountBadge(a)}
@@ -11775,9 +11798,10 @@ function openSettings(addOnly = false) {
       <button class="danger-link" data-remove="${esc(a.id)}">移除</button></div>
       <div class="settings-account-details" id="settings-account-details-${esc(a.id)}" ${expanded ? "" : "hidden"}>
       ${accountAliasForm(a)}
+      ${accountOperationalKpiGrid(a)}
       ${accountConnectionForm(a)}
       ${accountNotifySection(a)}
-      <form class="signature-form" data-signature-account="${esc(a.id)}">
+      <form class="signature-form settings-section" data-signature-account="${esc(a.id)}">
         <label for="signature-${esc(a.id)}">邮件签名</label>
         <textarea id="signature-${esc(a.id)}" name="signature" rows="3" placeholder="姓名、职务或联系方式">${esc(a.signature || "")}</textarea>
         <div class="signature-actions"><span class="hint">新邮件、回复和转发时自动加入；留空保存可关闭。</span><span class="unsaved-badge" hidden>更改尚未保存</span><button class="secondary" type="submit">保存签名</button></div>
@@ -11787,15 +11811,29 @@ function openSettings(addOnly = false) {
       ${autoDownloadForm(a)}
       ${bulkDownloadSection(a)}</div></section>`;
   }).join("");
-  const settingsNav = addOnly ? "" : `<nav class="settings-nav" aria-label="设置分组导航"><button class="settings-nav-btn active" aria-current="true" type="button" data-settings-jump="settings-sec-general">常规与发送</button><button class="settings-nav-btn" type="button" data-settings-jump="settings-sec-notify">通知</button><button class="settings-nav-btn" type="button" data-settings-jump="settings-sec-accounts">邮箱账户</button><button class="settings-nav-btn" type="button" data-settings-jump="settings-sec-add">添加邮箱</button></nav>`;
-  $("#overlay").innerHTML = `<div class="scrim" role="dialog" aria-modal="true" aria-labelledby="settings-title"><div class="sheet">
-    <div class="sheet-head"><h3 id="settings-title">${addOnly ? "添加邮箱" : "设置"}</h3><button class="icon-btn" data-action="overlay-close">${icon("x")}</button></div>
-    <div class="settings-unsaved-confirm" role="alert" hidden><span class="settings-unsaved-text">有尚未保存的账户设置修改，确定放弃修改并关闭？</span><div class="settings-unsaved-actions"><button class="secondary" type="button" data-action="settings-stay">留在设置</button><button class="danger" type="button" data-action="settings-discard-close">放弃并关闭</button></div></div>
-    ${settingsNav}
-    <div class="settings-body">
+  const accountNavLinks = S.accounts.map((a) =>
+    `<button class="settings-nav-btn settings-nav-account" type="button" data-settings-jump="settings-sec-account-${esc(a.id)}" data-settings-jump-account="${esc(a.id)}" title="${esc(a.email)}"><span class="acct-dot" style="background:${accountColor(a)}" aria-hidden="true"></span><span class="label">${esc(accountAlias(a) || a.name || a.email)}</span></button>`
+  ).join("");
+  const settingsNav = addOnly ? "" : `<nav class="settings-nav" aria-label="设置分组导航">
+    <div class="settings-rail-group">通用</div>
+    <button class="settings-nav-btn active" aria-current="true" type="button" data-settings-jump="settings-sec-general">${icon("sliders")}<span class="label">常规与发送</span></button>
+    <button class="settings-nav-btn" type="button" data-settings-jump="settings-sec-notify">${icon("bell")}<span class="label">通知与免打扰</span></button>
+    <div class="settings-rail-group">邮箱账户</div>
+    <button class="settings-nav-btn" type="button" data-settings-jump="settings-sec-accounts">${icon("mail")}<span class="label">全部账户 (${S.accounts.length})</span></button>
+    ${accountNavLinks ? `<div class="settings-nav-accounts">${accountNavLinks}</div>` : ""}
+    <div class="settings-rail-foot">
+      <button class="settings-nav-btn settings-rail-add" type="button" data-settings-jump="settings-sec-add">${icon("plus")}<span class="label">添加邮箱</span></button>
+    </div>
+  </nav>`;
+  const settingsBodyHtml = `<div class="settings-body">
       ${addOnly ? "" : `${prefsForm()}<div class="settings-accounts-head" id="settings-sec-accounts"><div class="form-title">邮箱账户</div>${canReorder ? '<span class="settings-accounts-hint">拖动调整顺序</span>' : ""}</div><div class="settings-account-list" data-settings-account-list>${rows}</div><span class="sr-only account-order-live" role="status" aria-live="polite"></span><div class="form-title" id="settings-sec-add">添加邮箱</div>`}
       <div id="acct-form-wrap">${accountForm()}</div>
-    </div></div></div>`;
+    </div>`;
+  $("#overlay").innerHTML = `<div class="scrim" role="dialog" aria-modal="true" aria-labelledby="settings-title"><div class="sheet settings-sheet${addOnly ? " settings-sheet--add" : ""}">
+    <div class="sheet-head"><h3 id="settings-title">${addOnly ? "添加邮箱" : "设置"}</h3><button class="icon-btn" type="button" data-action="overlay-close" aria-label="关闭设置" title="关闭设置">${icon("x")}</button></div>
+    <div class="settings-unsaved-confirm" role="alert" hidden><span class="settings-unsaved-text">有尚未保存的账户设置修改，确定放弃修改并关闭？</span><div class="settings-unsaved-actions"><button class="secondary" type="button" data-action="settings-stay">留在设置</button><button class="danger" type="button" data-action="settings-discard-close">放弃并关闭</button></div></div>
+    ${addOnly ? settingsBodyHtml : `<div class="settings-layout">${settingsNav}${settingsBodyHtml}</div>`}
+    </div></div>`;
   renderAutoDownloadStatus();
   renderBulkDownloadStatus();
   renderSettingsAccounts();
@@ -11823,6 +11861,25 @@ function openSettings(addOnly = false) {
   }
 }
 
+function escapeCssIdent(value) {
+  const s = String(value ?? "");
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") return CSS.escape(s);
+  return s.replace(/([^\w-])/g, "\\$1");
+}
+
+function findSettingsSectionById(overlay, id) {
+  if (!overlay?.querySelector || !id) return null;
+  const escaped = escapeCssIdent(id);
+  try {
+    const found = overlay.querySelector(`#${escaped}`);
+    if (found) return found;
+  } catch {}
+  if (escaped !== id) {
+    try { return overlay.querySelector(`#${id}`) || null; } catch {}
+  }
+  return null;
+}
+
 function syncSettingsNavActive(overlay, explicitId = null) {
   if (!overlay) return;
   const btns = [...(overlay.querySelectorAll?.(".settings-nav-btn[data-settings-jump]") || [])];
@@ -11837,7 +11894,7 @@ function syncSettingsNavActive(overlay, explicitId = null) {
       } else if (typeof body.getBoundingClientRect === "function") {
         const threshold = body.getBoundingClientRect().top + 28;
         for (const b of btns) {
-          const sec = overlay.querySelector?.(`#${b.dataset.settingsJump}`);
+          const sec = findSettingsSectionById(overlay, b.dataset.settingsJump);
           if (sec && typeof sec.getBoundingClientRect === "function" && sec.getBoundingClientRect().top <= threshold) {
             targetId = b.dataset.settingsJump;
           }
@@ -11954,6 +12011,19 @@ function syncSettingsAccountDomOrder(ids, listEl = null) {
     const acct = id && account(id);
     if (handle?.setAttribute && acct) {
       handle.setAttribute("aria-label", accountDragAriaLabel(acct.email, i, ordered.length));
+    }
+  }
+  const navAccounts = $("#overlay .settings-nav-accounts");
+  if (navAccounts && typeof navAccounts.querySelectorAll === "function") {
+    const navItems = [...navAccounts.querySelectorAll(".settings-nav-account")];
+    if (navItems.length >= 2) {
+      const navById = new Map(navItems.map((el) => [el.dataset?.settingsJumpAccount, el]));
+      const navOrdered = ids.map((id) => navById.get(id)).filter(Boolean);
+      for (const el of navItems) if (!navOrdered.includes(el)) navOrdered.push(el);
+      for (let i = 0; i < navOrdered.length; i++) {
+        const cur = navAccounts.children?.[i] || null;
+        if (cur !== navOrdered[i]) navAccounts.insertBefore(navOrdered[i], cur);
+      }
     }
   }
 }
@@ -12260,7 +12330,7 @@ function accountNotifySection(a) {
     : !loaded ? `<p class="hint">正在读取文件夹…</p>`
     : folders.length ? `<fieldset class="notify-folders"><legend class="hint">收件箱之外，这些文件夹有新邮件也提醒（例如被规则移走的邮件）：</legend>${folders.map((f) => `<label><input type="checkbox" name="notifyFolder" value="${esc(f.path)}"${checked(chosen.has(f.path))}${muted || !p.notify ? " disabled" : ""}>${esc(f.name || f.path)}</label>`).join("")}</fieldset>`
     : `<p class="hint">没有可以单独提醒的文件夹。</p>`;
-  return `<section class="account-notify" data-notify-account="${esc(a.id)}">
+  return `<section class="account-notify settings-section" data-notify-account="${esc(a.id)}">
     <label class="prefs-toggle"><input type="checkbox" name="accountNotify" aria-describedby="${hintId}"${checked(!muted)}${p.notify ? "" : " disabled"}>此账号新邮件提醒</label>
     <p class="hint account-notify-hint" id="${hintId}">${esc(window.MailBeaconPrefs.accountNotifyHint(p, a.id))}</p>
     ${list}
@@ -12710,6 +12780,11 @@ function renderSettingsAccounts(accountId) {
     if (nameLine && acct) {
       nameLine.innerHTML = settingsAccountTitleHtml(acct);
     }
+    const navBtn = [...(overlay.querySelectorAll?.(".settings-nav-account") || [])].find((el) => el.dataset?.settingsJumpAccount === id);
+    const navLink = navBtn?.querySelector?.(".label");
+    if (navLink && acct) {
+      navLink.textContent = accountAlias(acct) || acct.name || acct.email;
+    }
     const statusLine = $(".acct-row .meta .s", section);
     if (statusLine && acct) {
       const statusInfo = formatSettingsAccountStatus(acct);
@@ -12733,7 +12808,7 @@ function renderSettingsAccounts(accountId) {
 }
 
 function bulkDownloadSection(a) {
-  return `<section class="bulk-download-section" data-bulk-download-account="${esc(a.id)}" aria-labelledby="bulk-title-${esc(a.id)}">
+  return `<section class="bulk-download-section settings-section" data-bulk-download-account="${esc(a.id)}" aria-labelledby="bulk-title-${esc(a.id)}">
     <h4 id="bulk-title-${esc(a.id)}">下载此账号全部邮件</h4>
     <p class="hint">下载所有文件夹中的历史邮件，包括收件箱、草稿、已发送、垃圾邮件、已删除和自建文件夹，保存为完整 .eml（含附件）。</p>
     <label class="bulk-download-toggle"><input class="bulk-download-inherit" type="checkbox" aria-describedby="bulk-filter-hint-${esc(a.id)}">继承该账号的黑白名单规则</label>
@@ -12837,6 +12912,7 @@ function renderBulkDownloadStatus(accountId, { syncAccounts = true } = {}) {
     error.textContent = S.bulkErrors.get(id) || "";
     error.hidden = !error.textContent;
   }
+  renderAccountOperationalKpis(accountId);
   if (syncAccounts) renderSettingsAccounts(accountId);
 }
 
@@ -13023,11 +13099,166 @@ async function fetchBodyCache(accountId, cmd, receiveEpoch) {
       && (receiveEpoch == null || (account(accountId) && (account(accountId).receiveEpoch ?? 1) === receiveEpoch))) S.bodyCache[accountId] = p;
 }
 
+function computeAccountKpiData(accountId) {
+  const acct = account(accountId);
+  const bc = typeof BC === "function" ? BC() : null;
+  const settings = bc ? bc.settingsOf(acct) : { enabled: true, limitMb: 2048, maxMailMb: 5, autoCleanupDays: 0 };
+  const p = S.bodyCache[accountId];
+  const formatBytes = (bytes) => {
+    const n = Math.max(0, Number(bytes) || 0);
+    if (bc && typeof bc.size === "function") return bc.size(n);
+    return fmtSize(n);
+  };
+  const limitBytes = (acct?.bodyCache?.limitMb ? settings.limitMb * 1024 * 1024 : null) || p?.limitBytes || settings.limitMb * 1024 * 1024;
+  const cachedBytes = p ? Math.max(0, Number(p.cachedBytes) || 0) : null;
+  const cachePct = cachedBytes != null && limitBytes > 0
+    ? Math.min(100, Math.round((cachedBytes * 100) / limitBytes))
+    : 0;
+  const cacheValue = cachedBytes != null ? formatBytes(cachedBytes) : "—";
+  const cacheSub = cachedBytes != null
+    ? `上限 ${formatBytes(limitBytes)} · ${cachePct}%`
+    : `上限 ${formatBytes(limitBytes)} · 读取中…`;
+
+  const cachedCount = p ? Math.max(0, Number(p.cachedCount) || 0) : null;
+  const archivedCount = p ? Math.max(0, Number(p.archived) || 0) : 0;
+  const countValue = cachedCount != null ? `${cachedCount} 封` : "—";
+  const countSub = !p
+    ? "正在读取缓存统计…"
+    : p.state === "off"
+      ? (cachedCount > 0 ? "后台缓存已关闭，打开过的邮件已保留" : "后台缓存已关闭")
+      : archivedCount > 0
+        ? `其中 ${archivedCount} 封直接复用已下载`
+        : p.state === "running"
+          ? `正在预热 ${p.done || 0} / ${p.total || 0} 封`
+          : cachedCount > 0
+            ? `历史预热上限 ${settings.maxMailMb} MB`
+            : "打开过的邮件会自动缓存";
+  const cachePillMap = {
+    done: { tone: "ok", label: "已同步" },
+    running: { tone: "track", label: "缓存中" },
+    waiting: { tone: "wait", label: "待更新" },
+    full: { tone: "wait", label: "已达上限" },
+    error: { tone: "bad", label: "异常" },
+    off: { tone: "neutral", label: "已关闭" },
+  };
+  const countPill = p?.state ? (cachePillMap[p.state] || null) : null;
+
+  const runtime = S.bulkDownloads[accountId];
+  const progress = bulkDownloadProgress(runtime);
+  const isBulkIdle = !runtime || runtime.state === "idle";
+  const bulkPct = !isBulkIdle && progress.percent != null ? Math.max(0, Math.min(100, progress.percent)) : 0;
+  const bulkStateLabel = {
+    preparing: "准备中",
+    scanning: "统计中",
+    downloading: `${bulkPct}%`,
+    cancelling: "取消中",
+    cancelled: progress.percent != null ? `${bulkPct}%` : "已取消",
+    complete: progress.error ? `${bulkPct}%` : "100%",
+    error: progress.percent != null ? `${bulkPct}%` : "未完成",
+  }[runtime?.state] || "未开始";
+  const bulkValue = isBulkIdle
+    ? "未开始"
+    : (progress.percent != null && !["preparing", "scanning", "cancelling"].includes(runtime?.state) ? `${bulkPct}%` : bulkStateLabel);
+  const bulkSub = isBulkIdle
+    ? "尚未开始全量下载"
+    : runtime?.totalCount != null
+      ? `已处理 ${runtime.processedCount || 0} / ${runtime.totalCount} 封 · 文件夹 ${runtime.foldersDone || 0}/${runtime.folderCount || 0}`
+      : `已处理 ${runtime?.processedCount || 0} 封 · 文件夹 ${runtime?.foldersDone || runtime?.foldersScanned || 0}/${runtime?.folderCount || 0}`;
+  const bulkBarPct = isBulkIdle ? 0 : (runtime?.state === "complete" && !progress.error ? 100 : bulkPct);
+
+  return {
+    cacheValue, cacheSub, cachePct, cacheEmpty: cachedBytes == null || cachePct <= 0,
+    countValue, countSub, countPill,
+    bulkValue, bulkSub, bulkBarPct, bulkEmpty: isBulkIdle || bulkBarPct <= 0, bulkErr: !!progress.error,
+  };
+}
+
+function accountOperationalKpiGrid(a) {
+  if (!a || a.receiveProtocol === "pop3") return "";
+  const k = computeAccountKpiData(a.id);
+  const pillHtml = k.countPill
+    ? `<span class="status-pill status-pill--${k.countPill.tone} is-${k.countPill.tone}" data-kpi-pill>${esc(k.countPill.label)}</span>`
+    : `<span class="status-pill status-pill--neutral is-neutral" data-kpi-pill hidden></span>`;
+  return `<div class="unslop-kpi-grid" data-account-kpi-grid="${esc(a.id)}">
+    <article class="unslop-kpi" data-kpi="cache-usage">
+      <div class="unslop-kpi-top">${icon("archive")}<span>本机缓存占用</span></div>
+      <div class="unslop-kpi-num" data-kpi-value>${esc(k.cacheValue)}</div>
+      <div class="unslop-kpi-sub" data-kpi-sub>${esc(k.cacheSub)}</div>
+      <div class="unslop-progress is-lg${k.cacheEmpty ? " is-empty" : ""}" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${k.cachePct}" aria-label="本机缓存占用" data-kpi-bar><i style="--v:${k.cachePct};--c:var(--accent)"></i></div>
+    </article>
+    <article class="unslop-kpi" data-kpi="cache-count">
+      <div class="unslop-kpi-top">${icon("mail")}<span>已缓存邮件</span>${pillHtml}</div>
+      <div class="unslop-kpi-num" data-kpi-value>${esc(k.countValue)}</div>
+      <div class="unslop-kpi-sub" data-kpi-sub>${esc(k.countSub)}</div>
+    </article>
+    <article class="unslop-kpi" data-kpi="bulk-backup">
+      <div class="unslop-kpi-top">${icon("download")}<span>全量 .eml 备份</span></div>
+      <div class="unslop-kpi-num" data-kpi-value>${esc(k.bulkValue)}</div>
+      <div class="unslop-kpi-sub" data-kpi-sub>${esc(k.bulkSub)}</div>
+      <div class="unslop-progress is-lg is-ok${k.bulkErr ? " is-err" : ""}${k.bulkEmpty ? " is-empty" : ""}" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${k.bulkBarPct}" aria-label="全量 .eml 备份进度" data-kpi-bar><i style="--v:${k.bulkBarPct};--c:var(--ok)"></i></div>
+    </article>
+  </div>`;
+}
+
+function renderAccountOperationalKpis(accountId) {
+  const overlay = $("#overlay");
+  if (!overlay?.querySelectorAll) return;
+  for (const grid of overlay.querySelectorAll("[data-account-kpi-grid]") || []) {
+    const id = grid.dataset?.accountKpiGrid;
+    if (!id || (accountId && accountId !== id)) continue;
+    const k = computeAccountKpiData(id);
+    const usageCard = grid.querySelector?.('[data-kpi="cache-usage"]');
+    if (usageCard) {
+      const val = usageCard.querySelector?.("[data-kpi-value]");
+      const subEl = usageCard.querySelector?.("[data-kpi-sub]");
+      const barEl = usageCard.querySelector?.("[data-kpi-bar]");
+      if (val) val.textContent = k.cacheValue;
+      if (subEl) subEl.textContent = k.cacheSub;
+      if (barEl) {
+        barEl.classList?.toggle?.("is-empty", k.cacheEmpty);
+        barEl.setAttribute?.("aria-valuenow", String(k.cachePct));
+        const fill = barEl.querySelector?.("i");
+        if (fill) fill.style?.setProperty?.("--v", String(k.cachePct));
+      }
+    }
+    const countCard = grid.querySelector?.('[data-kpi="cache-count"]');
+    if (countCard) {
+      const val = countCard.querySelector?.("[data-kpi-value]");
+      const subEl = countCard.querySelector?.("[data-kpi-sub]");
+      const pill = countCard.querySelector?.("[data-kpi-pill]");
+      if (val) val.textContent = k.countValue;
+      if (subEl) subEl.textContent = k.countSub;
+      if (pill) {
+        pill.hidden = !k.countPill;
+        if (k.countPill) {
+          pill.textContent = k.countPill.label;
+          pill.className = `status-pill status-pill--${k.countPill.tone} is-${k.countPill.tone}`;
+        }
+      }
+    }
+    const bulkCard = grid.querySelector?.('[data-kpi="bulk-backup"]');
+    if (bulkCard) {
+      const val = bulkCard.querySelector?.("[data-kpi-value]");
+      const subEl = bulkCard.querySelector?.("[data-kpi-sub]");
+      const barEl = bulkCard.querySelector?.("[data-kpi-bar]");
+      if (val) val.textContent = k.bulkValue;
+      if (subEl) subEl.textContent = k.bulkSub;
+      if (barEl) {
+        barEl.classList?.toggle?.("is-empty", k.bulkEmpty);
+        barEl.classList?.toggle?.("is-err", k.bulkErr);
+        barEl.setAttribute?.("aria-valuenow", String(k.bulkBarPct));
+        const fill = barEl.querySelector?.("i");
+        if (fill) fill.style?.setProperty?.("--v", String(k.bulkBarPct));
+      }
+    }
+  }
+}
+
 function bodyCacheForm(a) {
   if (a.receiveProtocol === "pop3") return "";
   const c = BC().settingsOf(a), id = esc(a.id);
   const automatic = BC().cleanupChoice(c.autoCleanupDays), cleanup = bodyCacheCleanupState(a.id);
-  return `<form class="body-cache-form" data-body-cache-account="${id}" data-receive-epoch="${a.receiveEpoch ?? 1}" aria-label="${esc(a.email)} 的邮件缓存设置">
+  return `<form class="body-cache-form settings-section" data-body-cache-account="${id}" data-receive-epoch="${a.receiveEpoch ?? 1}" aria-label="${esc(a.email)} 的邮件缓存设置">
     <div class="form-subtitle">邮件缓存</div>
     <label class="auto-download-toggle"><input type="checkbox" name="enabled" ${c.enabled ? "checked" : ""}>启用后台缓存，收到新邮件后自动缓存正文和附件</label>
     <div class="body-cache-sizes">
@@ -13040,7 +13271,7 @@ function bodyCacheForm(a) {
     <div class="auto-download-actions"><p class="body-cache-status" role="status"></p>
       <span class="unsaved-badge" hidden>更改尚未保存</span>
       <button class="secondary" type="button" data-action="refresh-body-cache">立即更新缓存</button>
-      <button class="secondary" type="submit">保存设置</button></div>
+      <button class="primary" type="submit">保存设置</button></div>
     <section class="archive-dirs" aria-labelledby="cache-cleanup-title-${id}">
       <div class="form-subtitle" id="cache-cleanup-title-${id}">清理本机缓存</div>
       <div class="body-cache-sizes"><label for="cache-cleanup-days-${id}">清理范围</label><div><select id="cache-cleanup-days-${id}" name="cleanupPeriod">${bodyCachePeriodOptions(cleanup.period, false)}</select><span class="unit-input cache-manual-custom"${cleanup.period === 'custom' ? '' : ' hidden'}><input type="number" name="cleanupCustomDays" min="1" max="36500" step="1" value="${esc(cleanup.customDays)}" aria-label="手动清理的自定义天数"${cleanup.period === 'custom' ? '' : ' disabled'}>天前</span></div></div>
@@ -13051,7 +13282,8 @@ function bodyCacheForm(a) {
     <div class="archive-dirs">
       <div class="form-subtitle">已下载的邮件</div>
       <p class="hint">自动下载、全量下载存下来的邮件直接当缓存读，不用再从服务器下载，也不占缓存总量。只读使用，不会修改或删除这些文件。</p>
-      <ul class="archive-list"></ul>
+      <div class="unslop-table-head" aria-hidden="true"><span>来源</span><span>本机路径</span><span>状态</span><span>操作</span></div>
+      <ul class="archive-list unslop-table"></ul>
       <button class="secondary" type="button" data-action="add-archive-dir">添加已下载目录…</button>
     </div>
   </form>`;
@@ -13185,7 +13417,7 @@ function renderArchiveDirs(accountId) {
     if (accountId && accountId !== id) continue;
     const rows = BC().archiveRows(S.archives[id]);
     $(".archive-list", form).innerHTML = S.archiveErrors[id] ? `<li class="archive-empty err">读取失败：${esc(S.archiveErrors[id])} <button type="button" class="link" data-action="retry-archive-dirs" data-account-id="${esc(id)}">重试</button>${rows.length ? "（上次的目录信息已保留）" : ""}</li>` : rows.length
-      ? rows.map((r) => `<li><span class="archive-kind">${esc(r.label)}</span><span class="archive-path" title="${esc(r.path)}">${esc(r.path)}</span>${r.note ? `<span class="archive-note">${esc(r.note)}</span>` : ""}${r.removable ? `<button class="link" type="button" data-action="remove-archive-dir" data-path="${esc(r.path)}">移除</button>` : ""}</li>`).join("")
+      ? rows.map((r) => `<li><span class="archive-kind">${esc(r.label)}</span><span class="archive-path" title="${esc(r.path)}">${esc(r.path)}</span><span class="archive-status">${r.note ? `<span class="status-pill status-pill--bad is-bad archive-note">${esc(r.note)}</span>` : '<span class="status-pill status-pill--ok is-ok">在线</span>'}</span><span class="archive-ops">${r.removable ? `<button class="link" type="button" data-action="remove-archive-dir" data-path="${esc(r.path)}">移除</button>` : '<span class="archive-op-muted">自动管理</span>'}</span></li>`).join("")
       : `<li class="archive-empty">${S.archives[id] ? "还没有。做过全量下载后会自动加进来。" : "正在读取…"}</li>`;
   }
 }
@@ -13251,6 +13483,7 @@ function renderBodyCacheStatus(accountId) {
     else bar.value = b.value;
     $('[data-action="refresh-body-cache"]', form).disabled = !BC().canRefresh(p);
   }
+  renderAccountOperationalKpis(accountId);
   renderBodyCacheCleanup(accountId);
 }
 
@@ -13286,10 +13519,20 @@ async function saveBodyCache(form) {
   button.disabled = true;
   form.dataset.cacheSaving = 'true';
   try {
-    const updated = await invoke("set_body_cache", { accountId: form.dataset.bodyCacheAccount, settings });
+    const accountId = form.dataset.bodyCacheAccount;
+    const updated = await invoke("set_body_cache", { accountId, settings });
     const old = account(updated.id);
     if (old) old.bodyCache = updated.bodyCache;
+    const curCache = S.bodyCache[accountId];
+    if (curCache) {
+      S.bodyCache[accountId] = {
+        ...curCache,
+        limitBytes: settings.limitMb * 1024 * 1024,
+        state: !settings.enabled ? "off" : (curCache.state === "off" ? "waiting" : curCache.state),
+      };
+    }
     markSettingsSubformDirty(form, false);
+    renderAccountOperationalKpis(accountId);
     toast("缓存设置已保存");
   } catch (e) {
     status.textContent = String(e);
@@ -13368,9 +13611,63 @@ function autoDownloadKeywords(text, mode) {
   return keywords;
 }
 
+function autoDownloadKeywordChipsInner(words) {
+  if (!words?.length) return "";
+  const shown = words.slice(0, 8);
+  const more = words.length - shown.length;
+  return `${shown.map((w) => `<span class="status-pill status-pill--neutral is-neutral" role="listitem">${esc(w)}</span>`).join("")}${more > 0 ? `<span class="status-pill status-pill--neutral is-neutral" role="listitem">+${more}</span>` : ""}`;
+}
+
+function autoDownloadKeywordChipsHtml(config) {
+  const words = !config || config.filterMode === "none"
+    ? []
+    : (config.keywordScope === "fields"
+      ? AUTO_DOWNLOAD_KEYWORD_FIELDS.flatMap(([field]) => config.fieldKeywords[field] || [])
+      : (config.keywords || []));
+  const inner = autoDownloadKeywordChipsInner(words);
+  return `<div class="keyword-chips" role="list" aria-label="已生效关键词"${inner ? "" : " hidden"}>${inner}</div>`;
+}
+
+function parseKeywordLinesPreview(text) {
+  const seen = new Set(), out = [];
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const w = line.trim();
+    if (!w) continue;
+    const k = w.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(w);
+  }
+  return out;
+}
+
+function syncAutoDownloadKeywordChips(form) {
+  const chipsEl = $(".keyword-chips", form);
+  if (!chipsEl) return;
+  const mode = $('[name="filterMode"]', form)?.value || "none";
+  const scope = $('[name="keywordScope"]', form)?.value || "any";
+  let words = [];
+  if (mode !== "none") {
+    if (scope === "fields") {
+      const seen = new Set();
+      for (const [field] of AUTO_DOWNLOAD_KEYWORD_FIELDS) {
+        for (const w of parseKeywordLinesPreview($(`[name="${field}Keywords"]`, form)?.value)) {
+          const k = w.toLowerCase();
+          if (!seen.has(k)) { seen.add(k); words.push(w); }
+        }
+      }
+    } else {
+      words = parseKeywordLinesPreview($('[name="keywords"]', form)?.value);
+    }
+  }
+  const inner = autoDownloadKeywordChipsInner(words);
+  chipsEl.innerHTML = inner;
+  chipsEl.hidden = !inner;
+}
+
 function autoDownloadForm(a) {
   const config = autoDownloadSettings(a);
-  return `<form class="auto-download-form" data-auto-download-account="${esc(a.id)}" aria-label="${esc(a.email)} 的自动下载设置">
+  return `<form class="auto-download-form settings-section" data-auto-download-account="${esc(a.id)}" aria-label="${esc(a.email)} 的自动下载设置">
     <label class="auto-download-toggle"><input type="checkbox" name="enabled" ${config.enabled ? "checked" : ""}>自动下载新邮件</label>
     <label class="auto-download-path-label" for="download-directory-${esc(a.id)}">本地保存位置</label>
     <div class="auto-download-path"><input type="text" id="download-directory-${esc(a.id)}" name="directory" value="${esc(config.directory)}" placeholder="选择文件夹或输入完整路径" spellcheck="false" autocomplete="off"><button class="secondary" type="button" data-action="choose-download-directory">选择文件夹…</button></div>
@@ -13385,6 +13682,7 @@ function autoDownloadForm(a) {
       <option value="any" ${config.keywordScope === "any" ? "selected" : ""}>任意命中（原模式）</option>
       <option value="fields" ${config.keywordScope === "fields" ? "selected" : ""}>按字段设置</option>
     </select>
+    ${autoDownloadKeywordChipsHtml(config)}
     <div class="auto-download-any-keywords" ${config.keywordScope !== "any" ? "hidden" : ""}>
       <label class="auto-download-path-label" for="download-keywords-${esc(a.id)}">关键词（每行一个）</label>
       <textarea class="auto-download-keywords" id="download-keywords-${esc(a.id)}" name="keywords" rows="3" placeholder="例如：GitHub&#10;发票" spellcheck="false" aria-describedby="download-filter-hint-${esc(a.id)}" ${config.filterMode === "none" || config.keywordScope !== "any" ? "disabled" : ""}>${esc(config.keywords.join("\n"))}</textarea>
@@ -13431,6 +13729,7 @@ function updateAutoDownloadKeywordControls(form) {
   $(".auto-download-any-keywords", form).hidden = scope !== "any";
   $(".auto-download-field-keywords", form).hidden = scope !== "fields";
   $(".auto-download-filter-hint", form).textContent = autoDownloadFilterHint(scope);
+  syncAutoDownloadKeywordChips(form);
 }
 
 function autoDownloadChanged(form) {
@@ -13504,6 +13803,7 @@ async function saveAutoDownload(form) {
     $('[name="keywordScope"]', form).value = saved.keywordScope;
     for (const name of ["filterMode", "keywordScope"]) window.MailBeaconDropdown?.refresh($(`[name="${name}"]`, form));
     for (const [field] of AUTO_DOWNLOAD_KEYWORD_FIELDS) $('[name="' + field + 'Keywords"]', form).value = saved.fieldKeywords[field].join("\n");
+    syncAutoDownloadKeywordChips(form);
     status.textContent = saved.enabled ? "自动下载已开启，设置已保存" : "自动下载已关闭，设置已保存";
     // 自动下载目录也是缓存来源
     if (S.archives[accountId]) loadArchives(accountId);
@@ -13633,8 +13933,21 @@ document.addEventListener("click", async (e) => {
   const settingsJump = t.closest?.("[data-settings-jump]");
   if (settingsJump) {
     const ov = $("#overlay") || document;
+    const acctJumpId = settingsJump.dataset.settingsJumpAccount;
+    const expandedNow = !!acctJumpId && !S.settingsExpanded.get(acctJumpId);
+    if (expandedNow) {
+      S.settingsExpanded.set(acctJumpId, true);
+      renderSettingsAccounts(acctJumpId);
+    }
     syncSettingsNavActive(ov, settingsJump.dataset.settingsJump);
-    const sec = $(`#${settingsJump.dataset.settingsJump}`, ov);
+    const sec = findSettingsSectionById(ov, settingsJump.dataset.settingsJump);
+    if (expandedNow) {
+      const acct = account(acctJumpId);
+      const acctSection = sec?.closest?.(".settings-account") || [...(ov.querySelectorAll?.(".settings-account") || [])].find((el) => el.dataset?.settingsAccount === acctJumpId);
+      if (acct && !acct.proxy?.enabled && S.live[acctJumpId]?.state === "offline") {
+        refreshRepairProxySuggestion(acctJumpId, $(".account-repair-form", acctSection || ov));
+      }
+    }
     sec?.scrollIntoView?.({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
     return;
   }
@@ -13669,6 +13982,7 @@ document.addEventListener("click", async (e) => {
       window.MailBeaconAttachments?.closePreview();
       attachmentCenter?.dispose(); attachmentCenter = null; attachmentCenterScope = "";
       S.attachmentPreviewMail = null;
+      S.attachmentPreviewItem = null;
       S.mailReminders = S.mailReminders.filter((r) => r.accountId !== a.id);
       S.outbox = S.outbox.filter((i) => i.accountId !== a.id);
       S.bufferRecords = (S.bufferRecords || []).filter((r) => r.accountId !== a.id);
@@ -14240,7 +14554,7 @@ document.addEventListener("click", async (e) => {
     case "saved-more": return moreSavedMessages();
     case "retry-history": return Promise.all((S.acct === "all" ? S.accounts.map(a => a.id) : [S.acct]).map(id => loadList(id, S.folder, { force: true, forceRefresh: true })));
     case "more": return loadList(S.acct, S.folder, { more: true });
-    case "close": return guardComposeNavigation(() => { ++openSeq; S.sel = null; S.msg = null; return render(); });
+    case "close": return guardComposeNavigation(() => { ++openSeq; S.sel = null; S.msg = null; S.attachmentPreviewMail = null; S.attachmentPreviewItem = null; return render(); });
     case "prev": return step(-1);
     case "next": return step(1);
     case "retry": {
@@ -14261,6 +14575,25 @@ document.addEventListener("click", async (e) => {
     case "msg-menu": return showMessageMenu(btn, m);
     case "show-person": return showPersonMenu(btn);
     case "copy-addr": return btn.dataset.addr && copyAddress(btn.dataset.addr);
+    case "open-attachment-source-mail": {
+      const src = S.attachmentPreviewItem?.source || (m && window.MailBeaconSearch?.source(m, S.msg));
+      if (src) return openFromNotification(src);
+      return;
+    }
+    case "attachment-preview-save": {
+      if (S.attachmentPreviewItem) return attachmentOptions(false).onFileAction("save", S.attachmentPreviewItem).catch(fail);
+      return;
+    }
+    case "attachment-preview-open": {
+      if (S.attachmentPreviewItem && window.MailBeaconAttachments?.showPreview) {
+        const items = attachmentCenter?.items || [];
+        const foundIdx = items.findIndex((item) => sameAttachmentPreviewItem(item, S.attachmentPreviewItem));
+        const list = foundIdx >= 0 ? items : [S.attachmentPreviewItem];
+        const idx = foundIdx >= 0 ? foundIdx : 0;
+        return window.MailBeaconAttachments.showPreview(list, idx, attachmentOptions(false), btn);
+      }
+      return;
+    }
     case "save-all-attachments": {
       const v = S.msg;
       if (!m || !v?.attachments?.length) return;
@@ -15209,6 +15542,7 @@ function resetProductivityNavigation() {
   clearTimeout(searchTimer); clearTimeout(searchRefreshTimer); ++S.searchSeq;
   S.searchComposing=false;
   S.attachmentPreviewMail=null;
+  S.attachmentPreviewItem=null;
   if (S.searching && defaultSearchScope() !== "folder") S.searchScope = "folder";
   S.activeSavedView=null; S.savedSearchSpec=null; S.searching=false; S.query=''; S.searchFilters={}; S.searchPage=null; S.searchErrors=[]; S.results.delete('__search');
   visibleListSnapshot?.reset(); visibleListPending=0; visibleListArrivals=[]; renderedListKeys=[]; renderedListScope="";
@@ -15330,6 +15664,18 @@ async function reminderAction(action,record) {
   if(action==='reschedule')return window.MailBeaconProductivity.snoozeDialog({overlay:$('#overlay'),title:'修改提醒时间',initialDue:record.dueAt,onSave:update,onClose:closeOverlay});
   await update();
 }
+function sameAttachmentPreviewItem(a, b) {
+  if (!a || !b) return false;
+  return a.partId === b.partId
+    && a.rawHash === b.rawHash
+    && (a.parserVersion ?? null) === (b.parserVersion ?? null)
+    && a.source?.accountId === b.source?.accountId
+    && (a.source?.receiveEpoch ?? 1) === (b.source?.receiveEpoch ?? 1)
+    && a.source?.folder === b.source?.folder
+    && (a.source?.uidValidity ?? 0) === (b.source?.uidValidity ?? 0)
+    && a.source?.uid === b.source?.uid;
+}
+
 async function previewAttachmentCenterMail(row) {
   const source = row?.source && window.MailBeaconSearch?.source(row.source);
   if (!source || S.folder !== "__attachments") return;
@@ -15338,6 +15684,7 @@ async function previewAttachmentCenterMail(row) {
 }
 async function previewAttachmentCenterMailNow(row, source) {
   const existing = findMsg(source);
+  S.attachmentPreviewItem = row ? { ...row, source: { ...source } } : null;
   S.attachmentPreviewMail = existing
     ? { ...existing }
     : {
@@ -15408,6 +15755,7 @@ function disposeAttachmentCenter() {
   attachmentCenter?.dispose?.();
   attachmentCenter = null;
   attachmentCenterScope = "";
+  S.attachmentPreviewItem = null;
 }
 function renderProductivityList() {
   if (S.searching || searchActive()) {
