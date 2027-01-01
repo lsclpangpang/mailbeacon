@@ -16,11 +16,11 @@ h1 { margin: 0; font-size: 21px; font-weight: 600; letter-spacing: -0.02em; }
 nav { display: flex; justify-content: center; align-items: center; gap: 8px; }
 button {
   appearance: none; border: 0; border-radius: 6px; padding: 5px 8px;
-  background: transparent; color: #194afb; font: inherit; font-size: 12px; font-weight: 500;
+  background: transparent; color: #1e4e8c; font: inherit; font-size: 12px; font-weight: 500;
   cursor: pointer; transition: background-color 120ms ease;
 }
-button:hover { background: rgba(25, 74, 251, 0.08); }
-button:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(25, 74, 251, 0.18); }
+button:hover { background: rgba(30, 78, 140, 0.08); }
+button:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(30, 78, 140, 0.16); }
 button span { opacity: .68; margin-left: 2px; }
 .divider { height: 12px; width: 1px; background: rgba(17, 17, 17, 0.12); }
 #about-error { margin: 12px 0 0; max-height: 48px; overflow: auto; color: #b91c1c; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
@@ -28,9 +28,9 @@ button span { opacity: .68; margin-left: 2px; }
   :root { color: #f2f3f5; background: #13161c; }
   .version { color: #838998; }
   .description { color: #a1a6b3; }
-  button { color: #60a5fa; }
-  button:hover { background: rgba(59, 130, 246, 0.16); }
-  button:focus-visible { box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.28); }
+  button { color: #7aa7f7; }
+  button:hover { background: rgba(59, 113, 202, 0.18); }
+  button:focus-visible { box-shadow: 0 0 0 3px rgba(59, 113, 202, 0.28); }
   .divider { background: rgba(255, 255, 255, 0.12); }
   #about-error { color: #f87171; }
 }
